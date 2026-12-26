@@ -1636,12 +1636,31 @@ PUBLISH_LOST = ("The new version may be live for players. Do not publish again b
 RESTART_LOST = "The servers may be restarting already. Look at the live servers before asking again."
 
 
+def _publish_refusal(body):
+    text = body.decode("utf-8-sig").strip()
+    reply = _json.loads(text) if text.startswith(("{", '"')) else text
+    if isinstance(reply, dict):
+        errors = reply.get("errors")
+        if isinstance(errors, list) and errors:
+            reply = errors[0]
+    message = reply.get("message") if isinstance(reply, dict) else reply
+    if not isinstance(message, str) or not re.match(r"Save failed\.\s+Server is busy\b", message.strip(), re.I):
+        return None
+    action = "Wait a couple of minutes, then preview the saved and published versions before confirming again."
+    error = CloudError(400)
+    error.code = "publish_server_busy"
+    error.args = (f"Roblox refused the publish (HTTP 400). The save server is busy. {action}",)
+    error.details = {"code": error.code, "action": action}
+    return error
+
+
 def upload_place(key, universe, place_id, data):
     """Goes live for players. The key needs universe-places:write."""
     kind = "application/octet-stream" if data.startswith(b"<roblox!") else "application/xml"
     response = packages.call(Request(
         f"https://apis.roblox.com/universes/v1/{universe}/places/{place_id}/versions?versionType=Published",
-        data=data, method="POST", headers={"x-api-key": key, "content-type": kind}), lost=PUBLISH_LOST)
+        data=data, method="POST", headers={"x-api-key": key, "content-type": kind}),
+        lost=PUBLISH_LOST, bad_request=_publish_refusal)
     version = response.get("versionNumber") if isinstance(response, dict) else None
     if type(version) is not int or version < 1:
         raise LostWrite("Roblox took the place without naming its version", PUBLISH_LOST)
@@ -1653,7 +1672,7 @@ def publish_place(workspace, place, *, source=None, confirm=False, only=None, ca
     source = source or place
     publication.validate_places(workspace, place, source)
     only = publication.expected_paths(only)
-    if not confirm:
+    if confirm is not True:
         return _publish_place(workspace, place, source=source, confirm=False, only=only)
     # Serialize this workspace's publishers without holding the bridge database over cloud requests.
     with (workspace.state / f"publish-{place}.lock").open("a+b") as stream:
@@ -1690,7 +1709,7 @@ def _publish_place(workspace, place, *, source, confirm, only, calls=None):
     if not saved["safe_to_close"]:
         return {**result, "state": "not_saved", "save_status": saved,
                 "note": f"The last script edit in {source} is newer than its saved version; run studio-save first"}
-    if not confirm:
+    if confirm is not True:
         note = ("Publishing releases this version to players. Repeat with --confirm only on an explicit order naming "
                 "source and destination; then restart servers with servers-restart if asked.")
         if source != place:
@@ -1698,6 +1717,9 @@ def _publish_place(workspace, place, *, source, confirm, only, calls=None):
         note += " The script audit does not verify the saved cloud payload or non-script changes."
         if source != place and studio_pids(target_id):
             note += f" {place} is open in Studio: close it first so Team Create does not keep editing the old copy."
+        owner = edit_owner.read(workspace, place)
+        if owner.ready and owner.source == edit_owner.OBSERVER:
+            note += " A Team Create observer is connected to the destination. Publishing leaves it connected."
         return {**result, "state": "dry_run", "note": note}
     if source != place and only is None:
         return {**result, "state": "audit_required",
@@ -1752,7 +1774,7 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
     if minutes:
         body |= {"bleedOffServers": True, "bleedOffDurationMinutes": minutes}
     result = {"places": places, "place_ids": ids, "universe_id": universe, "request": body}
-    if not confirm:
+    if confirm is not True:
         return {**result, "state": "dry_run",
                 "note": "Kicks live players on these places. Repeat with --confirm only on an explicit owner order. "
                         "Without --all-versions Roblox only restarts servers running an older version."}

@@ -1,6 +1,8 @@
 # Studio control, packages and publishing
 
-These instructions describe the Windows and macOS paths in this checkout. Native validation of the new session and shutdown behavior is pending. For local tests start with a disposable [headless Play](play-test.md) file. Studio control is a separate action on an actual session. Use only an authorized place and account. StudioWorkflow's separate saved-version checks and Open Cloud operations require the [configured key](setup.md#open-cloud-key).
+If an observer reports `script_path_collision`, two scripts map to the same file path. The observer stops the snapshot or update before sending any files from that scan. Check the original instance names with the owner and resolve the ambiguity before syncing again.
+
+These instructions describe the Windows and macOS paths in this checkout. Native validation of the new session and shutdown behavior is pending. For local tests start with a disposable [headless Play](play-test.md) file. Studio control is a separate action on an actual session. Use only an authorized place and account. Save timing, selected content checks and other Open Cloud operations require the [configured key](setup.md#open-cloud-key). The [full script comparison](#compare-all-scripts-in-one-saved-version) uses the existing Studio account with explicit permission.
 
 ## Work alongside the owner
 
@@ -176,6 +178,24 @@ Only the `saved` fallback result includes a top-level `version`. `save_status.la
 
 With cloud read permission, recheck using `studioworkflow studio-saved --place lobby` or MCP `studio` with `{"action":"saved","place":"lobby"}`. These reads return `script_edits` and `latest_version` directly. `safe_to_close` compares timestamps and can be true with `none` or `unsettled`. [Compare script hashes by path](workflow.md#verify-a-saved-script) and inspect instance properties and manual edits in that exact version.
 
+### Compare all scripts in one saved version
+
+With permission to read the place using this computer's Studio account, use the exact version number from the save receipt. This CLI example checks version 42 of `lobby`.
+
+```sh
+studioworkflow studio-saved --place lobby --all-scripts --version 42 --studio-auth
+```
+
+This compares a snapshot of watched `.luau` scripts under `studio/lobby/Files` with the saved inventory by path and source hash. It requires both `--version` and `--studio-auth`. Run [selected script checks](workflow.md#verify-a-saved-script) and [property or attribute checks](workflow.md#verify-saved-properties-and-attributes) separately. Omit `--path`, `--sha256` and `--targets` here.
+
+| `state` | Meaning |
+| --- | --- |
+| `match` | All script paths and hashes agree. Only a match returns `ok: true` and exit code 0. |
+| `mismatch` | Check `changed_count`, `only_local_count` and `only_saved_count`. The report lists up to 32 paths in `differences`. Check `truncated` before treating the list as complete. |
+| `unknown` | The comparison could not establish a result. This includes two empty inventories or a `~N` suffix that cannot identify a sibling reliably. Inspect `reason` and keep the version unverified. |
+
+The local snapshot can include edits made after the save. A match says nothing about model or property changes, the writer or the current live session. This read never saves, publishes, closes Studio or clears a pending receipt.
+
 ### Close after verification
 
 `studioworkflow studio-close --place lobby` requires separate authorization to save and to close. For an open window it requires StudioMCP, a fresh complete Studio plugin session in Edit, matching epoch and snapshot, and no outstanding sync work. Verify object changes independently before requesting closure.
@@ -197,6 +217,8 @@ After a confirmed `saved` or `nothing_new`, closing checks the cloud timing agai
 On macOS a second graceful quit requires an explicit plugin disconnect and confirmation of the original app's sole start window. Missing heartbeats alone cannot establish exit. Treat `not_saved`, `still_open`, errors and timeouts as unresolved. Leave the session intact, check the bridge, permissions and Studio dialogs, and do not reconnect. Only `closed` or verified `not_open` can allow an explicitly requested MCP `reconnect: true`. Inspect `reconnected` separately. A Studio closed by hand counts as closed once the plugin has disconnected and the exact process it ran in has exited: `close` then answers `not_open` and an explicit `connect` can join, also in a place that never had an observer. If that process cannot be checked, the place stays `recovering`. An observer that ended without a goodbye, as when its process tree is killed, frees the place for an explicit `connect` in the same way: its exact process is gone, its lock is free, its last session is the indexed one and no operation, export or change of owner is unanswered.
 
 ## Compare and publish
+
+The preview mentions a verified observer connected to the destination. Publishing leaves the connection in place. When Roblox returns its busy save server message with HTTP 400, `publish_server_busy` advises waiting a couple of minutes and checking the saved and published versions again before another confirmation. This response alone cannot establish the cause. The tool never retries the upload automatically.
 
 This is a separate Open Cloud workflow. Never use it to bypass Studio's restrictions on publication during a Team Create session.
 

@@ -1,6 +1,6 @@
 # Record a local Play
 
-These examples target **1.8.5**. Check [qualification requirements](release-1.8.5.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+Use a matching Python host and native Play from this revision. Check the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries). The [1.8.6 release notes](release-1.8.6.md) cover that release only.
 
 ## Pick the input and the player
 
@@ -79,7 +79,7 @@ The native preparation report includes `seed_assets: true` and `ok: false` for i
 
 An anonymous capture can encounter an existing `.fail` marker. If present, `visual.negative_cache` summarizes earlier guest markers for a bounded sample of missing meshes and textures. Check `source`, `checked`, `reasons` and `truncated`. Historical markers cannot establish a current denial. The authorized preparation path checks permissions separately. It can try a previously denied item without waiting for the guest marker to expire. Do not delete markers in bulk, copy private bytes into the anonymous cache or rely on a fixed expiration interval. After a context change, check the new preparation report. Treat logs, samples, cache files, frames and movies as private.
 
-The private cache limits stored payloads to 512 MiB per workspace, excluding headers and writes in progress. Entries can be evicted before reaching this limit. A busy slot can prevent a seed from caching an item. Inspect the reported reason before retrying.
+The private asset cache trims older entries toward 4 GiB per workspace after writes. Busy entries can keep it above that target. A busy slot can prevent a seed from caching an item. Inspect the reported reason before retrying.
 
 ## Overlay selected scripts
 
@@ -113,17 +113,20 @@ For a movie, use a matching Python host and native Play binary, a supported GPU 
 
 ## Preview and first frame
 
-For scene reuse, compare `scene_reused_frames`, `items_reused` and timings on matched stationary and moving scenes when reported. A zero count alone cannot explain invalidation. Treat missing counters as unknown. Verify animated meshes and UI independently.
+Before rendering, add [`"validate_only":true`](play-test.md#validate-before-running) to the request. Check `captures` against the expected number of PNGs, including video frames. This checks the schedule and viewport offline without opening the GPU or testing the encoder. Remove `validate_only` to record.
 
 For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"video":true,"preview":true,"duration":1,"wait_assets":5}}]}`. Preview defaults to 15 fps and scale 0.5. Explicit cadence and scale take precedence. For a production clip set the desired options directly. Check MCP `status.encoder` with `mode: "full"` or the [setup diagnostic](setup.md#optional-recording-tools) first. Discovery alone cannot establish codec support.
 
-`capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` for the default: one capture waits at most 1.8 seconds in all for its images, counted once the GPU is open and the player's avatar is dressed, and each following frame of a video at most 250 ms. `missing.assets` groups the IDs that were not there by kind and reason, and `missing_visible` still names those of the visible HUD. An explicit wait applies to the first round of each capture step. Only that round reports `waited_ms` (time spent waiting) and `wait_timed_out` (work still pending). A refused image can remain missing even when the wait ends early with `wait_timed_out: false`.
+The initial asset wait defaults to 1.8 seconds. Set `capture.wait_assets` to a positive number of seconds up to 30 or `true` for 30 seconds. This applies to the first frame of each capture step. Only that frame reports `waited_ms` and `wait_timed_out` for an explicit wait. A refused image can remain missing even with `wait_timed_out: false`. Check `missing.assets` for IDs by kind and reason and `missing_visible` for visible HUD gaps.
 
-While the assets of a picture keep arriving or a character's clothes are still being fitted, it waits past that time. It stops 10 seconds after the last sign of progress, or 30 while files that already arrived are still being opened, which a busy computer delays. The frames of a video do not, and neither does a capture with `wait_assets: false`. This extra time comes out of the 90 seconds a run without its own `real_seconds` may add for downloads, and 15 of them are kept to draw the picture. Opening the GPU, which a busy computer also delays, comes out of the same 90 seconds. The other steps keep their time. A run with `real_seconds` keeps that limit.
+- **Video** allows up to 250 ms for assets on later frames in the same step. This drops to 32 ms if the preceding frame still had pending assets, UI images or fonts. These waits leave the simulation sampling rate unchanged.
+- **Still images** can wait longer while assets arrive or clothing is fitted. The extra wait ends after 10 seconds without progress, or 30 while downloaded files are still opening. It shares the run's [extra time](play-test.md#plain-and-scripted-runs) with GPU setup and downloads, reserving up to 15 seconds to draw. Set `wait_assets: false` to keep the default initial wait and skip this extension. An explicit `real_seconds` leaves no extra time.
 
-At the limit the picture is delivered as it is, never as complete: `ok` is false, `render_incomplete` is true and `missing` lists what it lacks. `steps_ok` tells the two apart. With `steps_ok: true` no step failed and only the picture is short of assets. With `steps_ok: false` the scenario itself failed.
+An incomplete picture can still produce a PNG. Check `ok`, `render_incomplete` and the frame's `missing` details. With `steps_ok: true` the steps passed even if the picture lacks assets. With `steps_ok: false` the scenario itself failed.
 
-`visual.first_frame_complete` measures tracked asset readiness for the first video frame when recording, otherwise the first capture. It can be true with undrawn 3D previews. Check [missing content](#investigate-missing-content) separately. The renderer does not reproduce the Roblox client's texture streaming delays. In `visual.video_cost_ms`, compare `scene`, `draw_read` and `png` totals and `mean_after_first` when available at the same resolution and frame rate before attributing a slowdown to encoding.
+`visual.first_frame_complete` measures tracked asset readiness for the first video frame when recording, otherwise the first capture. It can be true with undrawn 3D previews. Check [capture quality](play-test.md#review-frames-side-by-side) and [missing content](#investigate-missing-content) separately. The renderer does not reproduce the Roblox client's texture streaming delays.
+
+For clips at the same resolution and frame rate, compare `init`, `scene`, `draw_read` and `png` totals in `visual.video_cost_ms`. Use `mean_after_first` for average frame costs after startup. Compare `scene_reused_frames` and `items_reused` on matched stationary and moving scenes. A zero count alone cannot explain invalidation. Treat missing counters as unknown. Verify animated meshes and UI independently.
 
 ## Record at 60 fps
 
@@ -162,7 +165,7 @@ Frame `i`, counted from zero, represents `t0 + i/60`. The final frame covers the
 
 ### Cost and limits
 
-At 1280×720, the 1,296 frames contain 1,194,393,600 pixels. That amounts to about 4.45 GiB of uncompressed RGBA across the whole clip. Measure peak memory, stored PNGs, temporary files and final MP4 size separately. Reserve local disk space and monitor memory, GPU use and elapsed time. Rendering offline can take much longer than playback. The first rendered frame includes [GPU setup](play-test.md#timing-and-permissions).
+At 1280×720, the 1,296 frames contain 1,194,393,600 pixels. That amounts to about 4.45 GiB of uncompressed RGBA across the whole clip. Measure peak memory, stored PNGs, temporary files and final MP4 size separately. Reserve local disk space and monitor memory, GPU use and elapsed time. Rendering offline can take much longer than playback. The first rendered frame can include [GPU setup](play-test.md#timing-and-permissions).
 
 Use Play mode and prefer a single required video step. Multiple video steps must be adjacent, at one size and cadence. Only marked steps go into the silent H.264 file. If an action or ordinary capture must intervene, record separate clips. Run pixel comparisons separately. The candidate host, renderer and encoder apply these limits.
 
@@ -194,7 +197,7 @@ A finished video has `video.ok: true`, its MP4 and as many frames as requested. 
 
 1. **Game time.** Open the complete report at `log`. Require `visual.sampling_complete: true` and matching `video_requested`, `video_frames` and `video_intervals` inside `visual`. In `visual.captures` check `video_index` from 1 through the requested count. For these single-step examples `simulation_tick` should increase by one and `game_time` by 1/60 second throughout, within timestamp precision. Check for late gaps or repeats even when the first and last frames look right.
 2. **File time.** Inspect the decoded video's frame count, presentation timestamps (PTS) and end time [independently](release-1.3.0.md#qualify-60-fps-recording). A nominal 60 fps label or a successful encode alone is insufficient. Confirm that known motion progresses between frames. A still scene can legitimately give identical images.
-3. **Wall time.** Report elapsed time for the job and for encoding separately when available. Frames rendered per wall second describe machine throughput. They do not determine the sampling rate or the movie duration.
+3. **Wall time.** Compare the elapsed time of the whole job with `video.render_wall_seconds`, `video.encode_wall_seconds` and `video.verification_wall_seconds` when present. Admission can add [queue time](play-test.md#queue-and-task-budgets) before Play starts. Frames rendered per wall second describe machine throughput. They do not determine the sampling rate or the movie duration.
 
 Check both the overall verdict and `video.ok`. Compare `video.requested_frames` and `video.captured_frames` with `video.frames`. `video.simulation_seconds` and `video.simulation_fps` describe game time. When present, `video.render_fps` covers measured frame work only. For the movie at `video.path`, check `video.fps`, `video.duration_seconds` and `video.verification.source`. The host inspects compressed packets using `ffprobe` or `ffmpeg_framecrc`. This checks cadence and duration. Decode the movie separately to verify visible motion.
 
@@ -210,6 +213,6 @@ If saved-version lookup reports `database is locked` after its bounded retries, 
 
 Keep the default short response for large recordings. Inspect the verdict, any failed step, missing content, elapsed times and `log`. A large `visual.captures` list can show just the first and last frames. Check `visual.captures_omitted`, `missing` and `comparison_counts` for problems between them. The local `report.json` at `log` holds the detailed capture evidence. For a full response from the start request `report: "full"` or `--report full`. If paginated, [retrieve all pages](mcp.md#reading-or-cancelling-play). Pages reconstruct the requested response. A new Play would sample a different run.
 
-If the child exits before a final report, preserve the exit code, elapsed time, last complete evidence and the run directory locally. A residual PNG, truncated output or a probe missing from a summary cannot establish completion. Avoid guessing the cause or rerunning a live action. If only the connector failed, [recover the session first](workflow.md#recover-without-interrupting-other-sessions).
+If the host recovers a partial report, check `failure_kind`. Only `timeout` confirms the host deadline expired. A `missing_report` can have no known exit code. Preserve the exit code if present, elapsed time, last complete evidence and the run directory locally. A residual PNG cannot establish completion. Avoid guessing the cause or rerunning a live action. If only the connector failed, [recover the session first](workflow.md#recover-without-interrupting-other-sessions).
 
 When available, `report.jsonl` in the verified capture directory records partial **steps**. Read only complete, consecutive newline-terminated records from the same `run`, starting at `i: 1`. Stop at the first gap or malformed record. A record can say `step_ok: true` and `partial: true` together. Check `value_omitted` and, in a final report, `visual.journal.steps_written` and `write_failed`. A single video step can contain many frames. Its journal entry cannot replace the per-frame timeline or the final `report.json`. Keep the journal private.

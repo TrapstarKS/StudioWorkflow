@@ -1,11 +1,12 @@
 //! The newest saved versions of the place, or what one of them holds, read with the Studio account that joins
 //! Team Create. Reads only: the list of versions and at most one download, and nothing is kept on disk.
 
-use crate::paths;
-use kiu_core::{Doc, Variant};
+use crate::{document_source, paths};
+use kiu_core::Doc;
 use kiu_net::account::Session;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::time::Duration;
 
 const MOST_BYTES: u64 = 512 * 1024 * 1024;
@@ -57,16 +58,15 @@ fn location(answer: &Value) -> Option<&str> {
 
 /// Each watched script by its path in `Files/`, named by the code that names it for the bridge.
 fn scripts(doc: &Doc) -> Answer<Map<String, Value>> {
-    let mut layout = paths::Layout::default();
-    layout.refresh(doc);
     let mut found = Map::new();
-    for placed in &layout.scripts {
-        let source = match doc.get_prop(placed.r, "Source") {
-            Some(Variant::String(text)) => text,
-            _ => return Err("saved_source_unreadable".into()),
-        };
-        let digest: String = Sha256::digest(source.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        found.insert(placed.file(doc).0, json!(digest));
+    let mut names = HashSet::new();
+    for (r, file, _) in paths::script_files(doc) {
+        if !names.insert(file.to_ascii_lowercase()) {
+            return Err("saved_script_path_collision".into());
+        }
+        let source = document_source(doc, r).ok_or("saved_source_unreadable")?;
+        let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+        found.insert(file, Value::String(digest));
     }
     Ok(found)
 }
@@ -133,10 +133,11 @@ fn read(place: u64, wanted: Option<u64>, back_to: Option<&str>) -> Answer<Value>
         .map_err(|_| "saved_version_refused")?;
     let data = bytes_of(location(&answer).ok_or("saved_version_refused")?)?;
     let doc = Doc::new(kiu_core::io::read_dom(&data).map_err(|_| "saved_place_unreadable")?);
-    Ok(json!({
-        "place_id": place, "version": version, "created": created,
-        "instances": instances(&doc), "scripts": scripts(&doc)?,
-    }))
+    drop(data);
+    let mut result = json!({ "place_id": place, "version": version, "created": created });
+    result["instances"] = Value::Object(instances(&doc));
+    result["scripts"] = Value::Object(scripts(&doc)?);
+    Ok(result)
 }
 
 pub fn report(place: u64, version: Option<u64>, back_to: Option<&str>) -> i32 {
@@ -151,6 +152,7 @@ pub fn report(place: u64, version: Option<u64>, back_to: Option<&str>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiu_core::Variant;
 
     #[test]
     fn versions_come_newest_first_and_only_with_a_number_and_a_time() {
@@ -193,14 +195,50 @@ mod tests {
     }
 
     #[test]
+    fn a_colliding_file_name_cannot_hide_a_saved_script() {
+        use kiu_core::{InstanceBuilder, WeakDom};
+        for names in [["", "\0"], ["Main", "main"]] {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let service = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+            for name in names {
+                dom.insert(service, InstanceBuilder::new("ModuleScript").with_name(name)
+                    .with_property("Source", Variant::String("return 1".into())));
+            }
+            assert_eq!(scripts(&Doc::new(dom)).unwrap_err(), "saved_script_path_collision");
+        }
+    }
+
+    #[test]
+    fn saved_hashes_use_the_source_default_and_refuse_wrong_types() {
+        use kiu_core::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+        let script = dom.insert(service, InstanceBuilder::new("ModuleScript").with_name("Bare"));
+        let mut doc = Doc::new(dom);
+        match doc.get_prop(script, "Source") {
+            Some(Variant::String(text)) => {
+                let expected = format!("{:x}", Sha256::digest(text.as_bytes()));
+                assert_eq!(scripts(&doc).unwrap()["ReplicatedStorage/Bare.luau"], expected);
+            }
+            _ => assert_eq!(scripts(&doc).unwrap_err(), "saved_source_unreadable"),
+        }
+        doc.insert_builder(InstanceBuilder::new("ModuleScript").with_name("Bad")
+            .with_property("Source", Variant::Bool(false)), service);
+        assert_eq!(scripts(&doc).unwrap_err(), "saved_source_unreadable");
+    }
+
+    #[test]
     fn scripts_are_named_as_the_bridge_names_them() {
         use kiu_core::{InstanceBuilder, WeakDom};
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
         let service = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
-        dom.insert(service, InstanceBuilder::new("ModuleScript").with_name("Main")
+        let script = dom.insert(service, InstanceBuilder::new("ModuleScript").with_name("Main")
             .with_property("Source", Variant::String("return 1".into())));
         let doc = Doc::new(dom);
+        assert!(matches!(document_source(&doc, script), Some(std::borrow::Cow::Borrowed("return 1"))));
         let found = scripts(&doc).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(Value::Object(instances(&doc)), json!({"ReplicatedStorage": 1}));

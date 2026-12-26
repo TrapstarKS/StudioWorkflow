@@ -153,8 +153,11 @@ fn source(doc: &Doc, r: Ref) -> Option<&str> {
 fn place(doc: &Doc, r: Ref) -> String {
     let name = doc.full_name(r);
     let lower = name.to_ascii_lowercase();
-    if ["//", "roblosecurity", "bearer ", "cookie", "api_key", "api-key", "apikey", "token"]
+    if ["//", "roblosecurity", "bearer", "cookie", "api_key", "api-key", "api key", "api.key", "apikey",
+        "token", "signature", "secret", "password", "credential", "authorization"]
         .iter().any(|part| lower.contains(*part))
+        || name.split(|c: char| !(c.is_ascii_alphanumeric() || "_+-".contains(c)))
+            .any(|run| run.len() >= 32 && run.bytes().any(|b| b.is_ascii_digit()))
     {
         return "redacted".into();
     }
@@ -163,20 +166,30 @@ fn place(doc: &Doc, r: Ref) -> String {
 }
 
 // Bytes, names and arbitrary numeric properties never create a content reference.
-fn content_ids(class: &str, name: &str, value: &Variant) -> Option<[(u64, Kind); 2]> {
+fn content_ids(class: &str, name: &str, value: &Variant, read_text: bool) -> Option<[(u64, Kind); 2]> {
     let single = |id, kind| [(id, kind), (0, kind)];
+    // Most properties have no id. Only text scans need reflection for a malformed URI:
+    // a typed property must never fall through to the looser literal search.
+    let id = match value {
+        Variant::Enum(material) if name == "Material" && reflect::is_a(class, "BasePart") => {
+            return Some(single(kiu_render::material::texture_pack(material.to_u32())?, Kind::TexturePack));
+        }
+        Variant::ContentId(id) => numeric_id(id.as_str())?,
+        Variant::Content(content) => content.as_uri().and_then(numeric_id)?,
+        Variant::String(text) => numeric_id(text).or_else(|| read_text.then_some(0))?,
+        Variant::Int64(id) if *id > 0 => *id as u64,
+        Variant::Font(_) => 0,
+        Variant::Attributes(_) if read_text => 0,
+        _ => return None,
+    };
     // Consume metadata even during a whole-place text scan.
     if matches!((class, name), ("PackageLink", "PackageId") | ("VideoFrame", "Video" | "VideoContent"))
         || name == "LinkedSource" && reflect::is_a(class, "BaseScript")
     {
         return Some(single(0, Kind::Texture));
     }
-    match value {
-        Variant::Enum(material) if name == "Material" && reflect::is_a(class, "BasePart") => {
-            return Some(single(kiu_render::material::texture_pack(material.to_u32())?, Kind::TexturePack));
-        }
-        Variant::String(_) | Variant::ContentId(_) | Variant::Content(_) | Variant::Int64(_) | Variant::Font(_) => {}
-        _ => return None,
+    if matches!(value, Variant::Attributes(_)) {
+        return None;
     }
     let info = reflect::prop(class, name)?;
     if let Variant::Font(font) = value {
@@ -185,21 +198,15 @@ fn content_ids(class: &str, name: &str, value: &Variant) -> Option<[(u64, Kind);
             (font.cached_face_id.as_deref().and_then(numeric_id).unwrap_or(0), Kind::FontFace),
         ]);
     }
-    let id = match value {
-        Variant::Int64(id) if *id > 0 => {
-            let PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } =
-                &info.descriptor.kind else { return None };
-            if !matches!(migration.perform(value), Ok(Variant::Content(_))) {
-                return None;
-            }
-            *id as u64
+    if matches!(value, Variant::Int64(_)) {
+        let PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } =
+            &info.descriptor.kind else { return None };
+        if !matches!(migration.perform(value), Ok(Variant::Content(_))) {
+            return None;
         }
-        _ if !matches!(info.ty(), VariantType::Content | VariantType::ContentId) => return None,
-        Variant::ContentId(id) => numeric_id(id.as_str()).unwrap_or(0),
-        Variant::Content(content) => content.as_uri().and_then(numeric_id).unwrap_or(0),
-        Variant::String(text) => numeric_id(text).unwrap_or(0),
-        _ => return None,
-    };
+    } else if !matches!(info.ty(), VariantType::Content | VariantType::ContentId) {
+        return None;
+    }
     // Hints cover legacy deliveries without a type. They never decide eligibility.
     let hint = match info.canonical {
         "AssetId" | "Content" if reflect::is_a(class, "PartOperation") => Kind::Union,
@@ -214,16 +221,19 @@ fn content_ids(class: &str, name: &str, value: &Variant) -> Option<[(u64, Kind);
 
 pub(super) fn locate(doc: &Doc, mut wanted: BTreeSet<u64>) -> BTreeMap<u64, String> {
     let mut found = BTreeMap::new();
+    if wanted.is_empty() {
+        return found;
+    }
     for r in doc.walk_descendants(doc.root()) {
-        if wanted.is_empty() {
-            break;
-        }
         let Some(instance) = doc.get(r) else { continue };
         for (name, value) in instance.properties.iter() {
-            if let Some(ids) = content_ids(instance.class.as_str(), name.as_str(), value) {
+            if let Some(ids) = content_ids(instance.class.as_str(), name.as_str(), value, false) {
                 for (id, _) in ids {
-                    if wanted.remove(&id) {
+                    if id != 0 && wanted.remove(&id) {
                         found.insert(id, place(doc, r));
+                        if wanted.is_empty() {
+                            return found;
+                        }
                     }
                 }
             }
@@ -238,6 +248,8 @@ struct Scan<'a> {
     scope: Scope,
     live: bool,
     ranked: BTreeSet<(Tier, u64)>,
+    needs_replay: bool,
+    last_name: Option<(Ref, u64)>,
 }
 
 impl Scan<'_> {
@@ -248,7 +260,8 @@ impl Scan<'_> {
                     return Err(format!("asset_auth: saved place exceeds asset_limit of {} distinct static assets", self.limit));
                 }
                 // Rank only on overflow. A later HUD or selected path displaces a lazy reference.
-                if !self.scope.limited {
+                let dropped_before = self.scope.limited;
+                if !dropped_before {
                     self.ranked.extend(self.scope.ids().map(|key| (self.scope.tier(key), key)));
                     self.scope.limited = true;
                 }
@@ -257,13 +270,21 @@ impl Scan<'_> {
                     return Ok(false);
                 }
                 self.ranked.pop_last();
+                self.needs_replay |= dropped_before;
                 self.scope.assets.remove(&key);
                 self.scope.named.remove(&key);
                 self.scope.tiers.remove(&key);
                 self.scope.loose.remove(&key);
                 self.scope.conflicts.remove(&key);
             }
-            self.scope.named.insert(id, place(self.doc, r));
+            // Many ids can come from one script. Its previous entry may have been displaced.
+            let name = self.last_name.filter(|&(instance, _)| instance == r)
+                .and_then(|(_, key)| self.scope.named.get(&key)).cloned()
+                .unwrap_or_else(|| place(self.doc, r));
+            self.scope.named.insert(id, name);
+            self.last_name = Some((r, id));
+        } else if tier.is_none_or(|next| self.scope.tier(id) <= next) {
+            return Ok(true);
         }
         if self.scope.limited {
             self.ranked.remove(&(self.scope.tier(id), id));
@@ -279,6 +300,9 @@ impl Scan<'_> {
     }
 
     fn typed(&mut self, id: u64, kind: Kind, r: Ref, tier: Option<Tier>) -> Result<(), String> {
+        if self.scope.assets.get(&id) == Some(&kind) && tier.is_none_or(|next| self.scope.tier(id) <= next) {
+            return Ok(());
+        }
         if !self.note(id, r, tier)? {
             return Ok(());
         }
@@ -327,12 +351,17 @@ fn collect(doc: &Doc, wanted: &Wanted, live: bool) -> Result<Scope, String> {
     }
     // In the order of the place: two devices of one run must read the same list.
     let mut followed = HashSet::new();
-    if wanted.follow {
+    if wanted.follow && !chosen.is_empty() {
+        let mut remaining = chosen.len();
         for r in doc.walk_descendants(doc.root()) {
-            if followed.len() >= MAX_FOLLOWED {
+            if followed.len() >= MAX_FOLLOWED || remaining == 0 {
                 break;
             }
-            let Some(text) = source(doc, r).filter(|_| chosen.contains(&r)) else { continue };
+            if !chosen.contains(&r) {
+                continue;
+            }
+            remaining -= 1;
+            let Some(text) = source(doc, r) else { continue };
             for module in requires(doc, r, text) {
                 if !chosen.contains(&module) && followed.len() < MAX_FOLLOWED {
                     followed.insert(module);
@@ -340,8 +369,24 @@ fn collect(doc: &Doc, wanted: &Wanted, live: bool) -> Result<Scope, String> {
             }
         }
     }
-    let gui: HashSet<Ref> = doc.service("StarterGui").map(|top| doc.walk_descendants(top).collect()).unwrap_or_default();
-    let mut scan = Scan { doc, limit: wanted.limit, scope: Scope::default(), live, ranked: BTreeSet::new() };
+    let gui: HashSet<Ref> = doc.service("StarterGui").filter(|top| !chosen.contains(top))
+        .map(|top| doc.walk_descendants(top).collect()).unwrap_or_default();
+    let (scope, needs_replay) = gather(doc, wanted, live, &chosen, &followed, &gui, None)?;
+    if !needs_replay {
+        return Ok(scope);
+    }
+    // A promoted id may have been dropped earlier. Recover its first name and every
+    // conflicting type without storing all the ids that exceeded the live limit.
+    let (mut retained, _) = gather(doc, wanted, false, &chosen, &followed, &gui, Some(&scope))?;
+    retained.limited = true;
+    Ok(retained)
+}
+
+fn gather(doc: &Doc, wanted: &Wanted, live: bool, chosen: &HashSet<Ref>, followed: &HashSet<Ref>,
+          gui: &HashSet<Ref>, retained: Option<&Scope>) -> Result<(Scope, bool), String> {
+    let mut scan = Scan {
+        doc, limit: wanted.limit, scope: Scope::default(), live, ranked: BTreeSet::new(), needs_replay: false, last_name: None,
+    };
     scan.scope.chosen.instances = chosen.len();
     scan.scope.chosen.followed = followed.len();
     for r in doc.walk_descendants(doc.root()) {
@@ -349,23 +394,29 @@ fn collect(doc: &Doc, wanted: &Wanted, live: bool) -> Result<Scope, String> {
         let class = instance.class.as_str();
         let picked = chosen.contains(&r);
         let module = !picked && followed.contains(&r);
-        let shown = matches!(class, "ImageLabel" | "ImageButton") || gui.contains(&r);
-        let tier = if picked || module { Some(Tier::Paths) } else if shown { Some(Tier::Visible) } else { None };
+        let mut priority = None;
+        let mut tier = || *priority.get_or_insert_with(|| {
+            if picked || module {
+                Some(Tier::Paths)
+            } else {
+                (matches!(class, "ImageLabel" | "ImageButton") || gui.contains(&r)).then_some(Tier::Visible)
+            }
+        });
         if (picked || module) && source(doc, r).is_some() {
             scan.scope.chosen.scripts += 1;
         }
         for (name, value) in instance.properties.iter() {
             let name = name.as_str();
-            if let Some(ids) = content_ids(class, name, value) {
+            let read_text = picked || wanted.whole || module && name == "Source";
+            if let Some(ids) = content_ids(class, name, value, read_text) {
                 for (id, kind) in ids {
-                    if id != 0 {
-                        scan.typed(id, kind, r, tier)?;
+                    if id != 0 && retained.is_none_or(|scope| scope.names(id)) {
+                        scan.typed(id, kind, r, tier())?;
                     }
                 }
                 continue;
             }
-            // Text names an id only where the request reads text. A followed module gives its own.
-            if !(picked || wanted.whole || module && name == "Source") {
+            if !read_text {
                 continue;
             }
             let mut ids = BTreeSet::new();
@@ -383,26 +434,32 @@ fn collect(doc: &Doc, wanted: &Wanted, live: bool) -> Result<Scope, String> {
                 _ => {}
             }
             for id in ids {
-                scan.loose(id, r, tier)?;
+                if retained.is_none_or(|scope| scope.names(id)) {
+                    scan.loose(id, r, tier())?;
+                }
             }
         }
     }
-    Ok(scan.scope)
+    Ok((scan.scope, scan.needs_replay))
 }
-
-const PREFIXES: [&str; 3] = ["rbxassetid://", "roblox.com/asset/?id=", "roblox.com/asset?id="];
 
 /// The ids a text writes out: `rbxassetid://N`, `...asset/?id=N`, and either one joined to a
 /// number by `..`. A variable, a call or a bare number names nothing.
 fn literals(text: &str, found: &mut BTreeSet<u64>) {
     let bytes = text.as_bytes();
-    for prefix in PREFIXES {
-        let mut from = 0;
-        while let Some(at) = text[from..].find(prefix) {
-            from += at + prefix.len();
-            if let Some(id) = number(bytes, from).or_else(|| number(bytes, joined(bytes, from)?)) {
-                found.insert(id);
-            }
+    for (at, word) in text.match_indices("asset") {
+        let (before, rest) = (&text[..at], &text[at + word.len()..]);
+        let digits = if before.ends_with("rbx") {
+            rest.strip_prefix("id://")
+        } else if before.ends_with("roblox.com/") {
+            rest.strip_prefix("/?id=").or_else(|| rest.strip_prefix("?id="))
+        } else {
+            None
+        };
+        let Some(digits) = digits else { continue };
+        let from = bytes.len() - digits.len();
+        if let Some(id) = number(bytes, from).or_else(|| number(bytes, joined(bytes, from)?)) {
+            found.insert(id);
         }
     }
 }
@@ -554,8 +611,9 @@ fn requires(doc: &Doc, script: Ref, source: &str) -> Vec<Ref> {
     if bytes.len() > MAX_SOURCE {
         return found;
     }
+    let Some(last) = source.rfind("require") else { return found };
     let mut known: HashMap<&str, Ref> = HashMap::new();
-    for start in 0..bytes.len() {
+    for start in 0..=last {
         if !matches!(bytes[start], b'l' | b'r') || start > 0 && word(bytes[start - 1]) {
             continue;
         }
@@ -581,10 +639,13 @@ fn requires(doc: &Doc, script: Ref, source: &str) -> Vec<Ref> {
                 continue;
             }
             let Some(target) = chain(doc, script, &known, &mut text) else { continue };
-            if text.eat(b')') && found.len() < 64 && !found.contains(&target)
+            if text.eat(b')') && !found.contains(&target)
                 && doc.class_of(target).is_some_and(|class| class.as_str() == "ModuleScript")
             {
                 found.push(target);
+                if found.len() == 64 {
+                    break;
+                }
             }
         }
     }
@@ -683,6 +744,7 @@ mod tests {
         assert_eq!(read("\"rbxassetid://\" .. 15, \"rbxassetid://\"..\"16\", 'rbxassetid://'  ..  '17'"), [15, 16, 17]);
         assert_eq!(read("https://www.roblox.com/asset/?id=18 http://roblox.com/asset?id=19"), [18, 19]);
         assert_eq!(read("\"http://www.roblox.com/asset/?id=\" .. 20"), [20]);
+        assert_eq!(read("asset \u{e9}rbxassetid://5 roblox.com/asset?id=4 rbxassetid://5 asset?id=3"), [4, 5]);
         assert_eq!(read(&format!("rbxassetid://{}", i64::MAX)), [i64::MAX as u64]);
         let beyond = format!("rbxassetid://{}", i64::MAX as u64 + 1);
         for nothing in [
@@ -766,6 +828,88 @@ mod tests {
     }
 
     #[test]
+    fn require_search_keeps_the_first_64_distinct_modules() {
+        let mut doc = empty();
+        let top = doc.root();
+        let script = add(&mut doc, top, "LocalScript", "Client");
+        let mut text = String::new();
+        let mut modules = Vec::new();
+        for i in 0..65 {
+            modules.push(add(&mut doc, top, "ModuleScript", &format!("M{i}")));
+            text.push_str(&format!("require(script.Parent.M{i})\nrequire(script.Parent.M{i})\n"));
+        }
+        assert_eq!(requires(&doc, script, &text).as_slice(), &modules[..64]);
+        assert!(requires(&doc, script, "local m = script.Parent.M0").is_empty());
+    }
+
+    #[test]
+    fn failure_names_hide_credentials_before_truncating() {
+        let mut doc = empty();
+        let top = doc.root();
+        for name in ["Hud.Password".to_string(), "api.key".to_string(), format!("{}7", "a".repeat(MAX_WHERE))] {
+            let r = add(&mut doc, top, "Folder", &name);
+            assert_eq!(place(&doc, r), "redacted");
+        }
+    }
+
+    #[test]
+    fn text_order_redaction_and_later_types_survive_a_live_limit() {
+        let mut doc = empty();
+        let top = doc.root();
+        let script = with(&mut doc, top, "ModuleScript", "ApiKey", "Source", concat!(
+            "return {'rbxassetid://8', 'http://www.roblox.com/asset/?id=' .. 7, ",
+            "'https://www.roblox.com/asset?id=2', 'rbxassetid://7'}",
+        ));
+        let sound = with(&mut doc, script, "Sound", "First", "SoundId", "rbxassetid://2");
+        with(&mut doc, sound, "ImageButton", "Second", "Image", "rbxassetid://2");
+        let scope = live(&doc, &Wanted { paths: &[], whole: true, follow: false, limit: 2 }).unwrap();
+        assert!(scope.limited);
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [2, 7]);
+        assert_eq!(scope.assets[&2], Kind::Sound);
+        assert!(scope.conflicts.contains(&2));
+        assert_eq!(scope.tier(2), Tier::Visible);
+        assert_eq!(scope.named[&2], "redacted");
+        assert_eq!(scope.named[&7], "redacted");
+        let origins = locate(&doc, BTreeSet::from([2, 7, 8]));
+        assert_eq!(origins, BTreeMap::from([(2, "redacted".to_string())]));
+    }
+
+    #[test]
+    fn repeated_assets_keep_their_first_name_but_can_gain_priority_or_conflict() {
+        let mut doc = empty();
+        let top = doc.root();
+        let first = with(&mut doc, top, "Decal", "First", "Texture", "rbxassetid://1");
+        with(&mut doc, first, "Decal", "Second", "Texture", "rbxassetid://1");
+        with(&mut doc, first, "Sound", "Other", "SoundId", "rbxassetid://2");
+        with(&mut doc, first, "ImageLabel", "Hud", "Image", "rbxassetid://1");
+        with(&mut doc, first, "ImageLabel", "Focus", "Image", "rbxassetid://1");
+        with(&mut doc, first, "Sound", "Conflict", "SoundId", "rbxassetid://1");
+        let paths = [vec!["First".into(), "Focus".into()]];
+        let scope = live(&doc, &Wanted { paths: &paths, whole: false, follow: false, limit: 1 }).unwrap();
+        assert!(scope.limited);
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [1]);
+        assert_eq!(scope.named[&1], "First");
+        assert_eq!(scope.tier(1), Tier::Paths);
+        assert!(scope.conflicts.contains(&1));
+    }
+
+    #[test]
+    fn a_promoted_id_keeps_the_type_that_was_over_the_limit() {
+        let mut doc = empty();
+        let top = doc.root();
+        let first = with(&mut doc, top, "Sound", "First", "SoundId", "rbxassetid://1");
+        let other = with(&mut doc, first, "Sound", "Other", "SoundId", "rbxassetid://2");
+        with(&mut doc, other, "ImageLabel", "Shown", "Image", "rbxassetid://2");
+        let scope = live(&doc, &Wanted { paths: &[], whole: false, follow: false, limit: 1 }).unwrap();
+        assert!(scope.limited);
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [2]);
+        assert_eq!(scope.tier(2), Tier::Visible);
+        assert_eq!(scope.named[&2], "First.Other");
+        assert_eq!(scope.assets[&2], Kind::Sound);
+        assert!(scope.conflicts.contains(&2));
+    }
+
+    #[test]
     fn live_overflow_keeps_paths_then_visible_and_seed_still_fails_closed() {
         let mut doc = empty();
         let top = doc.root();
@@ -831,7 +975,10 @@ mod tests {
         assert_eq!((scope.assets[&pack], scope.named[&pack].as_str()), (Kind::TexturePack, "Floor"));
         assert!(!scope.names(14));
         with(&mut doc, top, "ImageLabel", "Bad", "Image", "rbxassetid://15?extra");
-        assert!(!found(&doc, &[], true, false).unwrap().names(15));
+        with(&mut doc, top, "StringValue", "Loose", "Value", "rbxassetid://16?extra");
+        let scope = found(&doc, &[], true, false).unwrap();
+        assert!(!scope.names(15));
+        assert!(scope.loose.contains(&16));
     }
 
     #[test]

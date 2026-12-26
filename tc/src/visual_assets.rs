@@ -72,12 +72,7 @@ pub(super) struct Status {
 
 impl Status {
     pub(super) fn record(&mut self, kind: &'static str, id: u64, fate: Fate) {
-        let reason = match &fate {
-            Fate::Here => None,
-            Fate::Coming => Some("pending"),
-            Fate::Lost(why) => Some(why.as_str()),
-        };
-        if let Some(reason) = reason {
+        if let Some(reason) = fate.reason() {
             let groups = self.details.entry(kind).or_default();
             if let Some(ids) = groups.get_mut(reason) {
                 ids.push(id);
@@ -208,6 +203,16 @@ pub(super) enum Fate {
     Lost(String),
 }
 
+impl Fate {
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Here => None,
+            Self::Coming => Some("pending"),
+            Self::Lost(reason) => Some(reason.as_str()),
+        }
+    }
+}
+
 /// `known` is the asset broker's word for the id. It refuses before the store hears of it.
 pub(super) fn fate(held: Held<'_>, known: Option<&'static str>) -> Fate {
     match (held, known) {
@@ -226,6 +231,12 @@ fn known(key: u64) -> Option<&'static str> {
         return None;
     }
     super::super::asset_state(key)
+}
+
+// The broker takes several locks. A ready store entry already settles the answer.
+fn store_fate(held: Held<'_>, reason: impl FnOnce() -> Option<&'static str>) -> Fate {
+    let known = if matches!(held, Held::Ready) { None } else { reason() };
+    fate(held, known)
 }
 
 /// Roblox serves the textures of its own materials only to an account. Without one the picture shows
@@ -257,7 +268,7 @@ pub(super) fn missing_scene(
     for item in items {
         let Some((kind, id)) = item.need.asset() else {
             if fitting.len() < MAX_ROWS {
-                fitting.push(place(doc, item.owner));
+                fitting.push(public_place(doc, item.owner));
             }
             continue;
         };
@@ -270,7 +281,7 @@ pub(super) fn missing_scene(
         };
         status.record(kind, id, state);
         if !video && sites.len() < MAX_ROWS {
-            sites.push(json!({"kind":kind, "id":id, "where":place(doc, item.owner)}));
+            sites.push(json!({"kind":kind, "id":id, "where":public_place(doc, item.owner)}));
         }
     }
     status.report(missing);
@@ -327,7 +338,7 @@ fn mesh_fate(state: Option<kiu_mesh::MeshState>, id: u64) -> Fate {
         Some(_) => Held::Loading,
         None => Held::Absent,
     };
-    fate(held, known(id))
+    store_fate(held, || known(id))
 }
 
 pub(super) fn texture_fate(store: &kiu_texture::TextureStore, key: u64) -> Fate {
@@ -340,7 +351,7 @@ pub(super) fn texture_fate(store: &kiu_texture::TextureStore, key: u64) -> Fate 
         None if store.was_ready(key) => Held::Ready,
         None => Held::Absent,
     };
-    fate(held, known(key))
+    store_fate(held, || known(key))
 }
 
 /// The stores' loader, recording what it could not give.
@@ -525,23 +536,25 @@ fn images_in(
         if !part.is_positive() {
             continue;
         }
-        let Some(id) = image_id(doc, r) else { continue };
-        // Before the ids are told apart: another object can lack the same image.
-        if let Some(painted) = painted {
+        let drawn = if let Some(painted) = painted {
             let Some(image) = painted.get(&r) else { continue };
-            if image.drawn.is_some_and(|drawn| drawn != kiu_gui2d::ImageOf::Asset(id)) {
-                continue;
-            }
+            image.drawn
+        } else {
+            None
+        };
+        let Some(id) = image_id(doc, r) else { continue };
+        if drawn.is_some_and(|drawn| drawn != kiu_gui2d::ImageOf::Asset(id)) {
+            continue;
         }
+        // Only a visible object claims the id. A later one can still need the same image.
+        let std::collections::btree_map::Entry::Vacant(entry) = shown.entry(id) else { continue };
         if flag(doc, r, "Visible") == Some(false)
             || matches!(doc.get_prop(r, "ImageTransparency"), Some(Variant::Float32(t)) if t >= 1.)
+            || shown_part(doc, absolute, r, part).is_none()
         {
             continue;
         }
-        if shown.contains_key(&id) || shown_part(doc, absolute, r, part).is_none() {
-            continue;
-        }
-        shown.insert(id, r);
+        entry.insert(r);
         if shown.len() >= MAX_SHOWN {
             break;
         }
@@ -590,11 +603,6 @@ fn plain(text: &str) -> String {
     text.chars().map(|c| if c.is_alphanumeric() || c.is_ascii_graphic() { c } else { ' ' }).take(MAX_WHERE).collect()
 }
 
-fn place(doc: &Doc, r: Ref) -> String {
-    let name = plain(&doc.full_name(r));
-    if name.trim().is_empty() { "PlayerGui".into() } else { name }
-}
-
 /// Rows `{id, where, reason}` for the shown images that are not drawn, and how many more were left out.
 pub(super) fn missing_visible(
     doc: &Doc, shown: &BTreeMap<u64, Ref>, textures: &kiu_texture::TextureStore,
@@ -604,17 +612,14 @@ pub(super) fn missing_visible(
     let mut omitted = 0;
     for (&id, &r) in shown {
         let state = texture_fate(textures, id);
-        status.record("hud", id, state.clone());
-        let reason = match state {
-            Fate::Here => continue,
-            Fate::Coming => "pending".to_string(),
-            Fate::Lost(reason) => reason,
-        };
-        if rows.len() < MAX_ROWS {
-            rows.push(json!({ "id": id, "where": place(doc, r), "reason": reason }));
-        } else {
-            omitted += 1;
+        if let Some(reason) = state.reason() {
+            if rows.len() < MAX_ROWS {
+                rows.push(json!({ "id": id, "where": public_place(doc, r), "reason": reason }));
+            } else {
+                omitted += 1;
+            }
         }
+        status.record("hud", id, state);
     }
     (rows, omitted, status)
 }
@@ -642,8 +647,7 @@ fn public_name(name: &str) -> bool {
     public_text(&name.replace('.', "_"))
 }
 
-/// The path of an object, without the names that can hold an address or a key. Each is judged before they are joined:
-/// split at its dots, what follows an address would look like the name of another object.
+// Redact before joining. A single sensitive name can span several dots.
 fn public_place(doc: &Doc, r: Ref) -> String {
     let root = doc.root();
     let mut names = Vec::new();
@@ -1035,8 +1039,9 @@ mod tests {
 
     #[test]
     fn visible_terrain_and_clothing_report_only_safe_details() {
-        let doc = Doc::new(kiu_core::io::new_place(false));
-        let owner = doc.service("Workspace").unwrap();
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let ws = doc.service("Workspace").unwrap();
+        let owner = doc.insert_builder(kiu_core::InstanceBuilder::new("Model").with_name("token=omit"), ws);
         let terrain = scene::NeedItem {
             need: scene::Need::Pack(7),
             role: scene::Role::Terrain(1),
@@ -1061,7 +1066,8 @@ mod tests {
         assert_eq!(missing["assets"]["pack"]["HTTP 403"], json!([7]));
         assert_eq!(missing["lost"], 1);
         assert_eq!(missing["reasons"]["HTTP 403"], 1);
-        assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);
+        assert_eq!(missing["fitting"], json!(["Workspace.(redacted)"]));
+        assert_eq!(missing["visible"][0]["where"], "Workspace.(redacted)");
         assert!(!missing.to_string().contains("omit"));
     }
 
@@ -1100,6 +1106,17 @@ mod tests {
         assert_eq!(none, ready());
         missing_scene(&doc, &guest, &mut missing, false);
         assert!(!super::super::compare::world_ready(&missing), "a refused image still fails the picture");
+    }
+
+    #[test]
+    fn ready_assets_skip_the_broker_and_other_states_ask_again() {
+        assert_eq!(store_fate(Held::Ready, || panic!("unexpected broker lookup")), Fate::Here);
+        let mut answers = ["pending", "outside", "http_403", "time_limit"].into_iter();
+        let mut reason = || answers.next();
+        assert_eq!(store_fate(Held::Loading, &mut reason), Fate::Coming);
+        assert_eq!(store_fate(Held::Loading, &mut reason), Fate::Lost("outside".into()));
+        assert_eq!(store_fate(Held::Failed("request failed"), &mut reason), Fate::Lost("http_403".into()));
+        assert_eq!(store_fate(Held::Absent, &mut reason), Fate::Lost("time_limit".into()));
     }
 
     #[test]
@@ -1166,6 +1183,26 @@ mod tests {
     }
 
     #[test]
+    fn the_first_visible_object_claims_a_shared_hud_image() {
+        use kiu_core::InstanceBuilder;
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui"), doc.root());
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(40., 40.));
+        let mut absolute = HashMap::new();
+        for _ in 0..4 {
+            let image = Variant::Content(rbx_types::Content::from_uri("rbxassetid://12"));
+            let label = InstanceBuilder::new("ImageLabel").with_property("ImageContent", image);
+            absolute.insert(doc.insert_builder(label, gui), area);
+        }
+        let order: Vec<_> = absolute.keys().copied().collect();
+        doc.set_prop(order[0], "Visible", Some(Variant::Bool(false)));
+        doc.set_prop(order[1], "ImageTransparency", Some(Variant::Float32(1.)));
+        assert_eq!(shown_images(&doc, &absolute, area), BTreeMap::from([(12, order[2])]));
+        doc.set_prop(order[0], "Visible", Some(Variant::Bool(true)));
+        assert_eq!(shown_images(&doc, &absolute, area), BTreeMap::from([(12, order[0])]));
+    }
+
+    #[test]
     fn hud_images_count_only_when_shown_inside_the_capture() {
         use kiu_core::InstanceBuilder;
         let image = |id: u64| Variant::Content(rbx_types::Content::from_uri(format!("rbxassetid://{id}")));
@@ -1199,7 +1236,7 @@ mod tests {
         assert_eq!(shown_images(&doc, &absolute, narrow).len(), 1);
         assert!(shown_images(&doc, &absolute, Rect::from_min_max(egui::pos2(400., 0.), egui::pos2(500., 50.))).is_empty());
         doc.set_prop(inside, "Name", Some(Variant::String("A\nB".into())));
-        assert_eq!(place(&doc, inside), "Hud.Panel.A B");
+        assert_eq!(public_place(&doc, inside), "Hud.Panel.A B");
     }
 
     #[test]
@@ -1252,11 +1289,11 @@ mod tests {
         let (send, receive) = mpsc::channel();
         textures.set_on_ready(move || { let _ = send.send(()); });
         let mut doc = Doc::new(kiu_core::io::new_place(true));
-        let gui = doc.insert_builder(kiu_core::InstanceBuilder::new("ScreenGui"), doc.root());
+        let gui = doc.insert_builder(kiu_core::InstanceBuilder::new("ScreenGui").with_name("Hud"), doc.root());
         let mut absolute = HashMap::new();
         for (id, x) in [(11, 0.), (12, 40.)] {
             let image = Variant::Content(rbx_types::Content::from_uri(format!("rbxassetid://{id}")));
-            let label = kiu_core::InstanceBuilder::new("ImageLabel").with_property("ImageContent", image);
+            let label = kiu_core::InstanceBuilder::new("ImageLabel").with_name("token=omit").with_property("ImageContent", image);
             let rect = Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(8., 8.));
             absolute.insert(doc.insert_builder(label, gui), rect);
         }
@@ -1280,6 +1317,7 @@ mod tests {
         let (rows, omitted, status) = missing_visible(&doc, &shown_images(&doc, &absolute, crop), textures);
         assert_eq!((status.lost, status.coming, rows.len(), omitted), (1, 0, 1, 0));
         assert_eq!(rows[0]["id"], 11);
+        assert_eq!(rows[0]["where"], "Hud.(redacted)");
         assert_eq!(rows[0]["reason"], "HTTP 403");
         for ms in [500, 2000, 30_000] {
             let shot = Shot::parse(&json!({"region":[0,0,20,20], "wait_assets":ms as f64 / 1000.})).unwrap();

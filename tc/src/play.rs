@@ -29,9 +29,10 @@ use kiu_engine::PlayIdentity;
 use kiu_engine::assets::AssetRun;
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 const FRAME: f64 = 1.0 / video::HZ as f64;
@@ -96,7 +97,20 @@ pub enum Side {
 #[derive(Clone, Debug)]
 enum Wait {
     Seconds(f64),
-    Until(String),
+    Until(StepCode),
+}
+
+#[derive(Clone, Debug)]
+struct StepCode {
+    body: String,
+    label: String,
+}
+
+impl StepCode {
+    fn parse(value: &Value, what: &str) -> Result<Self, String> {
+        let body = code_of(value, what)?;
+        Ok(Self { body, label: clip(value.as_str().unwrap(), 80) })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -111,7 +125,7 @@ enum Action {
     Bound { name: String, hold: f64 },
     Text { text: String, into: String },
     Wait(Wait),
-    Run(String),
+    Run(StepCode),
     Layout(String),
 }
 
@@ -138,13 +152,13 @@ impl Action {
             Action::Capture(_) => json!(true),
             Action::Point(p) => json!(p),
             Action::World(path) => json!(path),
-            Action::Click(text) | Action::Prompt(text) | Action::Run(text) => json!(clip(text, 80)),
+            Action::Click(text) | Action::Prompt(text) => json!(clip(text, 80)),
             Action::Fire { remote, .. } => json!(remote),
             Action::Key { key, .. } => json!(key),
             Action::Bound { name, .. } => json!(name),
             Action::Text { text, .. } => json!(clip(text, 80)),
             Action::Wait(Wait::Seconds(seconds)) => json!(seconds),
-            Action::Wait(Wait::Until(code)) => json!(clip(code, 80)),
+            Action::Wait(Wait::Until(code)) | Action::Run(code) => json!(code.label),
             Action::Layout(root) => if root.is_empty() { json!(true) } else { json!(root) },
         }
     }
@@ -172,6 +186,9 @@ pub struct Device {
 }
 
 pub struct Plan {
+    players: usize,
+    check: bool,
+    guest_markers: bool,
     video: Option<video::Plan>,
     strict_apis: bool,
     perf: Option<perf::Options>,
@@ -258,10 +275,7 @@ fn number_of(value: &Value, what: &str, min: f64, max: f64) -> Result<f64, Strin
 
 fn code_of(value: &Value, what: &str) -> Result<String, String> {
     let code = value.as_str().filter(|c| !c.trim().is_empty()).ok_or_else(|| format!("{what} is Luau (a string), not {value}"))?;
-    match engine::syntax_error(code) {
-        Some(error) => Err(format!("{what} does not compile: {}", error.lines().next().unwrap_or("syntax error"))),
-        None => Ok(code.to_string()),
-    }
+    engine::checked_body(code).map_err(|error| format!("{what} does not compile: {}", error.lines().next().unwrap_or("syntax error")))
 }
 
 fn name_of(value: &Value, what: &str, example: &str) -> Result<String, String> {
@@ -332,7 +346,7 @@ impl Step {
                 Action::Text { text, into }
             }
             "wait" => Action::Wait(Self::wait(value).map_err(&at)?),
-            "run" => Action::Run(code_of(value, "run").map_err(&at)?),
+            "run" => Action::Run(StepCode::parse(value, "run").map_err(&at)?),
             _ => match value {
                 Value::Bool(true) => Action::Layout(String::new()),
                 Value::String(root) if !root.trim().is_empty() => Action::Layout(root.trim().to_string()),
@@ -381,7 +395,7 @@ impl Step {
     fn wait(value: &Value) -> Result<Wait, String> {
         match value {
             Value::Number(_) => Ok(Wait::Seconds(number_of(value, "wait (seconds of game time)", 0.0, MAX_SECONDS)?)),
-            Value::String(_) => Ok(Wait::Until(code_of(value, "wait")?)),
+            Value::String(_) => Ok(Wait::Until(StepCode::parse(value, "wait")?)),
             other => Err(format!("wait is seconds of game time (2) or a Luau condition (\"workspace.Wave.Value >= 5\"), not {other}")),
         }
     }
@@ -506,6 +520,14 @@ impl Plan {
         } else {
             (number_of(&request["real_seconds"], "real_seconds (the most real time the run takes)", 1.0, MAX_REAL_SECONDS)?, 0.0)
         };
+        let count = match &request["watch"] {
+            Value::Array(items) => items.len(),
+            Value::Object(map) => map.len(),
+            _ => 0,
+        };
+        if count > 20 {
+            return Err(format!("watch has {count} expressions; the most is 20"));
+        }
         let watch: Vec<(String, String)> = match &request["watch"] {
             Value::Null => Vec::new(),
             Value::String(_) => vec![(request["watch"].as_str().unwrap_or("").to_string(), code_of(&request["watch"], "watch")?)],
@@ -513,9 +535,6 @@ impl Plan {
             Value::Object(map) => map.iter().map(|(name, item)| Ok((name.clone(), code_of(item, &format!("watch.{name}"))?))).collect::<Result<_, String>>()?,
             other => return Err(format!("watch is {{\"name\": \"Luau expression\"}}, a list of expressions or one expression, not {other}")),
         };
-        if watch.len() > 20 {
-            return Err(format!("watch has {} expressions; the most is 20", watch.len()));
-        }
         let devices = match &request["device"] {
             Value::Null => vec![None],
             Value::String(spec) => vec![Some(device(spec)?)],
@@ -529,7 +548,7 @@ impl Plan {
             _ => return Err(format!("report is \"short\" or \"full\", not {}", request["report"])),
         };
         let probe = match request["probe"].as_str().filter(|p| !p.trim().is_empty()) {
-            Some(code) => Some((code.to_string(), side_of(&request["probe_target"], "probe_target")?.unwrap_or(Side::Server))),
+            Some(code) => Some((code, side_of(&request["probe_target"], "probe_target")?.unwrap_or(Side::Server))),
             None => None,
         };
         let limit = request["limit"].as_u64().unwrap_or(30).clamp(1, 500) as usize;
@@ -559,6 +578,9 @@ impl Plan {
             Some(PathBuf::from(request["capture_dir"].as_str().ok_or("capture_dir required; update StudioWorkflow")?))
         } else { None };
         Ok(Plan {
+            players,
+            check: request["mode"] == "check",
+            guest_markers: request.get("asset_auth").is_none(),
             video,
             strict_apis,
             perf,
@@ -575,7 +597,8 @@ impl Plan {
             side,
             full,
             limit,
-            probe,
+            // A bad probe is reported after the scenario, never as a preflight error.
+            probe: probe.map(|(code, side)| (engine::body(code), side)),
         })
     }
 
@@ -1517,11 +1540,60 @@ struct Watched {
     values: Vec<Value>,
 }
 
+// A repeated step only reports the change count. A single action also needs the previous value.
+struct WatchStart {
+    initialized: bool,
+    to: Option<Value>,
+    changes: u32,
+}
+
+impl Watched {
+    fn sample(&mut self, item: Option<&mut Value>) {
+        let value = if let Some(error) = item.as_deref().and_then(|item| item["e"].as_str()) {
+            let value = json!({ "error": plain(error) });
+            if self.from.is_none() {
+                self.to = Some(value);
+                return;
+            }
+            value
+        } else {
+            item.and_then(|item| item.get_mut("v")).map(Value::take).unwrap_or_default()
+        };
+        // The first successful sample establishes the baseline, even if it returned nil.
+        if self.from.is_none() {
+            self.from = Some(value.clone());
+            self.values.push(value.clone());
+        } else if self.to.as_ref() != Some(&value) {
+            self.changes += 1;
+            if self.values.len() < 12 {
+                self.values.push(value.clone());
+            }
+        }
+        self.to = Some(value);
+    }
+
+    fn before_step(&self, times: u32) -> WatchStart {
+        let to = if times > 1 { None } else { self.to.clone() };
+        WatchStart { initialized: self.from.is_some(), to, changes: self.changes }
+    }
+
+    fn change(&self, before: &WatchStart, times: u32) -> Option<Value> {
+        if self.changes > before.changes {
+            Some(if times > 1 { json!(self.changes - before.changes) } else { json!([before.to, self.to]) })
+        } else if !before.initialized && self.from.is_some() {
+            Some(json!([Value::Null, self.to]))
+        } else {
+            None
+        }
+    }
+}
+
 struct Run<'a> {
     perf: Option<perf::Session>,
     visual: Option<visual::Session>,
     plan: &'a Plan,
     players: &'a [Player],
+    environments: &'a [OnceCell<String>; MAX_PLAYERS],
     shared: Arc<Shared>,
     engine: Engine,
     started: Instant,
@@ -1530,9 +1602,10 @@ struct Run<'a> {
     cap: f64,
     log: PlayLog,
     stop: Option<Stop>,
+    watch_chunk: Option<&'a str>,
     watched: Vec<Watched>,
     // `watch` values right before the current step acted, after it found its target
-    base: Option<Vec<Watched>>,
+    base: Option<Vec<WatchStart>>,
     allowance: visual::Allowance,
     clock: pace::Clock,
     // a step waits for a condition
@@ -2167,6 +2240,33 @@ fn player_env(players: &[Player], player: usize) -> String {
     out
 }
 
+static NAMES_LINE: LazyLock<String> = LazyLock::new(|| engine::one_line(NAMES_LIB));
+static GUI_LINE: LazyLock<String> = LazyLock::new(|| engine::one_line(GUI_LIB));
+
+fn gui_setup(env: &str, top: f32, width: f32, height: f32) -> String {
+    let (head, tail) = GUI_LINE.split_once("@TOP@, @WIDTH@, @HEIGHT@").expect("viewport in GUI helper");
+    let view = format!("{top}, {width}, {height}");
+    [env, " ", NAMES_LINE.as_str(), " ", head, view.as_str(), tail].concat()
+}
+
+fn watch_chunk(plan: &Plan, players: &[Player]) -> Option<String> {
+    use std::fmt::Write;
+
+    if plan.watch.is_empty() {
+        return None;
+    }
+    const START: &str = "local swOut = {} local function swTake(index, check) local ok, value = pcall(check) swOut[index] = if ok then { v = value } else { e = tostring(value) } end\n";
+    let env = player_env(players, 0);
+    let bytes: usize = plan.watch.iter().map(|(_, code)| env.len() + code.len() + "swTake(20, function() \nend)\n".len()).sum();
+    let mut chunk = String::with_capacity(START.len() + bytes + "return swOut".len());
+    chunk.push_str(START);
+    for (index, (_, code)) in plan.watch.iter().enumerate() {
+        writeln!(chunk, "swTake({}, function() {env}{code}\nend)", index + 1).unwrap();
+    }
+    chunk.push_str("return swOut");
+    Some(chunk)
+}
+
 // Commands have no timestamps. With pictures, date them at most one short step late.
 fn step_batch(
     frames: u32, pictures: bool, mut step: impl FnMut(u32) -> Result<u32, String>,
@@ -2279,14 +2379,15 @@ impl<'a> Run<'a> {
         self.drain();
         if self.stop.is_none() && let Some(each) = brake {
             let paced = self.plan.speed.map_or(0.0, |speed| f64::from(frames) * FRAME / speed);
-            self.clock.rest(began, each, Duration::from_secs_f64(paced));
+            let limit = began.elapsed() + self.time_left() + self.allowance.left();
+            self.clock.rest(began, each.min(limit), Duration::from_secs_f64(paced));
         }
         if self.stop.is_none() && let Some(speed) = self.plan.speed {
             // Time held for a download is not time the game has to catch up.
             let elapsed = (self.started.elapsed() - self.clock.held).as_secs_f64();
             let ahead = (self.now() / speed).min(self.plan.real) - elapsed;
             if ahead > 0.0 {
-                std::thread::sleep(Duration::from_secs_f64(ahead.min(1.0)));
+                std::thread::sleep(Duration::from_secs_f64(ahead.min(1.0)).min(self.time_left()));
             }
         }
         self.running()
@@ -2322,19 +2423,19 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn env(&self, player: usize) -> String {
-        player_env(self.players, player)
+    // Only the lookup source is constant. The game resolves the current player and character each time.
+    fn env(&self, player: usize) -> &'a str {
+        self.environments[player].get_or_init(|| player_env(self.players, player))
     }
 
     fn gui_lib(&self, player: usize) -> String {
         let [width, height] = *self.shared.viewport.lock();
         let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
-        let lib = GUI_LIB.replace("@TOP@", &top.to_string()).replace("@WIDTH@", &width.to_string()).replace("@HEIGHT@", &height.to_string());
-        format!("{} {} {}", self.env(player), engine::one_line(NAMES_LIB), engine::one_line(&lib))
+        gui_setup(self.env(player), top, width, height)
     }
 
     fn names_lib(&self, player: usize) -> String {
-        format!("{} {}", self.env(player), engine::one_line(NAMES_LIB))
+        [self.env(player), " ", NAMES_LINE.as_str()].concat()
     }
 
     // `patience` is game seconds for code that yields
@@ -2351,7 +2452,7 @@ impl<'a> Run<'a> {
             return Err(self.stopped().unwrap());
         }
         let started = Instant::now();
-        let wrapped = engine::wrap_with(setup, code);
+        let wrapped = engine::wrap_body(setup, code);
         let reply = REPLY.min(self.time_left());
         if reply.is_zero() {
             self.stop = Some(Stop::Budget);
@@ -2385,10 +2486,10 @@ impl<'a> Run<'a> {
     }
 
     // retried until ready or timed out, since a button may not exist yet or a prompt be disabled
-    fn lookup(&mut self, step: &Step, side: Side, setup: &str, code: impl Fn() -> String) -> Result<Value, Outcome> {
+    fn lookup(&mut self, step: &Step, side: Side, setup: &str, code: &str) -> Result<Value, Outcome> {
         let limit = self.now() + step.timeout.unwrap_or(STEP_TIMEOUT);
         loop {
-            let found = self.ask(side, step.player, setup, &code(), 2.0).map_err(|error| Outcome::fail(format!("the lookup failed: {error}")))?;
+            let found = self.ask(side, step.player, setup, code, 2.0).map_err(|error| Outcome::fail(format!("the lookup failed: {error}")))?;
             match found["state"].as_str() {
                 Some("wait") | Some("none") if self.now() < limit && self.advance(CHUNK) && self.can_advance() => {}
                 _ => return Ok(found),
@@ -2478,7 +2579,7 @@ impl<'a> Run<'a> {
         let token = engine::token();
         let setup = self.gui_lib(step.player);
         let code = CLICK.replace("@QUERY@", &luau_string(query)).replace("@TOKEN@", &luau_string(&token));
-        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+        let found = match self.lookup(step, Side::Client, &setup, &code) {
             Ok(found) => found,
             Err(outcome) => return outcome,
         };
@@ -2488,7 +2589,7 @@ impl<'a> Run<'a> {
         }
         let (x, y) = (found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
         let path = found["path"].as_str().unwrap_or(query).to_string();
-        self.mark();
+        self.mark(step.times);
         if let Err(error) = self.press(step.player, x, y) {
             return Outcome { target: Some(path), ..Outcome::fail(error) };
         }
@@ -2505,7 +2606,7 @@ impl<'a> Run<'a> {
         let token = engine::token();
         let setup = self.gui_lib(step.player);
         let code = TEXT.replace("@QUERY@", &luau_string(into)).replace("@TOKEN@", &luau_string(&token));
-        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+        let found = match self.lookup(step, Side::Client, &setup, &code) {
             Ok(found) => found,
             Err(outcome) => return outcome,
         };
@@ -2514,7 +2615,7 @@ impl<'a> Run<'a> {
             return self.missing(&found, "TextBox", into, listed);
         }
         let path = found["path"].as_str().unwrap_or(into).to_string();
-        self.mark();
+        self.mark(step.times);
         let enter = |down| UiInput::Key { code: "Return".into(), down, processed: false };
         let typed = self.press(step.player, found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0))
             .and_then(|_| self.input(step.player, [UiInput::Text(text.to_string())], 1))
@@ -2593,7 +2694,7 @@ impl<'a> Run<'a> {
     fn bound(&mut self, step: &Step, name: &str, hold: f64) -> Outcome {
         let setup = self.names_lib(step.player);
         let code = BOUND.replace("@NAME@", &luau_string(name)).replace("@HOLD@", &hold.max(FRAME).to_string());
-        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+        let found = match self.lookup(step, Side::Client, &setup, &code) {
             Ok(found) => found,
             Err(outcome) => return outcome,
         };
@@ -2633,14 +2734,14 @@ impl<'a> Run<'a> {
         let limit = self.now() + step.timeout.unwrap_or(STEP_TIMEOUT);
         loop {
             // an InvokeServer the server never answers blocks until the step's timeout
-            let found = match self.ask(Side::Client, step.player, &setup, &code, step.timeout.unwrap_or(STEP_TIMEOUT)) {
+            let mut found = match self.ask(Side::Client, step.player, &setup, &code, step.timeout.unwrap_or(STEP_TIMEOUT)) {
                 Ok(found) => found,
                 Err(error) if error.contains("still running") => return Outcome::fail(format!("{remote}:InvokeServer got no answer ({error}); is OnServerInvoke set on the server?")),
                 Err(error) => return Outcome::fail(error),
             };
             match found["state"].as_str() {
                 Some("ready") => {
-                    let value = if found["invoked"] == true { Some(found["value"].clone()) } else { None };
+                    let value = if found["invoked"] == true { Some(found["value"].take()) } else { None };
                     return Outcome { ok: true, target: found["path"].as_str().map(str::to_string), value, ..Default::default() };
                 }
                 Some("none") if self.now() < limit && self.advance(CHUNK) && self.can_advance() => {}
@@ -2657,7 +2758,7 @@ impl<'a> Run<'a> {
         let timeout = step.timeout.unwrap_or(STEP_TIMEOUT);
         let setup = self.names_lib(step.player);
         let code = PROMPT.replace("@QUERY@", &luau_string(query)).replace("@TOKEN@", &luau_string(&token)).replace("@TIMEOUT@", &timeout.to_string());
-        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+        let found = match self.lookup(step, Side::Client, &setup, &code) {
             Ok(found) => found,
             Err(outcome) => return outcome,
         };
@@ -2665,7 +2766,7 @@ impl<'a> Run<'a> {
             let listed = if found["count"].as_u64() == Some(0) { "the Workspace has no ProximityPrompt" } else { "see similar" };
             return self.missing(&found, "ProximityPrompt", query, listed);
         }
-        self.mark();
+        self.mark(step.times);
         let path = found["path"].as_str().unwrap_or(query).to_string();
         let limit = self.now() + timeout + found["hold"].as_f64().unwrap_or(0.0) + 1.0;
         let mut result = None;
@@ -2694,7 +2795,7 @@ impl<'a> Run<'a> {
     // the error carries the condition's last value
     fn watch_for(&mut self, code: &str, side: Side, player: usize, timeout: f64) -> Result<f64, String> {
         let token = engine::token();
-        let chunk = format!("local function swCheck() {}{}\nend\n{}", self.env(player), engine::body(code), WATCHER.replace("@TOKEN@", &luau_string(&token)).replace("@TIMEOUT@", &timeout.to_string()));
+        let chunk = format!("local function swCheck() {}{code}\nend\n{}", self.env(player), WATCHER.replace("@TOKEN@", &luau_string(&token)).replace("@TIMEOUT@", &timeout.to_string()));
         if self.eval(side, player, "", &chunk, 2.0)? == true {
             return Ok(self.now());
         }
@@ -2738,7 +2839,7 @@ impl<'a> Run<'a> {
                     Outcome::fail(self.stopped().unwrap_or_else(|| "the run stopped".into()))
                 }
             }
-            Wait::Until(code) => match self.until(code, step.side, step.player, step.timeout.unwrap_or(default_timeout)) {
+            Wait::Until(code) => match self.until(&code.body, step.side, step.player, step.timeout.unwrap_or(default_timeout)) {
                 Ok(_) => Outcome::done(),
                 Err(why) => Outcome::fail(format!("wait: {why}")),
             },
@@ -2755,7 +2856,7 @@ impl<'a> Run<'a> {
             .replace("@DOWN@", &down.to_string())
             .replace("@ROOT@", &luau_string(root))
             .replace("@LIMIT@", &self.plan.shown(10).to_string());
-        let found = self.ask(Side::Client, player, &setup, &code, 2.0)?;
+        let mut found = self.ask(Side::Client, player, &setup, &code, 2.0)?;
         if found["state"] != "ready" {
             let similar = strings(&found["similar"]);
             return Err(format!("no GUI named {root:?} in the PlayerGui{}", if similar.is_empty() { String::new() } else { format!("; it has: {}", similar.join(", ")) }));
@@ -2765,16 +2866,16 @@ impl<'a> Run<'a> {
         if total > 0 {
             // per-kind counts only matter when the list was cut
             if found["groups"].as_u64().unwrap_or(total) as usize > found["issues"].as_array().map_or(0, Vec::len) {
-                report["counts"] = found["counts"].clone();
+                report["counts"] = found["counts"].take();
             }
-            report["list"] = found["issues"].clone();
+            report["list"] = found["issues"].take();
         }
         // images often run past the edge on purpose; report a count, not issues
         let images = found["images"].as_u64().unwrap_or(0);
         if images > 0 {
             report["images_cut"] = json!(images);
             if self.plan.full {
-                report["images_cut_list"] = found["image_list"].clone();
+                report["images_cut_list"] = found["image_list"].take();
             }
         }
         if found["parked"].as_u64().unwrap_or(0) > 0 && self.plan.full {
@@ -2823,7 +2924,7 @@ impl<'a> Run<'a> {
             Action::Wait(wait) => self.wait(wait, step, WAIT_TIMEOUT),
             Action::Run(code) => {
                 let setup = self.env(step.player);
-                match self.eval(step.side, step.player, &setup, code, step.timeout.unwrap_or(STEP_TIMEOUT)) {
+                match self.eval(step.side, step.player, setup, &code.body, step.timeout.unwrap_or(STEP_TIMEOUT)) {
                     Ok(value) => Outcome { ok: true, value: (!value.is_null()).then_some(value), ..Default::default() },
                     Err(error) => Outcome::fail(error),
                 }
@@ -2836,50 +2937,28 @@ impl<'a> Run<'a> {
     }
 
     fn sample(&mut self) {
-        if self.plan.watch.is_empty() || !self.running() {
+        let Some(chunk) = self.watch_chunk else { return };
+        if !self.running() {
             return;
         }
-        let mut chunk = String::from("local swOut = {} local function swTake(index, check) local ok, value = pcall(check) swOut[index] = if ok then { v = value } else { e = tostring(value) } end\n");
-        let env = self.env(0);
-        for (index, (_, code)) in self.plan.watch.iter().enumerate() {
-            chunk.push_str(&format!("swTake({}, function() {env}{}\nend)\n", index + 1, engine::body(code)));
-        }
-        chunk.push_str("return swOut");
-        let Ok(values) = self.eval(self.plan.side, 0, "", &chunk, 2.0) else { return };
+        let Ok(mut values) = self.eval(self.plan.side, 0, "", chunk, 2.0) else { return };
         for (index, watched) in self.watched.iter_mut().enumerate() {
-            let item = &values[index];
-            let failed = item["e"].is_string();
-            let value = if failed { json!({ "error": plain(item["e"].as_str().unwrap_or("")) }) } else { item.get("v").cloned().unwrap_or(Value::Null) };
-            // the first value that evaluates is the baseline; before that the game is still loading
-            if watched.from.is_none() {
-                if failed {
-                    watched.to = Some(value);
-                    continue;
-                }
-                watched.from = Some(value.clone());
-                watched.values.push(value.clone());
-            } else if watched.to.as_ref() != Some(&value) {
-                watched.changes += 1;
-                if watched.values.len() < 12 {
-                    watched.values.push(value.clone());
-                }
-            }
-            watched.to = Some(value);
+            watched.sample(values.get_mut(index));
         }
     }
 
     // taken after the target is found, so waiting for it is not counted as the step's effect
-    fn mark(&mut self) {
+    fn mark(&mut self, times: u32) {
         if self.base.is_none() && !self.plan.watch.is_empty() {
             self.sample();
-            self.base = Some(self.watched.clone());
+            self.base = Some(self.watched.iter().map(|watch| watch.before_step(times)).collect());
         }
     }
 
     fn step(&mut self, index: usize, step: &Step) -> Result<(bool, Value), String> {
         let errors = self.log.problems.errors;
         self.sample();
-        let started = self.watched.clone();
+        let started = self.watched.iter().map(|watch| watch.before_step(step.times)).collect();
         self.base = None;
         let quiet = matches!(step.action, Action::Wait(_) | Action::Layout(_) | Action::Capture(_));
         let every = step.every.unwrap_or(if quiet { 0.0 } else { SETTLE });
@@ -3019,7 +3098,7 @@ impl<'a> Run<'a> {
                 entry.insert("target".into(), json!(target));
             }
         }
-        if let Some(value) = &outcome.value {
+        if let Some(value) = outcome.value {
             entry.insert("value".into(), self.shorten(value));
         }
         if let Some(layout) = outcome.layout {
@@ -3027,10 +3106,8 @@ impl<'a> Run<'a> {
         }
         let mut changed = Map::new();
         for ((name, _), (now, was)) in self.plan.watch.iter().zip(self.watched.iter().zip(&before)) {
-            if now.changes > was.changes {
-                changed.insert(name.clone(), if step.times > 1 { json!(now.changes - was.changes) } else { json!([was.to, now.to]) });
-            } else if was.from.is_none() && now.from.is_some() {
-                changed.insert(name.clone(), json!([Value::Null, now.to]));
+            if let Some(change) = now.change(was, step.times) {
+                changed.insert(name.clone(), change);
             }
         }
         if !changed.is_empty() {
@@ -3046,9 +3123,9 @@ impl<'a> Run<'a> {
         Ok((outcome.ok, Value::Object(entry)))
     }
 
-    fn shorten(&self, value: &Value) -> Value {
+    fn shorten(&self, value: Value) -> Value {
         if self.plan.full {
-            return value.clone();
+            return value;
         }
         // say how much was cut, or a partial value reads as the whole one
         let cut = |text: &str, max: usize| {
@@ -3059,16 +3136,21 @@ impl<'a> Run<'a> {
             let kept: String = text.chars().take(max).collect();
             Some(json!(format!("{kept}… [{} more characters: report=\"full\" shows all]", length - max)))
         };
-        match value {
-            Value::String(text) => cut(text, 300).unwrap_or_else(|| value.clone()),
-            Value::Array(_) | Value::Object(_) => cut(&value.to_string(), 600).unwrap_or_else(|| value.clone()),
-            other => other.clone(),
-        }
+        match &value {
+            Value::String(text) => cut(text, 300),
+            Value::Array(_) | Value::Object(_) => cut(&value.to_string(), 600),
+            _ => None,
+        }.unwrap_or(value)
     }
 }
 
 struct Played {
     perf: Option<Value>,
+    load_ms: Option<u128>,
+    engine_ms: u128,
+    warmup_ms: u128,
+    scenario_ms: u128,
+    finish_ms: u128,
     diagnostics: Option<Value>,
     visual: Option<Value>,
     device: Option<String>,
@@ -3156,6 +3238,7 @@ struct Media<'a> {
     identity: Option<PlayIdentity>,
     persist: bool,
     seed: Option<kiu_engine::datastore_admin::StoreCopy>,
+    watch: OnceCell<Option<String>>,
 }
 
 pub(crate) fn initial_data(folder: &Path, needed: bool) -> Result<Option<kiu_engine::datastore_admin::StoreCopy>, String> {
@@ -3276,10 +3359,13 @@ fn play_once(
         session.collect_effects(&shared, 0.);
         session.warm_hud(&shared);
     }
+    let watch = media.watch.get_or_init(|| watch_chunk(plan, &stage.players));
+    let environments = [const { OnceCell::new() }; MAX_PLAYERS];
     let mut run = Run {
         visual,
         plan,
         players: &stage.players,
+        environments: &environments,
         shared: shared.clone(),
         started: if plan.output.is_some() { startup } else { Instant::now() },
         perf: plan.perf.clone().map(|options| {
@@ -3290,6 +3376,7 @@ fn play_once(
         cap: plan.seconds,
         log: PlayLog::new(plan.limit, plan.full),
         stop: None,
+        watch_chunk: watch.as_deref(),
         watched: vec![Watched::default(); plan.watch.len()],
         base: None,
         clock: pace::Clock::new(allowance.clone(), plan.real),
@@ -3298,8 +3385,9 @@ fn play_once(
     };
     run.drain();
     run.pass(WARM_UP);
+    let ready_ms = startup.elapsed().as_millis();
 
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(plan.steps.len());
     let mut failed = None;
     for (index, step) in plan.steps.iter().enumerate() {
         // skip steps of a kicked player; on Roblox they are gone
@@ -3313,10 +3401,11 @@ fn play_once(
             entry["frames"] = json!(v.frames);
             v.record_step(index + 1, step.action.field(), ok, run.frames, entry.get("value"));
         }
-        let why = entry["why"].as_str().unwrap_or("it failed").to_string();
-        steps.push(entry);
         if !ok && (!step.optional || run.stop.is_some()) {
-            failed = Some((index + 1, why));
+            failed = Some((index + 1, entry["why"].as_str().unwrap_or("it failed").to_string()));
+        }
+        steps.push(entry);
+        if failed.is_some() {
             break;
         }
     }
@@ -3334,6 +3423,7 @@ fn play_once(
         run.pass(f64::from(run.remaining()) * FRAME);
     }
     run.sample();
+    let scenario_end_ms = startup.elapsed().as_millis();
     // Probes and the automatic layout audit can advance the engine past the scenario.
     let mut perf = run.perf.take().map(|session| session.finish(&run.engine));
     let played = run.now();
@@ -3345,9 +3435,13 @@ fn play_once(
     let probe = match (&plan.probe, finished) {
         (Some((code, side)), true) => {
             let setup = run.env(0);
-            let result = run.eval(*side, 0, &setup, code, 30.0);
+            let result = run.eval(*side, 0, setup, code, 30.0);
             Some(match result {
-                Ok(value) => json!({ "finished": true, "value": value }),
+                Ok(value) => {
+                    let mut probe = json!({ "finished": true });
+                    probe["value"] = value;
+                    probe
+                }
                 Err(error) if run.stop.is_some() || error.contains("still running") => json!({ "finished": false, "note": error }),
                 Err(error) => json!({ "finished": true, "error": { "message": error } }),
             })
@@ -3422,6 +3516,11 @@ fn play_once(
         perf,
         diagnostics,
         visual: run.visual.map(|v| plan.visual_report(v, play_ms)),
+        load_ms: None,
+        engine_ms: play_ms,
+        warmup_ms: ready_ms.saturating_sub(play_ms),
+        scenario_ms: scenario_end_ms.saturating_sub(ready_ms),
+        finish_ms: startup.elapsed().as_millis().saturating_sub(scenario_end_ms),
         device: device.map(|d| d.label.clone()),
         ok,
         steps_ok,
@@ -3444,24 +3543,26 @@ fn play_once(
 
 // --- report ---
 
-fn watch_json(plan: &Plan, played: &Played) -> Option<Value> {
+fn watch_json(plan: &Plan, watched: Vec<Watched>) -> Option<Value> {
     if plan.watch.is_empty() {
         return None;
     }
     let mut out = Map::new();
-    for ((name, _), watched) in plan.watch.iter().zip(&played.watched) {
-        let mut item = json!({ "from": watched.from, "to": watched.to, "changes": watched.changes });
+    for ((name, _), watched) in plan.watch.iter().zip(watched) {
+        let mut item = json!({ "from": null, "to": null, "changes": watched.changes });
+        item["from"] = watched.from.unwrap_or_default();
+        item["to"] = watched.to.unwrap_or_default();
         if plan.full {
-            item["values"] = json!(watched.values);
+            item["values"] = Value::Array(watched.values);
         } else if watched.changes > 1 {
-            let mut seen: Vec<&Value> = Vec::new();
-            for value in &watched.values {
+            let mut seen = Vec::new();
+            for value in watched.values {
                 if !seen.contains(&value) {
                     seen.push(value);
                 }
             }
             if seen.len() > 2 && seen.len() <= 8 {
-                item["seen"] = json!(seen);
+                item["seen"] = Value::Array(seen);
             }
         }
         out.insert(name.clone(), item);
@@ -3470,9 +3571,19 @@ fn watch_json(plan: &Plan, played: &Played) -> Option<Value> {
 }
 
 fn show(value: &Option<Value>) -> String {
+    const LIMIT: usize = 40;
     match value {
-        Some(Value::String(text)) => clip(text, 40),
-        Some(other) => clip(&other.to_string(), 40),
+        Some(Value::String(text)) => clip(text, LIMIT),
+        Some(other) => {
+            // One extra character distinguishes an exact fit. A split UTF-8 suffix is past the cut.
+            let mut bytes = [0; 4 * (LIMIT + 1)];
+            let mut available = &mut bytes[..];
+            if serde_json::to_writer(&mut available, other).is_err() && !available.is_empty() {
+                return clip(&other.to_string(), LIMIT);
+            }
+            let left = available.len();
+            clip(&String::from_utf8_lossy(&bytes[..bytes.len() - left]), LIMIT)
+        }
         None => "nil".into(),
     }
 }
@@ -3565,19 +3676,25 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
                 Value::Object(item)
             })
             .collect();
-        out.insert("kicked".into(), json!(kicked));
+        out.insert("kicked".into(), Value::Array(kicked));
     }
     if !played.steps.is_empty() {
-        out.insert("steps".into(), json!(played.steps));
+        out.insert("steps".into(), Value::Array(std::mem::take(&mut played.steps)));
     }
     if played.skipped > 0 {
         out.insert("steps_skipped".into(), json!(played.skipped));
     }
-    if let Some(watch) = watch_json(plan, played) {
+    if let Some(watch) = watch_json(plan, std::mem::take(&mut played.watched)) {
         out.insert("watch".into(), watch);
     }
     out.insert("stopped".into(), json!(played.stopped));
     let mut time = json!({ "played": round(played.played), "real": round(played.real) });
+    if let Some(load) = played.load_ms {
+        time["phases_ms"] = json!({
+            "load": load, "engine": played.engine_ms, "warmup": played.warmup_ms,
+            "scenario": played.scenario_ms, "finish": played.finish_ms,
+        });
+    }
     if let Some(speed) = plan.speed {
         time["speed"] = json!(speed);
     }
@@ -3586,11 +3703,11 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         time["speed_achieved"] = json!((played.played / played.real * 10.0).round() / 10.0);
     }
     out.insert("time".into(), time);
-    if let Some(layout) = &played.layout {
-        out.insert("layout".into(), layout.clone());
+    if let Some(layout) = played.layout.take() {
+        out.insert("layout".into(), layout);
     }
-    if let Some(probe) = &played.probe {
-        out.insert("probe".into(), probe.clone());
+    if let Some(probe) = played.probe.take() {
+        out.insert("probe".into(), probe);
     }
     if plan.full {
         let (shown, dropped) = played.log.output();
@@ -3604,7 +3721,7 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         if dropped > 0 {
             out.insert("output_dropped".into(), json!(dropped));
         }
-        out.insert("engine_gaps".into(), played.gaps.clone());
+        out.insert("engine_gaps".into(), played.gaps.take());
     } else {
         if assets > 0 {
             out.insert("assets_failed".into(), json!(assets));
@@ -3631,9 +3748,10 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         let distinct = played.log.problems.distinct_errors();
         if errors > 0 {
             out.insert("error_count".into(), json!(errors));
-            out.insert("errors".into(), json!(list));
-            if distinct > list.len() {
-                out.insert("errors_more".into(), json!(distinct - list.len()));
+            let count = list.len();
+            out.insert("errors".into(), Value::Array(list));
+            if distinct > count {
+                out.insert("errors_more".into(), json!(distinct - count));
             }
         }
         // skip the engine's own notice that the stores are local
@@ -3680,8 +3798,8 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
     }
     let mut report = Value::Object(out);
     played.log.annotate(&mut report);
-    if let Some(diagnostics) = &played.diagnostics {
-        api_diagnostics::attach(&mut report, diagnostics.clone());
+    if let Some(diagnostics) = played.diagnostics.take() {
+        api_diagnostics::attach(&mut report, diagnostics);
     }
     report
 }
@@ -3698,8 +3816,8 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
         "replication: server and clients share one DataModel (what a client must not see or change, lag, network ownership)".to_string(),
         "Roblox services: real DataStores (local here), purchases, badges, teleports, chat filter".to_string(),
     ];
-    out.push("os.clock(): same-frame UI changes may share a timestamp. Use separate ticks for clock-dependent assertions".into());
-    out.push("PreloadAsync: completion is not guaranteed by a warm asset cache. Step timeouts use simulation time".into());
+    out.push("os.clock(): UI changes in one frame can share a timestamp. Check on separate ticks".into());
+    out.push("PreloadAsync: a warm cache can still time out. Steps use simulation time".into());
     let assets: usize = runs.iter().map(|r| r.log.assets).sum();
     if assets > 0 {
         out.push(format!("assets: {assets} did not load (see assets_failed): code that reads a mesh's size or a sound's length may act differently"));
@@ -3750,10 +3868,20 @@ pub(crate) fn scripted_with(
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
     let plan = Plan::parse(request, stage.players.len())?;
+    scripted_plan(plan, load, stage, assets_failed, active, persist)
+}
+
+pub(crate) fn scripted_plan(
+    plan: Plan, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool,
+    active: Option<avatar::Session<'_>>, persist: bool,
+) -> Result<Value, String> {
+    if !(1..=MAX_PLAYERS).contains(&plan.players) || stage.players.len() != plan.players {
+        return Err("the number of players differs from the validated plan".into());
+    }
     let started = Instant::now();
     if plan.edit {
         let mut report = plan.inspect(load()?, started, assets_failed, active.map(|session| session.run))?;
-        if request.get("asset_auth").is_none() {
+        if plan.guest_markers {
             visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
         }
         if plan.strict_apis {
@@ -3765,17 +3893,23 @@ pub(crate) fn scripted_with(
     let identity = active.as_ref().and_then(|run| run.appearance(&local.name, local.user_id));
     // Freeze the starting saves before the first device can write to the profile.
     let seed = initial_data(&stage.data_dir.join("datastores"), !persist || plan.devices.len() > 1)?;
-    let mut media = Media { run: active.map(|session| session.run), identity, persist, seed };
+    let mut media = Media { run: active.map(|session| session.run), identity, persist, seed, watch: OnceCell::new() };
     let mut load_ms = 0;
     let mut runs = Vec::new();
     for (index, device) in plan.devices.iter().enumerate() {
+        let device_start = if index == 0 { started } else { Instant::now() };
         media.persist = persist && index == 0;
         let data_dir = if index == 0 { stage.data_dir.clone() } else { stage.temp.join(format!("device-{index}")) };
         settle();
         let doc = load()?;
-        load_ms = started.elapsed().as_millis();
-        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, &media)?);
+        load_ms = device_start.elapsed().as_millis();
+        let mut played = play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, &media)?;
+        // A worker can answer a later check from this report without running its scenario.
+        played.load_ms = (!plan.check).then_some(load_ms);
+        runs.push(played);
     }
+    drop(media);
+    let mut uncovered = not_covered(&plan, &runs, stage);
     let mut report = if let [only] = runs.as_mut_slice() {
         run_json(&plan, only, stage)
     } else {
@@ -3809,11 +3943,10 @@ pub(crate) fn scripted_with(
     }
     if let Some(dir) = &plan.output {
         report["visual"]["load_ms"] = json!(load_ms);
-        if request.get("asset_auth").is_none() {
+        if plan.guest_markers {
             visual::guest_markers(dir, &mut report);
         }
     }
-    let mut uncovered = not_covered(&plan, &runs, stage);
     let unrendered = visual::unrendered(&report["visual"]);
     if unrendered > 0 {
         uncovered.push(format!("ViewportFrame: {unrendered} visible in a capture were not drawn (viewport_frames_not_rendered); an empty frame there is not the game's"));
@@ -3911,8 +4044,8 @@ impl Plan {
         let mut report = json!({"ok":failed.is_none() && !incomplete,"steps_ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
             "render_incomplete":incomplete,
             "not_covered":["visuals: Kiu renderer. ForceField may appear flat. Confirm material fidelity in Studio."],
-            "time":{"real":round(started.elapsed().as_secs_f64()),"played":0},
-            "visual":visual});
+            "time":{"real":round(started.elapsed().as_secs_f64()),"played":0}});
+        report["visual"] = visual;
         if unrendered > 0 {
             report["engine_gaps"] = json!({ "total": 0, "not_rendered": unrendered_gap(unrendered) });
         }
@@ -3929,7 +4062,7 @@ impl Run<'_> {
         let setup = self.env(step.player);
         let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
         let code = WORLD_CLICK.replace("@TOP@", &top.to_string()).replace("@TOKEN@", &luau_string(&token)).replace("@PATH@", &luau_string(path));
-        let point = match self.ask(Side::Client, step.player, &setup, &code, STEP_TIMEOUT) {
+        let point = match self.ask(Side::Client, step.player, setup, &code, STEP_TIMEOUT) {
             Ok(v) => v,
             Err(e) => return Outcome::fail(e),
         };
@@ -4008,6 +4141,137 @@ mod log_tests {
 
     fn scripted() -> LogMode<'static> {
         LogMode::Scripted { players: &[], now: 2.0 }
+    }
+
+    #[test]
+    fn gui_setup_keeps_the_current_view_and_player_on_one_line() {
+        for (env, top, width, height) in [("local player = p1 ", 0., 720., 480.), ("local player = p2 ", 36., 1234.5, 638.)] {
+            let setup = gui_setup(env, top, width, height);
+            let gui = GUI_LIB.replace("@TOP@", &top.to_string()).replace("@WIDTH@", &width.to_string()).replace("@HEIGHT@", &height.to_string());
+            assert_eq!(setup, format!("{env} {} {}", engine::one_line(NAMES_LIB), engine::one_line(&gui)));
+        }
+    }
+
+    #[test]
+    fn watch_limit_precedes_luau_compilation() {
+        let oversized = vec!["1 +"; 21];
+        let error = Plan::parse(&json!({"watch":oversized}), 1).err().unwrap();
+        assert!(error.contains("21 expressions"));
+    }
+
+    #[test]
+    fn watch_source_keeps_each_players_lookup_and_both_kinds_of_body() {
+        let players = [Player { name: "A".into(), user_id: -7 }, Player { name: "B".into(), user_id: -8 }];
+        let empty = Plan::parse(&json!({}), players.len()).unwrap();
+        assert!(watch_chunk(&empty, &players).is_none());
+        let plan = Plan::parse(&json!({"watch":["p2.Name", "local who = player; return who.Name"]}), players.len()).unwrap();
+        let source = watch_chunk(&plan, &players).unwrap();
+        assert_eq!(source.matches("GetPlayerByUserId(-8)").count(), 2);
+        assert_eq!(source.matches("player.Character").count(), 2);
+        assert!(source.contains("return p2.Name"));
+        assert!(source.contains("local who = player; return who.Name"));
+        assert!(engine::syntax_error(&source).is_none());
+    }
+
+    #[test]
+    fn large_repeated_watches_keep_their_indices_and_line_endings() {
+        let players = [Player { name: "Guest".into(), user_id: -1 }];
+        let mut plan = Plan::parse(&json!({}), 1).unwrap();
+        let code = format!("return player.Name -- {}", "é".repeat(2048));
+        plan.watch = (1..=20).map(|index| (index.to_string(), code.clone())).collect();
+        let chunk = watch_chunk(&plan, &players).unwrap();
+        let env = player_env(&players, 0);
+        let mut lines = chunk.split_once('\n').unwrap().1;
+        for i in 1..=20 {
+            let call = format!("swTake({i}, function() {env}{code}\nend)\n");
+            lines = lines.strip_prefix(call.as_str()).unwrap();
+        }
+        assert_eq!(lines, "return swOut");
+    }
+
+    #[test]
+    fn probe_preparation_preserves_statements_and_defers_syntax_errors() {
+        for (source, body) in [
+            ("player.Name", "return player.Name"),
+            ("local p = player\nreturn p.Name", "local p = player\nreturn p.Name"),
+            ("1 +", "1 +"),
+        ] {
+            let request = json!({"probe":source, "probe_target":"client", "device":["phone","pc"]});
+            let plan = Plan::parse(&request, 1).unwrap();
+            assert_eq!(plan.probe, Some((body.to_string(), Side::Client)));
+        }
+        assert!(Plan::parse(&json!({"watch":"1 +"}), 1).is_err());
+    }
+
+    #[test]
+    fn validated_plan_refuses_a_different_player_count_before_loading() {
+        let plan = Plan::parse(&json!({"players":2, "steps":[{"run":"p2.Name","as":2}]}), 2).unwrap();
+        let stage = Stage {
+            players: vec![Player { name: "Guest".into(), user_id: -1 }],
+            data_dir: PathBuf::new(), temp: PathBuf::new(), allow_http: false,
+        };
+        let error = scripted_plan(plan, &|| panic!("loaded the place"), &stage, &|| false, None, false).unwrap_err();
+        assert!(error.contains("number of players"));
+    }
+
+    #[test]
+    fn watch_values_keep_nil_errors_and_the_first_twelve_samples() {
+        let mut watch = Watched::default();
+        watch.sample(Some(&mut json!({"e":"step:1: loading"})));
+        assert!(watch.from.is_none());
+        assert_eq!(watch.to, Some(json!({"error":"loading"})));
+        watch.sample(Some(&mut json!({})));
+        watch.sample(None);
+        watch.sample(Some(&mut json!({"e":"step:1: absent"})));
+        for n in 1..=13 {
+            let mut sample = json!({"v":{"n":n}});
+            watch.sample(Some(&mut sample));
+            assert_eq!(sample["v"], Value::Null);
+        }
+        let plan = Plan::parse(&json!({"watch":"player.Name","report":"full"}), 1).unwrap();
+        let report = watch_json(&plan, vec![watch]).unwrap();
+        let item = &report["player.Name"];
+        assert_eq!(item["from"], Value::Null);
+        assert_eq!(item["to"], json!({"n":13}));
+        assert_eq!(item["changes"], 14);
+        assert_eq!(item["values"].as_array().unwrap().len(), 12);
+        assert_eq!(item["values"][0], Value::Null);
+        assert_eq!(item["values"][1], json!({"error":"absent"}));
+        assert_eq!(item["values"][11], json!({"n":10}));
+    }
+
+    #[test]
+    fn watch_summary_matches_clipped_compact_json_at_character_boundaries() {
+        assert_eq!(show(&None), "nil");
+        assert_eq!(show(&Some(json!("a\nb"))), "a\nb");
+        for value in [
+            Value::Null, json!([1, false]), json!(["x".repeat(36)]), json!(["x".repeat(37)]),
+            json!({"a":"\n\"".repeat(200)}), json!(["\u{1f41f}".repeat(200)]),
+        ] {
+            let expected = clip(&value.to_string(), 40);
+            assert_eq!(show(&Some(value)), expected);
+        }
+    }
+
+    #[test]
+    fn step_changes_use_the_last_value_and_only_count_repetitions() {
+        let mut watch = Watched::default();
+        let empty = watch.before_step(1);
+        watch.to = Some(json!({"error":"loading"}));
+        assert_eq!(watch.change(&empty, 1), None);
+        watch.from = Some(Value::Null);
+        watch.to = Some(Value::Null);
+        assert_eq!(watch.change(&empty, 1), Some(json!([null, null])));
+        watch.to = Some(json!({"level":4}));
+        watch.changes = 12;
+        let before = watch.before_step(1);
+        let repeated = watch.before_step(3);
+        assert!(repeated.to.is_none());
+        assert_eq!(watch.change(&before, 1), None);
+        watch.to = Some(json!({"level":6}));
+        watch.changes += 2;
+        assert_eq!(watch.change(&before, 1), Some(json!([{"level":4}, {"level":6}])));
+        assert_eq!(watch.change(&repeated, 3), Some(json!(2)));
     }
 
     #[test]
@@ -4328,6 +4592,7 @@ mod log_tests {
         }
         let mut played = Played {
             perf: None, diagnostics: None, visual: None, device: None, ok: true, steps_ok: true,
+            load_ms: None, engine_ms: 0, warmup_ms: 0, scenario_ms: 0, finish_ms: 0,
             steps: vec![], failed: None, skipped: 0, until: None, watched: vec![],
             stopped: "steps done".into(), played: 2.0, real: 0.0, log,
             gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![], fault: None,
@@ -4445,6 +4710,30 @@ mod perf_tests {
     }
 
     #[test]
+    fn a_check_repeats_actions_and_observes_fresh_values_with_no_extra_ticks() {
+        let read = "workspace:GetAttribute('Round') or 0";
+        let ready = "workspace:GetAttribute('Round') == 3";
+        let result = blank(json!({
+            "mode":"check", "seconds":1, "watch":{"round":read}, "until":ready, "probe":read,
+            "steps":[
+                {"run":"local n = (workspace:GetAttribute('Round') or 0) + 1\nworkspace:SetAttribute('Round', n)\nreturn {n, n*2}",
+                 "times":3, "expect":"workspace:GetAttribute('Round') > 0"},
+                {"wait":ready},
+                {"run":read,"every":0}
+            ]
+        }));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["time"]["played"], 0.5);
+        assert_eq!(result["steps"][0]["changed"]["round"], 3);
+        assert_eq!(result["steps"][0]["value"], json!([3,6]));
+        assert_eq!(result["steps"][1]["wait"], ready);
+        assert_eq!(result["steps"][2]["run"], read);
+        assert_eq!(result["steps"][2]["value"], 3);
+        assert_eq!(result["watch"]["round"], json!({"from":0,"to":3,"changes":3,"seen":[0,1,2,3]}));
+        assert_eq!(result["probe"], json!({"finished":true,"value":3}));
+    }
+
+    #[test]
     fn ui_can_observe_equal_same_frame_clocks_and_a_later_explicit_tick() {
         let code = r#"
             local title = Instance.new("TextLabel")
@@ -4523,7 +4812,7 @@ mod perf_tests {
         };
         for (step, passed) in [(json!({"wait":0.1}), true), (json!({"click":[-1,0]}), false)] {
             let plan = Plan::parse(&json!({"seconds":2, "steps":[step]}), 1).unwrap();
-            let media = Media { run: None, identity: None, persist: false, seed: None };
+            let media = Media { run: None, identity: None, persist: false, seed: None, watch: OnceCell::new() };
             let doc = Doc::new(kiu_core::io::new_place(true));
             let mut played = play_once(&plan, None, doc, &stage.data_dir, &stage, &|| false, &media).unwrap();
             assert_eq!((played.steps_ok, played.ok), (passed, passed));
@@ -4743,7 +5032,7 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let media = Media { run: None, identity: None, persist: false, seed: None };
+        let media = Media { run: None, identity: None, persist: false, seed: None, watch: OnceCell::new() };
         let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, &media);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());
@@ -4762,6 +5051,28 @@ mod perf_tests {
         assert_eq!(report["perf"]["frames"], 45);
         assert_eq!(report["perf"]["trends"]["frames"], json!([45]));
         assert_eq!(report["perf"]["metrics"]["virtual_seconds"], 0.75);
+    }
+
+    #[test]
+    fn scripted_play_times_each_device_without_profiling_but_omits_phases_for_checks() {
+        let touch = "game:GetService('UserInputService').TouchEnabled";
+        let play = blank(json!({
+            "mode":"play", "device":["phone","pc"], "seconds":1, "steps":[{"wait":0.1}],
+            "on":"client", "watch":{"touch":touch}, "probe":touch, "probe_target":"client"
+        }));
+        let runs = play["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for (run, expected) in runs.iter().zip([true, false]) {
+            assert_eq!(run["probe"], json!({"finished":true,"value":expected}));
+            assert_eq!(run["watch"]["touch"], json!({"from":expected,"to":expected,"changes":0}));
+            assert!(run.get("perf").is_none());
+            for phase in ["load", "engine", "warmup", "scenario", "finish"] {
+                assert!(run["time"]["phases_ms"][phase].is_u64(), "{phase}: {run}");
+            }
+        }
+        let check = blank(json!({"mode":"check", "seconds":1, "steps":[{"wait":0.1}]}));
+        assert!(check["time"]["played"].is_number());
+        assert!(check["time"].get("phases_ms").is_none());
     }
 }
 

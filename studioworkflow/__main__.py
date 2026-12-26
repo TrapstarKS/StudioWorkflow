@@ -12,8 +12,9 @@ import sqlite3
 import sys
 import time
 
-from . import __version__
+from . import __version__, play_control, play_history, play_options, play_plan, play_sheet_cli
 from .cli_input import LIMIT, Parser, json_value, standard_input
+from .config import EXPECT_PLACE, require_expected_place
 
 
 def Workspace(root, **options):
@@ -60,6 +61,8 @@ def only_place(root):
 
 
 JSON_OPTIONS = ("steps", "players", "watch", "perf", "replication", "ids", "asset_paths")
+PLAY_COMMANDS = {"play-control": play_control, "play-plan": play_plan,
+                 "play-report": play_history, "play-sheet": play_sheet_cli}
 
 
 def play_command(args):
@@ -73,7 +76,8 @@ def play_command(args):
                                       "asset_limit", "reset_failed_assets", "from_run", "asset_rest", "asset_scope",
                                       "asset_timeout", "asset_bytes", "asset_cache", "follow_requires", "preload_ui",
                                       "real_seconds", "mode", "device", "report", "force", "local_scripts", "probe",
-                                      "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http")
+                                      "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http",
+                                      "validate_only", *play_options.FIELDS)
                if (value := getattr(args, key, None)) is not None}
     options = playtest.asset_options(options)
     if sum(getattr(args, field, None) == "-" for field in JSON_OPTIONS) > 1:
@@ -117,6 +121,8 @@ def play_command(args):
         game = SimpleNamespace(root=root, state=root / ".studio-workflow")
     origin = None
     if args.command == "play-test":
+        if options.get("validate_only"):
+            return mcp.validate_play(game, options)
         job = mcp.start_kiu_play(game, options)
     else:
         if options.get("asset_auth") != "studio":
@@ -161,6 +167,8 @@ def live_command(args):
     if len(code.encode("utf-8")) > LIMIT:
         raise ValueError("live-luau code exceeds 1 MiB")
     with contextlib.closing(mcp.Game(args.root)) as game:
+        if EXPECT_PLACE in os.environ:
+            require_expected_place(game.config, args.place)
         result = mcp.tool_live_luau(game, {"code": code, "place": args.place, "timeout": args.timeout,
                                            "read_only": args.read_only, "confirm": args.confirm})
     if not isinstance(result, dict) or type(result.get("ok")) is not bool:
@@ -285,6 +293,19 @@ def parser():
     overlay.add_argument("--local-scripts", action="store_true", default=None,
                          help="overlay the workspace scripts (with --file, give --place)")
     overlay.add_argument("--script", action="append", help="overlay one script under studio/<place>/Files (repeatable)")
+    overlay.add_argument("--script-root", metavar="DIR", help="overlay scripts from a directory inside the workspace")
+    play.add_argument("--create-folders", action="store_true", default=None,
+                      help="create missing parent folders for overlaid scripts in the isolated copy")
+    play.add_argument("--validate-only", action="store_true", default=None,
+                      help="check the request offline without exporting a place, joining the queue or running Play")
+    play.add_argument("--worker", choices=("auto", "dedicated"), help="worker selection (default auto)")
+    play.add_argument("--task", metavar="ID", help="task label for the project Play budget")
+    play.add_argument("--queue-wait", type=float, metavar="SECONDS",
+                      help="maximum wait for a Play slot in seconds (0-600, default 0)")
+    play.add_argument("--baseline", metavar="REPORT_ID", help="compare errors with a saved Play report")
+    play.add_argument("--sheet", action="store_true", default=None, help="build a comparison sheet from capture steps")
+    play.add_argument("--save-report", action="store_true", default=None,
+                      help="save a compact report in the workspace and return its report ID")
     play.add_argument("--user", help="simulate a username or UserId without logging in")
     play.add_argument("--seconds", type=float, help="game seconds")
     play.add_argument("--real-seconds", type=float, help="wall-clock budget in seconds")
@@ -310,6 +331,8 @@ def parser():
     play.add_argument("--players", help="player count or JSON array of simulated players")
     play.add_argument("--perf", nargs="?", const="true", help="collect performance data with optional JSON settings")
     play.add_argument("--replication", help="JSON replication settings for isolated clients on a local file")
+    for module in PLAY_COMMANDS.values():
+        module.register(commands)
     live = commands.add_parser("live-luau", aliases=["live_luau"], allow_abbrev=False,
                                help="use an already connected Team Create observer, with the live_luau safeguards")
     live.add_argument("--place", help=PLACE_HELP)
@@ -337,8 +360,12 @@ def parser():
                         help="Claude Code configuration directory (CLAUDE_CONFIG_DIR) to install into; repeat for several")
     for name in ("serve", "run", "stop", "doctor", "uninstall"):
         commands.add_parser(name)
+    recover = commands.add_parser("recover-observer", allow_abbrev=False,
+                                  help="check a stopped legacy Team Create observer before archiving its record")
+    recover.add_argument("--place", required=True, help="configured place alias")
+    recover.add_argument("--confirm", action="store_true", help="archive the verified record and retire its session")
     update = commands.add_parser("update", allow_abbrev=False, help="refresh the plugin and skill or just native binaries")
-    update.add_argument("--binaries", action="store_true", help="only install or build the native binaries")
+    update.add_argument("--binaries", action="store_true", help="preview native binary repair, or apply it with --confirm")
     update.add_argument("--confirm", action="store_true", help="authorize the binaries-only operation")
     update.add_argument("--no-restart", action="store_true", help="leave the running bridge alone")
     projects = commands.add_parser("projects", help="manage a collection of independent game workspaces")
@@ -414,6 +441,9 @@ def parser():
     syntax.add_argument("--place", help=PLACE_HELP)
     syntax.add_argument("--path", action="append", help="only this file (relative to studio/<place>/Files); repeatable")
     syntax.add_argument("--limit", type=int, default=50)
+    batch = commands.add_parser("rbxl-batch", help="run up to 64 offline read requests with one place reader")
+    batch.add_argument("--file", required=True, type=Path)
+    batch.add_argument("plan", help="JSON file with an array of read requests, or - for standard input")
     rbxl = commands.add_parser("rbxl", help="inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: "
                                             "tree, find, scan, get, export, run")
     rbxl.add_argument("--file", required=True, type=Path)
@@ -476,14 +506,16 @@ def parser():
     operation.add_argument("id")
     packages = commands.add_parser("packages", help="list Studio packages that contain scripts")
     packages.add_argument("--place", help=PLACE_HELP)
-    publish = commands.add_parser("package-publish", help="publish a package version from Studio (dry run without --confirm)")
+    publish = commands.add_parser("package-publish", allow_abbrev=False,
+                                  help="publish a package version from Studio (dry run without --confirm)")
     publish.add_argument("--place", required=True)
     publish.add_argument("--package", required=True, help="package ID, root path or root name")
     publish.add_argument("--confirm", action="store_true", help="export from Studio and upload the new version")
     publish.add_argument("--wait", type=float, default=60, help="seconds to wait for the Studio export")
     publish.add_argument("--offline", action="store_true",
                          help="build the version from the cached published package and local Files, without Studio")
-    create = commands.add_parser("package-create", help="upload a .rbxm/.rbxmx as a new package asset (dry run without --confirm)")
+    create = commands.add_parser("package-create", allow_abbrev=False,
+                                 help="upload a .rbxm/.rbxmx as a new package asset (dry run without --confirm)")
     create.add_argument("--file", required=True, type=Path)
     create.add_argument("--name", required=True)
     create.add_argument("--description", default="")
@@ -518,10 +550,11 @@ def parser():
     studio_resolve.add_argument("--place", required=True)
     progress_option(studio_resolve)
     studio_saved = commands.add_parser(
-        "studio-saved", help="check save timing or inspect one version with --path and/or --targets",
+        "studio-saved", allow_abbrev=False, help="check save timing, selected content or all scripts in one version",
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
                      "Use --path to verify selected script contents by hash and --targets for stored properties "
-                     "and attributes in the same version. Reads only. No save request or proof of authorship."))
+                     "and attributes in the same version. Use --all-scripts separately to compare the entire "
+                     "Files script inventory. Reads only. No save request or proof of authorship."))
     studio_saved.add_argument("--place", help=PLACE_HELP)
     studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
     studio_saved.add_argument("--targets", action="append", metavar="JSON",
@@ -529,11 +562,17 @@ def parser():
                                    '[{"path":["Workspace","Door"],"class":"Part","property":"Anchored",'
                                    '"type":"Bool","expected":true}]. Use attribute instead of property for '
                                    'Bool, String, Int32 or Float64 (safe integer expected).')
-    studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
+    studio_saved.add_argument("--all-scripts", action="store_true",
+                              help="compare all scripts by path and hash (requires --version and --studio-auth)")
+    studio_saved.add_argument("--studio-auth", action="store_true",
+                              help="authorize the existing Studio account to read this version for --all-scripts")
+    studio_saved.add_argument("--version", type=int,
+                              help="required for --all-scripts, defaults to latest for --path or --targets")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
     studio_saved.add_argument("--timeout", type=float, help=argparse.SUPPRESS)  # play_test, with a saved copy to play
-    fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts and the default sky of Roblox Studio from "
-                                                     "Roblox for pictures (dry run without --confirm)")
+    fonts = commands.add_parser("studio-fonts", allow_abbrev=False,
+                                help="on Linux, download the fonts and the default sky of Roblox Studio from "
+                                     "Roblox for pictures (dry run without --confirm)")
     fonts.add_argument("--confirm", action="store_true")
     commands.add_parser("key-check", help="check the Open Cloud key: scopes and access to every configured place")
     studio_close = commands.add_parser(
@@ -544,7 +583,7 @@ def parser():
                      "the close request. Reconnecting the observer is a separate action requiring its own approval."))
     studio_close.add_argument("--place", help=PLACE_HELP)
     progress_option(studio_close)
-    studio_publish = commands.add_parser("studio-publish",
+    studio_publish = commands.add_parser("studio-publish", allow_abbrev=False,
                                          help="publish the latest saved version to players via Open Cloud, no Studio needed (dry run without --confirm)")
     studio_publish.add_argument("--place", required=True)
     studio_publish.add_argument("--from", dest="source", help="place alias to copy from (e.g. test); default: --place")
@@ -559,7 +598,8 @@ def parser():
     publish_history.add_argument("--place")
     publish_history.add_argument("--limit", type=int, default=50)
     publish_history.add_argument("--offset", type=int, default=0)
-    restart = commands.add_parser("servers-restart", help="restart live servers of places (dry run without --confirm)")
+    restart = commands.add_parser("servers-restart", allow_abbrev=False,
+                                  help="restart live servers of places (dry run without --confirm)")
     restart.add_argument("--place", dest="places", required=True, action="append", help="repeat for several places")
     restart.add_argument("--all-versions", action="store_true", help="also restart servers already on the newest version")
     restart.add_argument("--bleed-minutes", type=int, default=0, help="stop matchmaking and shut down after N minutes")
@@ -569,7 +609,6 @@ def parser():
     refresh.add_argument("--place", required=True)
     refresh.add_argument("--package", required=True, help="package ID, root path or root name; 'all' for every package")
     refresh.add_argument("--wait", type=float, default=120, help="seconds to wait for the Studio download")
-    # People often write `studioworkflow status --root GAME`, so accept --root after the command too.
     for command in dict.fromkeys((*commands.choices.values(), *project_commands.choices.values())):
         command.add_argument("--root", dest="command_root", type=Path, default=argparse.SUPPRESS,
                              help=argparse.SUPPRESS)
@@ -713,17 +752,25 @@ def played(mcp, game, name, data):
     route = {"place": data["place"]} if data.get("place") else {}
     result = mcp.call_tool(game, name, data)
     try:
+        poll = dict(route)
+        if name == "play_test" and data.get("report") == "full":
+            poll["report"] = "full"
+        if isinstance(result, dict) and result.get("running"):
+            target = game.resolved if isinstance(game, mcp.Unconfigured) else game
+            if isinstance(target, mcp.Catalog) or mcp.play_wait({}, target) < 1:
+                poll["wait"] = 1
         while isinstance(result, dict) and result.get("running"):
-            result = mcp.call_tool(game, name, {"run_id": result["run_id"], **route})
+            result = mcp.call_tool(game, name, {"run_id": result["run_id"], **poll})
     except KeyboardInterrupt:
         mcp.call_tool(game, name, {"run_id": result["run_id"], "cancel": True, **route})
         raise
     if isinstance(result, dict) and result.get("truncated") and "next_offset" in result:
-        text, offset = "", 0  # play_test also has the pages of seed_assets
+        parts, offset = [], 0  # play_test also has the pages of seed_assets
         while offset is not None:
             page = mcp.call_tool(game, "play_test", {"run_id": result["run_id"], "report_offset": offset, **route})
-            text, offset = text + page["report_json"], page["next_offset"]
-        return json.loads(text)
+            parts.append(page["report_json"])
+            offset = page["next_offset"]
+        return json.loads("".join(parts))
     return result
 
 
@@ -766,8 +813,28 @@ def invoke(args):
         return result
 
 
+PLACE_OPERATIONS = {
+    "live-luau", "live_luau", "recover-observer", "checkpoint", "apply", "rebase", "checkout", "release", "resume",
+    "pause-outbound", "unpause-outbound", "package-publish", "package-refresh", "servers-restart",
+    "studio-open", "studio-close", "studio-save", "studio-resolve-save", "studio-publish",
+}
+
+
+def guard_targets(args, config):
+    aliases = getattr(args, "places", None)
+    if aliases is None:
+        aliases = [args.place]
+    elif isinstance(aliases, str):
+        aliases = [alias.strip() for alias in aliases.split(",")]
+    for alias in aliases:
+        require_expected_place(config, alias)
+
+
 def execute(args):
     args.root = workspace_root(args)
+    if EXPECT_PLACE in os.environ and args.command in PLACE_OPERATIONS:
+        from .config import read_config
+        guard_targets(args, read_config(args.root))
     if args.command in ("call", "change", "finish", "place-diff", "place_diff") or (
             args.command == "read" and getattr(args, "batch", None) is not None):
         return invoke(args)
@@ -782,8 +849,12 @@ def execute(args):
     if args.command == "update":
         from . import installation
         if args.binaries or args.confirm:
-            if not (args.binaries and args.confirm) or args.no_restart:
-                raise ValueError("For binaries only, specify update --binaries --confirm without --no-restart")
+            if not args.binaries or args.no_restart:
+                raise ValueError("Use update --binaries [--confirm] without --no-restart")
+            if not args.confirm:
+                plan = installation.binary_update_plan(args.root)
+                return {"ok": True, "state": "dry_run", "confirm_required": True,
+                        "binaries": plan["binaries"], "action": plan["action"]}
             return installation.update_binaries(args.root)
         return installation.update(args.root, restart=not args.no_restart)
     if args.command == "status" and (args.tools or getattr(args, "mode", None)):
@@ -793,18 +864,26 @@ def execute(args):
     if args.command == "doctor":
         from .diagnostics import doctor
         return doctor(args.root)
+    if args.command == "recover-observer":
+        from .observer_recovery import recover
+        return recover(args.root, args.place, confirm=args.confirm)
     if args.command == "studio-fonts":
         from .studio_fonts import fetch
         return fetch(confirm=args.confirm)
     if args.command == "rbxl":
         return rbxl_command(args)
+    if args.command == "rbxl-batch":
+        from . import rbxl_batch
+        return rbxl_batch.read(args.file, json_value("-" if args.plan == "-" else "@" + args.plan, "plan"))
     if args.command in ("play-test", "seed-assets", "seed_assets"):
         return play_command(args)
+    if args.command in PLAY_COMMANDS:
+        return PLAY_COMMANDS[args.command].execute(args)
     if args.command in ("live-luau", "live_luau"):
         return live_command(args)
     if args.command in ONE_PLACE and not args.place and getattr(args, "places", None) is None:
         args.place = only_place(args.root)
-    if args.command == "syntax":  # compares nothing with the place, so it needs no index
+    if args.command == "syntax":
         from .config import read_config
         from .syntax import check_syntax
         places = read_config(args.root)["places"]
@@ -812,7 +891,15 @@ def execute(args):
             raise unknown_place(args.place, places)
         return check_syntax(args.root.resolve(), args.place, args.path, max(1, args.limit))
     if args.command == "studio-saved":
-        args.place = args.place or only_place(args.root)
+        if args.all_scripts or args.studio_auth:
+            if not (args.all_scripts and args.studio_auth):
+                raise ValueError("Use --all-scripts and --studio-auth together with --version")
+            if args.version is None or not 1 <= args.version <= 2**53 - 1:
+                raise ValueError("--all-scripts requires --version with a positive safe integer")
+            if any(value is not None for value in (args.path, args.targets, args.sha256, args.timeout)):
+                raise ValueError("Use --all-scripts without --path, --targets, --sha256 or --timeout")
+            from . import saved_inventory
+            return saved_inventory.check(args)
         if args.path is not None or args.version is not None or args.sha256 is not None or args.targets is not None:
             from . import saved_content
             targets = None
@@ -841,6 +928,8 @@ def execute(args):
 def workspace_command(args, resources, read_only, waiting):
     def open_index(read_only):
         workspace = Workspace(args.root, read_only=read_only)
+        if EXPECT_PLACE in os.environ and args.command in PLACE_OPERATIONS:
+            guard_targets(args, workspace.config)
         if waiting or args.command in ("apply", "rebase", "checkout", "release", "resume"):
             resources.callback(workspace.close)
             workspace.pool_connections(size=1)
@@ -1019,13 +1108,16 @@ def _left_by_a_crash(workspace):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        if args.command == "call":  # the same tools as an MCP client has
+        if args.command == "call":
             from . import mcp_bridge
             with mcp_bridge.auto_start():
                 result = execute(args)
         else:
             result = execute(args)
         if result is not None:
+            if args.command == "rbxl-batch":
+                print(json.dumps(result, separators=(",", ":")))
+                return 0 if result["ok"] else 1
             text = json.dumps(result, ensure_ascii=False, indent=2)
             try:
                 text.encode(sys.stdout.encoding or "utf-8")
@@ -1033,7 +1125,7 @@ def main(argv=None):
                 # A Windows console code page cannot show every character, such as the claude CLI's check marks.
                 text = json.dumps(result, indent=2)
             print(text)
-        if (args.command in ("change", "call", "studio-save", "studio-resolve-save", "finish")
+        if (args.command in ("change", "call", "studio-save", "studio-resolve-save", "finish", *PLAY_COMMANDS)
                 and isinstance(result, dict) and result.get("ok") is False):
             return 1
         if args.command == "studio-save" and result.get("state") not in ("saved", "nothing_new"):
@@ -1044,7 +1136,8 @@ def main(argv=None):
             return 1
         if args.command in ("play-test", "seed-assets", "seed_assets", "live-luau", "live_luau") and result.get("ok") is not True:
             return 1
-        if args.command == "studio-saved" and (args.path is not None or args.targets is not None) and result.get("ok") is not True:
+        if (args.command == "studio-saved" and (args.all_scripts or args.path is not None or args.targets is not None)
+                and result.get("ok") is not True):
             return 1
         if args.command == "projects" and result.get("ok") is False:
             return 1

@@ -47,11 +47,13 @@ def flatten(suite):
 
 
 class Result(unittest.TestResult):
-    """Sends one answer per test. `names` are the tests of this job, which may share a class or module fixture."""
+    """Reports each test as it ends. A fixture can still fail after its tests answered."""
 
     def __init__(self, worker, names):
         super().__init__()
-        self.worker, self.waiting, self.running = worker, list(names), None
+        self.worker, self.names, self.running = worker, names, None
+        self.answered = {}
+        self.shared = worker.recorder.available and names[0] in worker.shared
 
     def startTest(self, test):
         super().startTest(test)
@@ -68,11 +70,13 @@ class Result(unittest.TestResult):
         self.running = None
 
     def _answer(self, name, outcome, detail, seconds=0.0):
-        if name in self.waiting:
-            self.waiting.remove(name)
-        entered, extra = self.worker.recorder.seen()
+        previous = self.answered.get(name)
+        if previous not in ("failed", "error"):
+            self.answered[name] = outcome
+        # A shared fixture's dependencies are complete only after cleanup. A crash leaves them unknown.
+        entered, extra = (None, []) if self.shared else self.worker.recorder.seen()
         self.worker.answer(test=name, outcome=outcome, seconds=round(seconds, 3), entered=entered, extra=extra,
-                           detail="\n".join(detail)[-20000:])
+                           detail="\n".join(detail)[-20000:], previous=previous)
 
     def _note(self, outcome, test, text):
         if self.running:
@@ -80,8 +84,10 @@ class Result(unittest.TestResult):
                 self.outcome = outcome
                 self.detail.append(text)
             return
-        # A shared fixture failed or skipped, so the tests that depend on it never start.
-        for name in self.waiting[:] or [str(test)]:
+        # unittest names the fixture "tearDownClass (module.Class)" or "tearDownModule (module)".
+        owner = str(test).partition(" (")[2].removesuffix(")")
+        affected = [name for name in self.names if name.startswith(owner + ".")]
+        for name in affected or self.names:
             self._answer(name, outcome, [text])
 
     def _bad(self, outcome, test, error):
@@ -154,6 +160,14 @@ def skip_disk_waits():
     os.fsync = lambda descriptor: None
 
 
+def isolate_home():
+    # Explorer's registered AppData takes precedence over USERPROFILE on Windows.
+    if sys.platform == "win32" and (ROOT / "studioworkflow/installation.py").is_file():
+        from studioworkflow import installation
+        home = Path.home()
+        installation.user_home = lambda: home
+
+
 class Worker:
     """The child side. Jobs and answers use private copies of stdin and stdout, so a test can print or start a child."""
 
@@ -167,7 +181,7 @@ class Worker:
         for stream in (sys.stdout, sys.stderr):
             stream.reconfigure(errors="backslashreplace", line_buffering=True)
         self.recorder = impact.Recorder()
-        self.cases, self.names = {}, {}
+        self.cases, self.names, self.shared = {}, {}, set()
 
     def load(self, module):
         """Lists of tests. A class or module with a shared fixture stays whole, as unittest expects."""
@@ -184,6 +198,8 @@ class Worker:
                 group = f"{module}.{kind.__qualname__}"
             else:
                 group = name
+            if group != name:
+                self.shared.add(name)
             groups.setdefault(group, []).append(name)
             self.cases[name] = test
         return list(groups.values())
@@ -204,21 +220,32 @@ class Worker:
             self.answers.flush()
 
     def run(self):
+        first = True
         for line in self.jobs:
             job = json.loads(line)
             faulthandler.dump_traceback_later(LIMIT, exit=True)
-            self.recorder.begin()
+            if "module" in job:
+                self.recorder.begin()
+            if first:
+                isolate_home()
+                first = False
             if "module" in job:
                 groups = self.load(job["module"])
-                self.answer(module=job["module"], groups=groups, entered=self.recorder.seen()[0])
+                shared = [index for index, ids in enumerate(groups) if ids[0] in self.shared]
+                self.answer(module=job["module"], groups=groups, shared=shared, entered=self.recorder.seen()[0])
             else:
                 self.names.clear()
                 if self.stall:
                     self.stall.within = job["seconds"]
                 tests = [self.fresh(name) for name in job["tests"]]
                 self.recorder.begin()
-                unittest.TestSuite(tests)(Result(self, job["tests"]))
-                self.answer(done=True)
+                result = Result(self, job["tests"])
+                unittest.TestSuite(tests)(result)
+                if result.shared:
+                    entered, extra = self.recorder.seen()
+                    self.answer(done=True, entered=entered, extra=extra)
+                else:
+                    self.answer(done=True)
             faulthandler.cancel_dump_traceback_later()
 
 
@@ -239,6 +266,14 @@ class Child:
         self.log = folder / f"w{number}.log"
         self.job, self.current, self.shown = None, None, 0
         env = {**environment(), **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.folder))}
+        # Each worker has a disposable home for its Play queue.
+        home = self.folder / "home"
+        home.mkdir()
+        env["HOME"] = str(home)
+        if os.name == "nt":
+            local = home / "AppData" / "Local"
+            local.mkdir(parents=True)
+            env.update(USERPROFILE=str(home), LOCALAPPDATA=str(local))
         with self.log.open("wb") as log:
             self.process = subprocess.Popen([sys.executable, *(["-X", "utf8"] if sys.flags.utf8_mode else []),
                                              str(Path(__file__).resolve()), "--worker", "--stall", str(stall)],
@@ -247,9 +282,14 @@ class Child:
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
-        for line in self.process.stdout:
-            self.events.put((self, json.loads(line)))
-        self.events.put((self, None))
+        try:
+            for line in self.process.stdout:
+                self.events.put((self, json.loads(line)))
+        except (OSError, ValueError):
+            # A crash can split a reply. The scheduler must still receive the exit event.
+            self.process.kill()
+        finally:
+            self.events.put((self, None))
 
     def give(self, job):
         self.job, self.current = job, None
@@ -278,83 +318,100 @@ class Run:
         self.workers, self.folder, self.memory, self.repeat, self.stall = workers, folder, memory, repeat, stall
         self.events, self.children, self.started = queue.Queue(), [], 0
         self.results, self.listed, self.eager = {}, {}, {}
+        self.reported = {}
         self.runs, self.failures, self.crashes = Counter(), [], 0
 
     def spawn(self):
-        self.children.append(Child(self.started, self.folder, self.events, self.stall))
+        child = Child(self.started, self.folder, self.events, self.stall)
+        self.children.append(child)
         self.started += 1
+        return child
 
     def list_modules(self, modules):
         """Import the modules side by side. Everything waits for the list, because the longest tests go first."""
-        waiting = deque(sorted(modules, key=lambda name: -(TESTS / f"{name}.py").stat().st_size))
+        ordered = sorted(modules, key=lambda name: -(TESTS / f"{name}.py").stat().st_size)
         groups = []
 
         def answered(child, message):
             self.listed[message["module"]] = {name for ids in message["groups"] for name in ids}
+            self.memory.discovered(message["module"], message["groups"], message.get("shared", ()))
             groups.extend(message["groups"])
             for name, line in message["entered"]:
                 self.eager.setdefault(name, set()).add(line)
             child.job = None
 
-        self._loop(lambda child: {"module": waiting.popleft()} if waiting else None, answered)
+        self._loop(deque({"module": name} for name in ordered), answered)
         return groups
 
     def tests(self, groups):
-        def seconds(ids):
-            return sum(self.memory.seconds(name) or GUESS for name in ids)
-
-        jobs = deque(sorted((ids for ids in groups for _ in range(self.repeat)), key=seconds, reverse=True))
+        timed = ((sum(self.memory.seconds(name) or GUESS for name in ids), ids) for ids in groups)
+        ordered = sorted(timed, key=lambda item: item[0], reverse=True)
+        jobs = ({"tests": ids, "seconds": seconds / len(ids)} for seconds, ids in ordered)
 
         def answered(child, message):
             if message.get("done"):
+                reported = self.reported.pop(child, {})
+                if "entered" in message:  # Class and module cleanups ran after stopTest.
+                    for result in reported.values():
+                        if result["outcome"] in ("passed", "skipped"):
+                            result["entered"] = message["entered"]
+                            result["extra"] = [*result["extra"], *message["extra"]]
                 child.job = None
             elif "starting" in message:
                 child.current = message["starting"]
             else:
+                if message.get("previous") not in ("failed", "error"):
+                    self.reported.setdefault(child, {})[message["test"]] = message
                 self._finished(child, message)
 
-        def job(child):
-            if jobs:
-                ids = jobs.popleft()
-                return {"tests": ids, "seconds": seconds(ids) / len(ids)}
-
-        self._loop(job, answered)
+        self._loop(deque(job for job in jobs for _ in range(self.repeat)), answered)
         for name in {name for ids in groups for name in ids} - self.results.keys():
             self.failures.append(name)
             print(f"\nNO ANSWER: {name}", flush=True)
 
     def _finished(self, child, message):
         name = message["test"]
-        self.runs[name] += 1
+        previous = self.results.get(name)
+        if message.get("previous") and previous:
+            message["seconds"] = previous["seconds"]
+        else:
+            self.runs[name] += 1
         printed = child.printed()
         if message["outcome"] in ("failed", "error"):
-            self.failures.append(name)
+            if message.get("previous") not in ("failed", "error"):
+                self.failures.append(name)
             print(f"\n{message['outcome'].upper()}: {name}\n{message['detail']}{printed}", flush=True)
             message["entered"] = None
         elif message["outcome"] == "skipped":
             # Most skips are for an executable that is not built, and nothing the test ran says so.
             message["extra"] = [*message["extra"], ("", impact.NATIVE)]
-        previous = self.results.get(name)
-        if previous and previous["entered"] is None:
+        if previous and previous["outcome"] in ("failed", "error"):
             return
         self.results[name] = message
 
-    def _loop(self, take, answered):
-        while len(self.children) < self.workers:
-            self.spawn()
-        while True:
-            for child in self.children:
-                if child.job is None and (job := take(child)):
-                    child.give(job)
-            if all(child.job is None for child in self.children):
-                return
+    def _loop(self, waiting, answered):
+        active = min(self.workers, len(waiting))
+        for index in range(active):
+            child = self.children[index] if index < len(self.children) else self.spawn()
+            child.give(waiting.popleft())
+        while active:
             child, message = self.events.get()
             if message is None:
-                self._died(child)
+                self._died(child, waiting)
+                if child.job is None:  # already idle
+                    continue
+                if waiting:
+                    child = self.spawn()
             else:
                 answered(child, message)
+                if child.job is not None:
+                    continue
+            if waiting:
+                child.give(waiting.popleft())
+            else:
+                active -= 1
 
-    def _died(self, child):
+    def _died(self, child, waiting):
         """A crash or the time limit ends one worker. Its other tests go to a new one."""
         self.children.remove(child)
         code = child.process.wait()
@@ -363,12 +420,13 @@ class Run:
         self.crashes += 1
         tests = child.job.get("tests", ())
         name = child.current or (tests[0] if tests else child.job["module"])  # a fixture runs before the first test
+        reported = self.reported.pop(child, {})
         self._finished(child, {"test": name, "outcome": "error", "seconds": 0, "extra": [], "entered": None,
+                               "previous": reported.get(name, {}).get("outcome"),
                                "detail": f"The worker ended with code {code} during this test\n"})
-        self.spawn()
-        rest = tests[tests.index(name) + 1:] if name in tests else ()
+        rest = [test for test in tests if test != name and test not in reported]
         if rest:
-            self.children[-1].give({"tests": rest})
+            waiting.appendleft({"tests": rest, "seconds": child.job["seconds"]})
 
     def close(self):
         for child in self.children:
@@ -395,7 +453,7 @@ def keep(groups, wanted):
 def modules_of(patterns):
     """Only the files a name can be in. A bare method name needs all of them."""
     everything = sorted(path.stem for path in TESTS.glob("test_*.py"))
-    heads = [pattern.split(".", 1)[0] for pattern in patterns]
+    heads = list(dict.fromkeys(pattern.split(".", 1)[0] for pattern in patterns))
     return heads if all(head in everything for head in heads) else everything
 
 
@@ -434,7 +492,9 @@ def main(argv=None):
 
 def execute(args):
     began = monotonic()
-    tree, memory = impact.Tree(), impact.Memory(args.memory)
+    memory = impact.Memory(args.memory)
+    recording = impact.Recorder.available and not args.stall
+    tree = impact.Tree() if recording or (args.changed and memory.tests) else None
     folder = Path(tempfile.mkdtemp(prefix="swt")).resolve()
     run = Run(max(1, args.jobs), folder, memory, repeat=args.repeat, stall=args.stall)
     try:
@@ -443,21 +503,25 @@ def execute(args):
             print(f"{len(changed)} changed: " + ", ".join(
                 f"{name}:{block or 'module'}" for name, block in changed[:12]) + ("..." if len(changed) > 12 else ""))
             modules = {name.split(".", 1)[0] for name in stale} | relist
-            known = set(memory.tests)
             if args.list:
                 print(f"{len(stale)} known tests, and every new one of {len(relist)} changed test files")
                 return 0
-            groups = run.list_modules(modules)
-            groups = keep(groups, stale | {name for group in groups for name in group if name not in known})
+            if not modules and not tree.scans:
+                return summary(args, run, monotonic() - began)
+            groups = run.list_modules(module for module in modules if f"tests/{module}.py" in tree.files)
+            groups = keep(groups, stale | {name for group in groups for name in group
+                                           if name not in memory.tests or memory.tests[name]["needs"] is None})
         else:
             if args.changed:
                 print("Nothing recorded yet for this checkout: every test runs once.")
+                if args.list:
+                    return 0
             groups = run.list_modules(modules_of(args.names) if args.names else modules_of([""]))
             if args.names:
                 groups = keep(groups, select(groups, args.names))
         run.tests(groups)
         run.close()
-        if impact.Recorder.available and not args.stall:
+        if recording:
             memory.save(tree, run.results, run.eager, run.listed)
     finally:
         for child in run.children:

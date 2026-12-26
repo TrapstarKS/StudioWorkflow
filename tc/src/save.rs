@@ -24,6 +24,8 @@ pub(crate) struct Ticket {
     session: String,
     epoch: u64,
     request_id: String,
+    #[serde(default)]
+    sync_details: bool,
 }
 
 impl Ticket {
@@ -33,6 +35,7 @@ impl Ticket {
         }
         let ticket = Self::deserialize(body).map_err(|_| ())?;
         if ticket.place_id == 0
+            || (body.get("sync_details").is_some() && (!ticket.sync_details || ticket.op == SETTLED))
             || ticket.session.is_empty() || ticket.session.len() > 100
             || ticket.request_id.len() != 32
             || !ticket.request_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -148,18 +151,63 @@ fn healthy(health: &Value, alias: &str, count: usize) -> bool {
         && place["bridge_error"].is_null() && place["last_error"].is_null()
 }
 
-fn settled(session: &mut Session, scanned: Option<u64>) -> bool {
-    let client = &mut session.client;
-    scanned == Some(session.doc.version) && session.doc.bridge_events.is_empty()
-        && client.unsynced.is_empty() && client.degraded == 0 && !client.has_lacking()
-        && client.unconfirmed() == 0 && !client.drafts.has_unsubmitted()
-        && !client.has_events()
-        && !client.drafts.ids().any(|id| client.drafts.conflict(id) || client.drafts.awaiting_echo(id))
+#[derive(Debug, PartialEq, Eq)]
+struct SyncBlock(&'static str, Option<u64>);
+
+impl SyncBlock {
+    fn heartbeat(response: &Value) -> Self {
+        for (field, reason) in [
+            ("operations", "bridge_operations"), ("sync_issues", "sync_issues"),
+            ("package_exports", "package_exports"),
+        ] {
+            if let Some(items) = response[field].as_array().filter(|items| !items.is_empty()) {
+                return Self(reason, Some(items.len() as u64));
+            }
+        }
+        match response["sync_pending"].as_u64() {
+            Some(count) if count > 0 => Self("bridge_pending", Some(count)),
+            _ => Self("heartbeat_not_ready", None),
+        }
+    }
 }
 
-// The next heartbeat goes out only after this second, so a healthy session is briefly past it every time, and
-// for longer on a busy computer. That delays a request. It never ends one: once sent, the receipt waits for a
-// heartbeat that began after it, and a bridge that is gone interrupts the call from the main loop.
+fn sync_block(session: &mut Session, scanned: Option<u64>) -> Option<SyncBlock> {
+    let client = &mut session.client;
+    if scanned != Some(session.doc.version) {
+        return Some(SyncBlock("unscanned_version", None));
+    }
+    if !session.doc.bridge_events.is_empty() {
+        return Some(SyncBlock("bridge_events", Some(session.doc.bridge_events.len() as u64)));
+    }
+    if !client.unsynced.is_empty() {
+        return Some(SyncBlock("unsynced", Some(client.unsynced.len() as u64)));
+    }
+    if client.degraded != 0 {
+        return Some(SyncBlock("degraded", None));
+    }
+    if client.has_lacking() {
+        return Some(SyncBlock("lacking", None));
+    }
+    let unconfirmed = client.unconfirmed();
+    if unconfirmed != 0 {
+        return Some(SyncBlock("unconfirmed", Some(unconfirmed as u64)));
+    }
+    let unsubmitted = client.drafts.has_unsubmitted();
+    if !unsubmitted && client.has_events() {
+        return Some(SyncBlock("client_events", None));
+    }
+    for id in client.drafts.ids() {
+        if client.drafts.conflict(id) {
+            return Some(SyncBlock("draft_conflict", None));
+        }
+        if client.drafts.awaiting_echo(id) {
+            return Some(SyncBlock("draft_awaiting_echo", None));
+        }
+    }
+    unsubmitted.then_some(SyncBlock("draft_unsubmitted", None))
+}
+
+// A late heartbeat delays dispatch. A receipt requires a heartbeat that began after it.
 fn fresh(observer: &Observer) -> bool {
     observer.api_writable && observer.whole_heartbeat.elapsed() < Duration::from_secs(1)
 }
@@ -171,11 +219,31 @@ struct Call {
     queued: Instant,
     attempt: Option<Attempt>,
     receipt: Option<(Instant, u64)>,
+    sync: Option<SyncBlock>,
 }
 
 impl Call {
     fn interrupted(&self, reason: &'static str) -> Outcome {
         if self.attempt.is_some() { Outcome::Unconfirmed(reason) } else { Outcome::Blocked(reason) }
+    }
+
+    fn response(&self, result: Outcome) -> (u16, Value) {
+        let (status, mut body) = self.ticket.response(result);
+        if self.ticket.sync_details
+            && matches!(result, Outcome::Blocked("sync_pending") | Outcome::Unconfirmed("sync_pending"))
+            && let Some(SyncBlock(reason, count)) = &self.sync
+        {
+            let dispatch = match &self.attempt {
+                None => "not_sent",
+                Some(attempt) if attempt.sent.is_some() => "sent",
+                Some(_) => "unknown",
+            };
+            body["sync"] = json!({"reason": reason, "dispatch": dispatch});
+            if let Some(n) = count {
+                body["sync"]["count"] = json!(n);
+            }
+        }
+        (status, body)
     }
 
     fn receipt_after_heartbeat(&mut self, result: Option<Outcome>, heartbeat: Instant) -> Option<Outcome> {
@@ -211,11 +279,12 @@ impl Call {
             let saved = matches!(result, Outcome::Saved(_));
             let health = if saved { self.ticket.health(observer, status) } else { Health::Ready };
             if health == Health::Late {
-                return None; // The version is confirmed. The bridge gets until the deadline to say the rest.
+                return None;
             }
             if saved
                 && (health == Health::Wrong
-                    || !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
+                    || sync_block(session, observer.scanned_version).is_some()
+                    || !self.ticket.current(observer, session, status)
                     || stopping(stop) || Instant::now() >= self.deadline)
             {
                 return Some(Outcome::Unconfirmed("owner_unverified"));
@@ -226,7 +295,12 @@ impl Call {
         if observer.whole_heartbeat <= self.queued || !fresh(observer) {
             return None;
         }
-        if !observer.save_ready || !settled(session, observer.scanned_version) {
+        self.sync = if observer.save_ready {
+            sync_block(session, observer.scanned_version)
+        } else {
+            Some(SyncBlock("heartbeat_not_ready", None))
+        };
+        if self.sync.is_some() {
             return Some(Outcome::Blocked("sync_pending"));
         }
         match self.ticket.health(observer, status) {
@@ -234,7 +308,7 @@ impl Call {
             Health::Late => return None,
             Health::Wrong => return Some(Outcome::Blocked("bridge_not_ready")),
         }
-        if !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
+        if sync_block(session, observer.scanned_version).is_some() || !self.ticket.current(observer, session, status)
             || stopping(stop) || Instant::now() >= self.deadline
         {
             return Some(Outcome::Blocked("preflight_changed"));
@@ -326,8 +400,7 @@ impl Saves {
         self.interrupt("partial_edit");
     }
 
-    /// A request that Team Create can still answer keeps its place: its late receipt would pass for that of
-    /// the next one.
+    // A late receipt from a pending request could be mistaken for the next save's receipt.
     fn settle(&mut self, state: &mut SaveState) -> Outcome {
         if self.pending.is_some() || matches!(state, SaveState::Pending { .. }) {
             return Outcome::Blocked("save_state_busy");
@@ -358,7 +431,8 @@ impl Saves {
             "save_busy"
         } else {
             self.pending = Some(Call {
-                ticket, reply, deadline: accepted + DEADLINE, queued: Instant::now(), attempt: None, receipt: None,
+                ticket, reply, deadline: accepted + DEADLINE, queued: Instant::now(),
+                attempt: None, receipt: None, sync: None,
             });
             return;
         };
@@ -387,6 +461,13 @@ impl Saves {
         }
     }
 
+    pub fn interrupt_sync(&mut self, response: &Value) {
+        if let Some(call) = &mut self.pending {
+            call.sync = Some(SyncBlock::heartbeat(response));
+            self.interrupt("sync_pending");
+        }
+    }
+
     fn finish(&mut self, result: Outcome) {
         if let Some(call) = self.pending.take() {
             match result {
@@ -394,7 +475,7 @@ impl Saves {
                 Outcome::Unconfirmed(_) => self.uncertain = true,
                 _ => {}
             }
-            if call.reply.send(call.ticket.response(result)).is_err() && matches!(result, Outcome::Saved(_)) {
+            if call.reply.send(call.response(result)).is_err() && matches!(result, Outcome::Saved(_)) {
                 self.uncertain = true;
             }
             self.completed = Some(Instant::now());

@@ -160,6 +160,27 @@ fn a_write_in_one_world_is_not_seen_in_another() {
 }
 
 #[test]
+fn a_client_created_bindable_is_private_even_in_replicated_storage() {
+    const READ: &str = r#"
+        local callback = game:GetService("ReplicatedStorage"):FindFirstChild("LocalCallback")
+        return callback and callback.ClassName or "absent"
+    "#;
+    let report = play("private-bindable", 2, 2, vec![
+        on(1, r#"
+            local ReplicatedStorage = game:GetService("ReplicatedStorage")
+            local callback = Instance.new("BindableFunction")
+            callback.Name = "LocalCallback"
+            callback.Parent = ReplicatedStorage
+            local marker, reply = ReplicatedStorage.Echo:InvokeServer("received", callback)
+            return { private = reply == nil, marker = marker }"#),
+        on(0, READ), on(2, READ), on(1, READ),
+    ]);
+    let seen = values(&report);
+    assert_eq!(seen[0], json!({ "private": true, "marker": "received" }));
+    assert_eq!(seen[1..], [json!("absent"), json!("absent"), json!("BindableFunction")]);
+}
+
+#[test]
 fn a_client_keeps_its_reference_through_server_changes() {
     let report = play("deltas", 1, 0, vec![
         on(0, r#"

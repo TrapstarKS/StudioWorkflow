@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -81,6 +82,8 @@ def service_problem(root, port, problem):
 
 def studio_fix(root, places):
     for name, item in places.items():
+        if item.get("bridge_error") == "script_path_collision":
+            return f"Ask the editor of {name} to distinguish the colliding script or folder names, then wait for sync."
         if "plugin_no_contact_seconds" in item:
             return (f"Studio launched for {name}, but no recent plugin contact. Check localhost and HTTP permissions. "
                     "Wait for the owner to finish before changing the Studio session.")
@@ -96,6 +99,33 @@ def studio_fix(root, places):
     first = next(iter(places))
     return (f"Open a configured place in Edit mode ({command(root, 'studio-open', '--place', first)} or by hand) and "
             "accept the plugin's HTTP and script permissions")
+
+
+def _check_observers(workspace, check):
+    from . import edit_owner
+    for place in workspace.config["places"]:
+        owner = edit_owner.read(workspace, place)
+        if owner.why not in ("observer_record_invalid", "observer_lock_invalid", "session_mismatch",
+                             "session_invalid", "state_unreadable", "script_path_collision"):
+            continue
+        failure = owner.lacks()
+        fix = failure["next"]
+        if owner.why == "observer_record_invalid":
+            preview = command(workspace.root, "recover-observer", "--place", place)
+            fix = f"Check whether a stopped legacy observer can be recovered with {preview}. Do not delete its file."
+        check("observer", False, f"{place}: {failure['reason']}", fix, place=place, code=owner.why)
+
+
+def _check_reader(check):
+    from .binaries import query_status
+    reader = query_status()
+    if reader["reason"] == "missing":
+        detail = "Optional saved-place reader is not installed"
+        ok = True
+    else:
+        ok = reader["available"] and reader["stale"] is not True
+        detail = f"Saved-place reader selected by {reader['python']} ({reader['reason']})"
+    check("rbx_query", ok, detail, reader.get("action"), binary=reader)
 
 
 def doctor(root):
@@ -137,26 +167,34 @@ def doctor(root):
               "Re-run init if the installed plugin is missing; reopen Studio after installation", reinstall)
     except (ValueError, KeyError, OSError, TypeError):
         check("plugin", False, "Installation record is missing or invalid; re-run init with the same places", reinstall)
-    try:
-        workspace = Workspace(root, read_only=True)
-        result["places"] = workspace.status()
-        check("index", True, "Local source index is available")
-    except (ValueError, OSError) as error:
-        check("index", False, str(error), f"Start the bridge once so it creates the index: {command(root, 'run')}")
     target = SimpleNamespace(root=root, state=state, config=config, verified_owner=None)
 
     def remember_owner(owner):
         target.verified_owner = owner
 
     health, round_trip, problem = probe_health(target, on_verified=remember_owner)
+    bridge_places = health.get("status") if problem is None else None
+    try:
+        workspace = Workspace(root, read_only=True)
+        if isinstance(bridge_places, dict):
+            # Check the full local index, but leave the process listing to the bridge.
+            with workspace.connect() as connection:
+                workspace._status(connection)
+        else:
+            result["places"] = workspace.status()
+        check("index", True, "Local source index is available")
+    except (ValueError, OSError, sqlite3.Error) as error:
+        check("index", False, str(error), f"Start the bridge once so it creates the index: {command(root, 'run')}")
+    if isinstance(bridge_places, dict):
+        result["places"] = bridge_places
+    _check_observers(target, check)
+    _check_reader(check)
     if problem is not None:
         check("service", False, *service_problem(root, config["port"], problem), problem=problem)
         check("plugin_version", False, "Plugin comparison skipped until the workspace bridge can be verified",
               "Resolve the service check and run doctor again")
     else:
         check("service", True, "Authenticated local server is reachable", round_trip_ms=round_trip)
-        if isinstance(health.get("status"), dict):
-            result["places"] = health["status"]
         from . import code_fingerprint
         current = (health.get("code") or {}).get("fingerprint") == code_fingerprint()
         check("bridge_version", current, "The bridge runs this copy of StudioWorkflow" if current else

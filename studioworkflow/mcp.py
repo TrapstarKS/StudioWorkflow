@@ -41,11 +41,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import binaries, detached, edit_owner, observer_save, play_assets, replication, studio_session
+from . import binaries, detached, edit_owner, observer_save, play_assets, play_options, replication, studio_session
 from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_brief, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import instance_paths, studio_lifecycle, studio_reply
-from .config import read_config
+from .config import EXPECT_PLACE, read_config, require_expected_place
 from .workspace_memory import remember_workspace, remembered_workspace, workspace_memory
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -83,6 +83,9 @@ class NotLive(ToolError):
 
 def no_bridge(status):
     reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
+    if reason == "script_path_collision":
+        return ToolError("Observer bridge_error: script_path_collision. Request not queued (0 ms). "
+                         "Ask the editor to distinguish the colliding script or folder names, then wait for sync.")
     return ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
                      "Call connect without take_over to restore the bridge, then check status.")
 
@@ -651,7 +654,7 @@ def call_tool(target, name, arguments):
         return call_local(target, name, function, arguments)
     if name == "status":
         return catalog_status(target, arguments)
-    if name == "play_test" and "run_id" in arguments:
+    if name in ("play_test", "seed_assets") and "run_id" in arguments:
         # Keep the original route until we know which job "last" denotes.
         return function(target, arguments)
     if "place" in arguments and (name in ("studio_call", "studio_tools")
@@ -694,9 +697,33 @@ BRIDGE_TOOLS = {"status", "wait_synced", "finish", "apply", "hold", "change", "c
 BRIDGE_OWNERS = {"setup", "update", "connect", "disconnect", "studio"}
 
 
+def guard_place(game, name, arguments):
+    """Check the routed alias before starting a bridge or invoking a place operation."""
+    if (name in mcp_lanes.READS or name in mcp_lanes.OBSERVER_READS
+            or name in ("play_test", "seed_assets", "rbxl_query", "studio_tools", "help")
+            or name == "studio_call" and arguments.get("tool") in mcp_lanes.STUDIO_READS):
+        return False
+    require_expected_place(game.config, arguments.get("place"))
+    if name == "studio_call":
+        destination = arguments.get("arguments")
+        if ("local_file" in arguments or arguments.get("template")
+                or isinstance(destination, dict) and "file_path" in destination):
+            raise ToolError(f"{EXPECT_PLACE} requires a configured destination in Studio.")
+    try:
+        current = read_config(game.root)
+    except (OSError, ValueError, RecursionError):
+        raise ToolError(f"{EXPECT_PLACE} cannot verify the workspace configuration.") from None
+    if current != game.config:
+        raise ToolError(f"{EXPECT_PLACE} cannot verify a changed workspace. Restart this connector.")
+    return True
+
+
 def call_local(game, name, function, arguments):
     started = None
-    if mcp_bridge.AUTO_START and isinstance(game, Game) and name not in BRIDGE_OWNERS:
+    start = EXPECT_PLACE not in os.environ or guard_place(game, name, arguments)
+    if name == "play_test" and arguments.get("validate_only") is True:
+        start = False
+    if start and mcp_bridge.AUTO_START and isinstance(game, Game) and name not in BRIDGE_OWNERS:
         if name in BRIDGE_TOOLS:
             started = mcp_bridge.ensure(game)
         elif mcp_bridge.due(game):
@@ -2869,20 +2896,17 @@ def page_arguments(a, action):
 
 
 def run_arguments(a, action, absolute):
-    given = [key for key in ("code", "script", "args", "timeout") if a.get(key) is not None]
+    from .rbxl import _run_options
+    try:
+        _run_options({**a, "action": action})
+    except ValueError as error:
+        raise ToolError(str(error)) from error
     if action != "run":
-        if given:
-            raise ToolError(f"{', '.join(given)} only go with action=run")
         return []
-    texts = a.get("args") or []
-    if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
-        raise ToolError("args must be a list of texts")
-    if bool(a.get("code")) == bool(a.get("script")):
-        raise ToolError("run needs code (Luau text) or script (a .luau file), one of them")
     arguments = [f"--code={a['code']}"] if a.get("code") else [f"--run={absolute(a['script'])}"]
     if a.get("timeout") is not None:
-        arguments += ["--timeout", int(a["timeout"])]
-    return arguments + [f"--arg={text}" for text in texts]
+        arguments += ["--timeout", a["timeout"]]
+    return arguments + [f"--arg={text}" for text in a.get("args") or ()]
 
 
 def tool_rbxl_query(game, a):
@@ -3234,7 +3258,9 @@ MAX_WAITING_CALLS = 32
 PLAYS = {}
 # Launches that hold a slot before their job is registered, by workspace root.
 PLAY_STARTING = {}
-# Guards PLAYS, PLAY_STARTING, PLAY_TOPICS and the saved-place tables. Never held while a run is waited for.
+SEEDS_STARTING = {}
+# Guards PLAYS, PLAY_STARTING, SEEDS_STARTING, PLAY_TOPICS and the saved-place tables.
+# Never wait for a run or its answer lock under this lock.
 PLAY_LOCK = threading.RLock()
 PLAY_SOURCES = ("live", "saved", "last")
 # Another server's run may still open a saved copy it chose this recently.
@@ -3266,6 +3292,7 @@ def play_request(a, path):
     for field in playtest.SCRIPTED + ("on", "force"):
         if a.get(field) is not None:
             request[field] = a[field]
+    request.update(play_options.options(a))
     return request
 
 
@@ -3526,10 +3553,6 @@ def play_place(game, a, *, captures=None, hold=None):
         if not play_assets.positive_id(place_id):
             raise ToolError("Invalid live place identity")
 
-    def prepare_live(job):
-        job.saved_asset_place_id = place_id
-        exported.settle(job)
-
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
     if source == "last":
@@ -3548,17 +3571,25 @@ def play_place(game, a, *, captures=None, hold=None):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
     exported = PlaceCopy(last, path)
-    try:
-        game.live(key, "export", path=str(path))
-    except NotLive as error:
-        exported.close(cancelled=True)
-        kept = ', source="last" the copy a play_test last exported' if last.is_file() else ""
-        raise ToolError(f"play_test plays the live place and no observer is live for it ({error.detail}). Without "
-                        'connect (Roblox Studio may keep the place open): source="saved" plays the version last saved '
-                        f"to Roblox{kept}, file= a local .rbxl.") from error
-    except BaseException:
-        exported.close(cancelled=True)
-        raise
+
+    def prepare_live(job):
+        # A partial export must never become source=last.
+        job.raise_if_cancelled()
+        try:
+            game.live(key, "export", path=str(path))
+            job.raise_if_cancelled()
+        except NotLive as error:
+            exported.close(cancelled=True)
+            kept = ', source="last" the copy a play_test last exported' if last.is_file() else ""
+            raise ToolError(f"play_test plays the live place and no observer is live for it ({error.detail}). Without "
+                            'connect (Roblox Studio may keep the place open): source="saved" plays the version last saved '
+                            f"to Roblox{kept}, file= a local .rbxl.") from error
+        except BaseException:
+            exported.close(cancelled=True)
+            raise
+        job.saved_asset_place_id = place_id
+        exported.settle(job)
+
     return path, key, None, exported, prepare_live
 
 
@@ -3576,7 +3607,7 @@ def pending_plays():
     with PLAY_LOCK:
         unread = {}
         for started, (run_id, job) in enumerate(list(PLAYS.items())):
-            if not job.done.is_set():
+            if not job.done.is_set() or getattr(job, "_reading_answer", False) is True:
                 continue
             if job.abandoned or now - job.ended > PLAY_KEPT_SECONDS:
                 del PLAYS[run_id]
@@ -3597,7 +3628,7 @@ def project_plays(root):
 
 
 @contextlib.contextmanager
-def play_slot(root, limit=None):
+def play_slot(root, limit=None, *, queued=False, seeding=False):
     """Holds a place among the runs still playing. Yields the release, called under PLAY_LOCK with the new job's
     registration so that the run is never counted twice."""
     limit = MAX_PROJECT_PLAYS if limit is None else limit
@@ -3610,15 +3641,26 @@ def play_slot(root, limit=None):
                 PLAY_STARTING[root] -= 1
                 if not PLAY_STARTING[root]:
                     del PLAY_STARTING[root]
+                if seeding:
+                    SEEDS_STARTING[root] -= 1
+                    if not SEEDS_STARTING[root]:
+                        del SEEDS_STARTING[root]
 
     with PLAY_LOCK:
-        playing = [job.root for job in pending_plays().values() if not job.done.is_set()]
+        live = [job for job in pending_plays().values() if not job.done.is_set()]
+        playing = [job.root for job in live]
         playing += [starting for starting, count in PLAY_STARTING.items() for _ in range(count)]
-        if playing.count(root) >= limit or len(playing) >= MAX_SESSION_PLAYS:
+        # The shared queue enforces the project cap for Plays. Asset seeding only holds a
+        # local slot, so keep the local cap until all seeds in this workspace finish.
+        seed_busy = SEEDS_STARTING.get(root) or any(job.root == root and getattr(job, "seed_only", False) is True
+                                                  for job in live)
+        if len(playing) >= MAX_SESSION_PLAYS or (playing.count(root) >= limit and (not queued or seed_busy)):
             raise ToolError(f"Too many pending play tests: {limit} play at once in a workspace and "
                             f"{MAX_SESSION_PLAYS} in this server. Wait for one to finish, or cancel a run_id of "
                             "your own, before starting another.")
         PLAY_STARTING[root] = PLAY_STARTING.get(root, 0) + 1
+        if seeding:
+            SEEDS_STARTING[root] = SEEDS_STARTING.get(root, 0) + 1
     try:
         yield release
     finally:
@@ -3695,10 +3737,11 @@ def once_per_session(root, result, full):
 
 
 def told_before(root, topic):
-    """Under PLAY_LOCK. True from the second time on in this session."""
-    known = (root, topic) in PLAY_TOPICS
-    PLAY_TOPICS.add((root, topic))
-    return known
+    """True from the second time on in this session."""
+    with PLAY_LOCK:
+        known = (root, topic) in PLAY_TOPICS
+        PLAY_TOPICS.add((root, topic))
+        return known
 
 
 def isolated_play_preview(report):
@@ -3809,6 +3852,8 @@ TEXT_HINT = ("The picture has no interface text: no font for it was found. missi
              "with the fonts of the Roblox Studio installed on this computer.")
 PREVIEW_FIELDS = ("summary", "asset_summary", "worker_retired", "assets_failed_no_id", "assets_failed_no_id_omitted",
                   "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
+                  "failure_kind", "elapsed_ms", "timeout_ms", "os_diagnostic",
+                  "queue_ms", "worker_mode", "worker_peak_bytes", "report_id",
                   "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "captures_removed", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
@@ -3838,7 +3883,13 @@ def refused_assets(report):
     return counts
 
 
-def play_hints(report, preload_steps=()):
+def _server_invokes(steps, default_side):
+    return tuple(i for i, step in enumerate(steps[:200], 1)
+                 if isinstance(step, dict) and step.get("on", default_side) == "server"
+                 and isinstance(step.get("run"), str) and re.search(r":\s*Invoke\s*\(", step["run"]))
+
+
+def play_hints(report, preload_steps=(), invoke_steps=()):
     """Names a known dead end and what to do about it. Reads the failed steps, the probe, the game's own errors
     and the asset counters, never the output."""
     def strings(source):
@@ -3855,6 +3906,13 @@ def play_hints(report, preload_steps=()):
         hints.append(SCRIPT_SOURCE_HINT)
     if report.get("failed_step") in preload_steps or any("PreloadAsync" in text for text in failed):
         hints.append(PRELOAD_HINT)
+    if report.get("failed_step") in invoke_steps:
+        reason = report.get("reason")
+        if ((isinstance(reason, str) and "still running after" in reason)
+                or any(isinstance(s, dict) and s.get("i") == report["failed_step"]
+                       and s.get("ok") is False and "still running after" in str(s.get("why", "")) for s in steps[:200])):
+            hints.append("Check that the server has an OnInvoke handler. Ordinary Play shares client-created objects "
+                         "with the server. To check visibility, use a local file with isolated replication.")
     refused = refused_assets(report)
     retry = report.get("asset_failure_run") and report.get("asset_retry_count")
     excluded = False
@@ -4041,8 +4099,10 @@ def recording_note(progress):
 
 def play_preview(report):
     """What a caller needs before paging a large report. Small values are copied whole, never cut."""
+    from .playtest import compact_details
     preview = {key: report[key] for key in PREVIEW_FIELDS
                if report.get(key) is not None and len(compact_json(report[key])) <= PREVIEW_VALUE}
+    preview.update(compact_details(report, PREVIEW_VALUE))
     problems = report.get("problems")
     if isinstance(problems, dict):
         preview["problems"] = {key: value for key, value in problems.items() if type(value) is int}
@@ -4107,29 +4167,59 @@ def play_answer(run_id, job, wait, full, offset=None, *, tool="play_test"):
             return {"running": True, "cancelling": True, "run_id": run_id,
                     "elapsed_seconds": round(job.elapsed()), "note": "Cancellation pending. Poll this run_id again."}
         doing = "Still playing" if tool == "play_test" else "Still preparing"
+        queue = getattr(job, "queue_status", None)
+        if isinstance(queue, dict) and "position" in queue:
+            from . import play_queue
+            queue = play_queue.poll(job, queue)
+            doing = "Play queue paused" if queue.get("paused") else "Waiting for a Play slot"
         answer = {"running": True, "run_id": run_id, "elapsed_seconds": round(job.elapsed()),
                   "note": f'{doing}. Call {tool} again with run_id="{run_id}" for the report (it waits again), '
                           "or with cancel=true to stop it."}
+        if isinstance(queue, dict) and "position" in queue:
+            answer["queue"] = queue
         recording = getattr(job, "recording", None)
         if isinstance(recording, dict):
             answer["video"] = recording_progress(recording)
             answer["note"] += recording_note(answer["video"])
         return answer
-    # Calls for one run_id can wait side by side. The first to get here takes the single-use answer.
+    return take_play_answer(run_id, job, full, offset)
+
+
+def _answer_lock(job):
+    # A long capture may need several MiB of JSON. Only readers of the same run
+    # should wait for it. Always drop PLAY_LOCK before acquiring the per-run lock.
     with PLAY_LOCK:
-        return take_play_answer(run_id, job, full, offset)
+        if not hasattr(job, "_answer_lock"):
+            job._answer_lock = threading.Lock()
+        return job._answer_lock
+
+
+def _forget_play(run_id):
+    with PLAY_LOCK:
+        PLAYS.pop(run_id, None)
 
 
 def take_play_answer(run_id, job, full, offset):
-    if PLAYS.get(run_id) is not job:
-        raise no_play(run_id)
+    with _answer_lock(job):
+        with PLAY_LOCK:
+            if PLAYS.get(run_id) is not job:
+                raise no_play(run_id)
+            job._reading_answer = True
+        try:
+            return _read_play_answer(run_id, job, full, offset)
+        finally:
+            with PLAY_LOCK:
+                job._reading_answer = False
+
+
+def _read_play_answer(run_id, job, full, offset):
     if job.cancelled:
-        PLAYS.pop(run_id, None)
+        _forget_play(run_id)
         return {"cancelled": True, "run_id": run_id, "elapsed_seconds": round(job.elapsed())}
     if CALLS.gave_up():
         raise ToolError("Poll cancelled. Read this run_id again to retrieve the report.")
     if job.error is not None:
-        PLAYS.pop(run_id, None)
+        _forget_play(run_id)
         if isinstance(job.error, (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError)):
             raise ToolError(str(job.error)) from job.error
         raise job.error
@@ -4138,29 +4228,37 @@ def take_play_answer(run_id, job, full, offset):
         return job.answered  # the client can have lost it
     if job.report_json is None:
         report = job.result
+        text = None
         short, omitted = report, []
         if not job.isolated:
             if getattr(job, "answered", None) is None:
                 preload = getattr(job, "preload_steps", ())
-                play_hints(report, preload if isinstance(preload, tuple) else ())
+                invokes = getattr(job, "invoke_steps", ())
+                play_hints(report, preload if isinstance(preload, tuple) else (),
+                           invokes if isinstance(invokes, tuple) else ())
             if not full and getattr(job, "seed_only", None) is not True:
                 from .play_brief import brief
                 short = dict(report)
                 repeated = once_per_session(job.root, short, False)
-                short, omitted = brief(short, functools.partial(told_before, job.root))
+                text = compact_json(report)
+                short, omitted = brief(short, functools.partial(told_before, job.root),
+                                       size=len(text), original_limits=report["not_covered"] if repeated else None)
                 omitted += ["not_covered"] * bool(repeated)
             else:
                 once_per_session(job.root, report, full)
-        text = compact_json(report)
-        short = {**short, "run_id": run_id, "omitted": omitted}
+        if text is None:
+            text = compact_json(report)
+        if omitted:
+            short = {**short, "run_id": run_id, "omitted": omitted}
         if omitted and len(compact_json(short)) < min(len(text), MAX_OUTPUT - 1000):
             # The rest waits for report="full" as an unread report does, and leaves before any of those.
             if not told_before(job.root, "omitted"):
                 short["note"] = 'play_test with this run_id and report="full" returns the omitted parts (kept 30 minutes).'
-            job.answered = short
+            with PLAY_LOCK:
+                job.answered = short
             return short
         if len(text) <= MAX_OUTPUT:
-            PLAYS.pop(run_id, None)
+            _forget_play(run_id)
             return report
         # The client gets a cursor before the single-use report can be consumed.
         job.report_json = text
@@ -4188,7 +4286,7 @@ def take_play_answer(run_id, job, full, offset):
         raise ToolError("report_offset must be less than total_chars")
     end = min(offset + (MAX_OUTPUT - 500) // 2, len(text))  # quotes and backslashes can double
     if end == len(text):
-        PLAYS.pop(run_id, None)
+        _forget_play(run_id)
     return {"run_id": run_id, "report_offset": offset, "report_json": text[offset:end],
             "next_offset": end if end < len(text) else None, "total_chars": len(text)}
 
@@ -4197,11 +4295,18 @@ def play_arguments(a):
     from . import playtest
     if any(isinstance(key, str) and key.startswith("replication_v") for key in a):
         raise ToolError("replication_v1 is internal. Use replication with a local file and steps.")
-    if "replication" in a:
-        try:
+    if "validate_only" in a:
+        flag(a, "validate_only")
+        if "replication" in a:
+            raise ToolError("validate_only is unavailable with replication")
+        if "run_id" in a or "report_offset" in a or a.get("cancel") is True:
+            raise ToolError("validate_only is only available when starting a new play_test")
+    try:
+        play_options.validate(a)
+        if "replication" in a:
             return replication.normalize(a), False
-        except ValueError as error:
-            raise ToolError(str(error)) from error
+    except ValueError as error:
+        raise ToolError(str(error)) from error
     if any(k in a for k in ("binary", "_binary", "executable")):
         raise ToolError("play_test does not accept an executable argument")
     unknown = a.keys() - TOOLS["play_test"][2].keys()
@@ -4261,27 +4366,76 @@ def select_play(target, a):
             if PLAY_STARTING.get(root):
                 raise ToolError("A Play is being prepared. Use the exact run_id instead of last.")
             jobs = project_plays(root)
+            if any(getattr(job, "_reading_answer", False) is True for job in jobs.values()):
+                raise ToolError("A Play report is being read. Use the exact run_id instead of last.")
         if len(jobs) > 1:
             # Callers of one server look alike, and the newest run may be someone else's.
             raise ToolError(f'{len(jobs)} play tests are pending in this workspace, so "last" could read or cancel '
                             "another caller's run. Use the exact run_id that each launch returned.")
         run_id, job = next(iter(jobs.items()), (selector, None))
     else:
-        run_id, job = selector, pending_plays().get(selector)
+        with PLAY_LOCK:
+            run_id, job = selector, pending_plays().get(selector)
     if job is not None and isinstance(target, Catalog):
+        alias = None
         if job.isolated:
             target = target.isolated_workspace(a)
         elif project is not None:
             target = target.game(project)
+            route = a.get("place", "")
+            if "/" in route:
+                alias = route.split("/", 1)[1]
         else:
-            target, _ = target.route(a.get("place"))
+            target, alias = target.route(a.get("place"))
+        if alias is not None:
+            if not alias:
+                raise ToolError("Choose a place with project/alias.")
+            target.place(alias)
     if job is None or job.root != Path(target.root).resolve():
         raise no_play(selector)
     return run_id, job
 
 
+def validate_play(game, a, *, visual=None, step_cache=None):
+    """Check a Play request against the local workspace without preparing its source."""
+    from . import play_inputs, play_preflight, playtest
+    try:
+        report = play_preflight.check(a, workspace=game.root, visual=visual, step_cache=step_cache)
+        key = None
+        if not a.get("file") or a.get("place") or a.get("seed_from_real"):
+            key = game.place(a.get("place"))
+        if a.get("seed_from_real") and not (a.get("seed") or play_setting(game, "seed", None)):
+            raise ToolError("seed_from_real needs seed entries or play_test.seed in studio-workflow.json")
+        if a.get("source") == "last":
+            playtest._replication_file(game.state / "play" / f"{key}-last.rbxl", "source=last")
+        scripts = a.get("local_scripts")
+        if scripts:
+            folder = Path(game.root) / "studio" / key / "Files"
+            for directory in (folder.parent.parent, folder.parent, folder):
+                play_inputs._inspect(directory, True)
+            if isinstance(scripts, list):
+                size = 0
+                checked = {folder}
+                for path in play_inputs.script_paths(scripts, key):
+                    for parent in reversed(path.parents):
+                        directory = folder / parent
+                        if directory not in checked:
+                            play_inputs._inspect(directory, True)
+                            checked.add(directory)
+                    size += play_inputs._inspect(folder / path, False).st_size
+                    if size > play_inputs.MAX_BYTES:
+                        raise ToolError("local_scripts exceeds the 128 MiB snapshot limit")
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    except OSError:
+        raise ToolError("Could not inspect local_scripts. Check the selected place and script paths.") from None
+    return {**report, "validate_only": True}
+
+
 def tool_play_test(game, a):
     a, visual = play_arguments(a)
+    if a.get("validate_only"):
+        return validate_play(game, a, visual=visual)
     wait = play_wait(a, game)
     cancel = flag(a, "cancel")
     offset = a.get("report_offset")
@@ -4289,8 +4443,14 @@ def tool_play_test(game, a):
         raise ToolError("report_offset needs a run_id and a nonnegative integer, without cancel")
     if "run_id" in a:
         run_id, job = select_play(game, a)
+        # Large seed reports use play_test for paging only.
+        if getattr(job, "seed_only", False) is True and (
+                offset is None or a["run_id"] == "last" or job.report_json is None):
+            raise no_play(a["run_id"])
+        if isinstance(game, Catalog) and a.get("wait") is None:
+            wait = getattr(job, "default_wait", wait)
         if cancel:
-            with PLAY_LOCK:
+            with _answer_lock(job), PLAY_LOCK:
                 if PLAYS.get(run_id) is not job:
                     raise no_play(run_id)
                 if job.done.is_set() and isinstance(job.result, dict) and not job.cancelled:
@@ -4306,25 +4466,32 @@ def tool_play_test(game, a):
     if cancel:
         raise ToolError("cancel needs run_id")
     root = Path(game.root).resolve()
-    with play_slot(root, play_setting(game, "max_project_plays", MAX_PROJECT_PLAYS)) as started:
+    # Jobs waiting for cross-process admission still count towards the session ceiling.
+    limit = play_setting(game, "max_project_plays", MAX_PROJECT_PLAYS)
+    with play_slot(root, limit, queued=bool(a.get("queue_wait"))) as started:
         # A saturated waiter budget keeps this launch in line and answers with its handle.
-        if visual or not a.get("file") or any(a.get(k) for k in ("perf", "seed_from_real", "local_scripts", "asset_auth")):
+        if visual or not a.get("file") or any(a.get(k) for k in (
+                "perf", "seed_from_real", "local_scripts", "script_root", "asset_auth")):
             CALLS.yield_turn()
         if CALLS.gave_up():
             raise ToolError("play_test was cancelled")
         flag(a, "strict_apis")
         job = start_kiu_play(game, a, visual=visual)
         job.root = root
+        job.default_wait = play_wait({}, game)
         job.isolated = "replication" in a
         job.report_json = None
         steps = a.get("steps") if isinstance(a.get("steps"), list) else []
         job.preload_steps = tuple(i for i, step in enumerate(steps[:200], 1) if "PreloadAsync" in str(step))
-        # The unguessable ID is the only handle to this run: no other caller can read or cancel it without it.
+        job.invoke_steps = _server_invokes(steps, a.get("on", "server"))
         run_id = f"run-{os.urandom(12).hex()}"
         with PLAY_LOCK:
             PLAYS[run_id] = job
             started()
-    return play_answer(run_id, job, wait, a.get("report") == "full")
+    answer = play_answer(run_id, job, wait, a.get("report") == "full")
+    if CALLS.gave_up():
+        raise ToolError("play_test was cancelled")
+    return answer
 
 
 def use_workspace_binary(root, request):
@@ -4373,8 +4540,11 @@ def tool_seed_assets(game, a):
         run_id, job = select_play(game, a)
         if getattr(job, "seed_only", None) is not True:
             raise no_play(a["run_id"])
+        if isinstance(game, Catalog) and a.get("wait") is None:
+            wait = getattr(job, "default_wait", wait)
         if cancel:
-            job.cancel()
+            with _answer_lock(job):
+                job.cancel()
             wait = min(10, wait)
         return play_answer(run_id, job, wait, False, tool="seed_assets")
     if cancel:
@@ -4403,7 +4573,7 @@ def tool_seed_assets(game, a):
             raise ToolError("Capture state must belong to this workspace")
         area = playtest.CaptureArea(game.state / "captures")
     root = Path(game.root).resolve()
-    with play_slot(root, play_setting(game, "max_project_plays", MAX_PROJECT_PLAYS)) as started:
+    with play_slot(root, play_setting(game, "max_project_plays", MAX_PROJECT_PLAYS), seeding=True) as started:
         CALLS.yield_turn()
         if CALLS.gave_up():
             raise ToolError("seed_assets was cancelled")
@@ -4429,6 +4599,7 @@ def tool_seed_assets(game, a):
                 release_saved(held)
         job.root = root
         job.isolated = False
+        job.default_wait = play_wait({}, game)
         job.report_json = None
         run_id = f"run-{os.urandom(12).hex()}"
         with PLAY_LOCK:
@@ -4441,6 +4612,15 @@ def start_kiu_play(game, a, *, visual=None):
     from . import play_retention, playtest
     if visual is None:
         a, visual = play_arguments(a)
+    if a.get("validate_only"):
+        raise ToolError("validate_only cannot start a Play job")
+    script_root = None
+    if "script_root" in a:
+        from . import play_script_root
+        try:
+            script_root = play_script_root.resolve(game.root, a["script_root"])
+        except ValueError as error:
+            raise ToolError(str(error)) from error
     captures = None
     if visual:
         if not a.get("file") and a.get("source") not in ("saved", "live"):
@@ -4482,17 +4662,26 @@ def start_kiu_play(game, a, *, visual=None):
             use_workspace_binary(game.root, request)
             if CALLS.gave_up():
                 raise ToolError("play_test was cancelled")
-            return start_play(request)
+            return start_play(request, workspace=game.root)
         path, key, origin, exported, prepare = play_place(game, a, captures=captures, hold=held)
         if CALLS.gave_up():
             raise ToolError("play_test was cancelled")
         request = play_request(a, path)
+        if a.get("baseline") or a.get("save_report"):
+            request["_scenario_source"] = {
+                "source": "file" if a.get("file") else a.get("source", "live"),
+                "file": str(path.resolve()) if a.get("file") else None,
+                "place": key,
+                "place_id": getattr(game, "config", {}).get("places", {}).get(key, {}).get("place_id"),
+                "scripts": a.get("script_root", a.get("local_scripts", False)),
+                "create_folders": a.get("create_folders", False),
+            }
         if plan is not None:
             request.update(mode="play", perf=plan.options)
         playtest.time_limit({name: value for name, value in request.items() if value is not None})
-        if a.get("local_scripts"):
-            request["local_scripts"] = str(local_scripts(game, a, key))
-            if isinstance(a["local_scripts"], list):
+        if script_root is not None or a.get("local_scripts"):
+            request["local_scripts"] = str(script_root or local_scripts(game, a, key))
+            if isinstance(a.get("local_scripts"), list):
                 # Only the listed files play over the place. The host checks each path against this folder.
                 request["local_script_paths"] = a["local_scripts"]
             if origin:
@@ -4512,21 +4701,28 @@ def start_kiu_play(game, a, *, visual=None):
             if not entries:
                 raise ToolError('Give seed=[{"store": "...", "key": "..._{user_id}"}] or set play_test.seed in '
                                 "studio-workflow.json: which data store entries hold a player's save in this game")
-            universe = game.universe(game.place(a.get("place")))
-            cloud = game.cloud()
-            if CALLS.gave_up():
-                raise ToolError("play_test was cancelled")
-            user_id = playtest.resolve_user_id(a["user"])
-            request["user"] = user_id
+            seed_place = game.place(a.get("place"))
+            prepare_source = prepare
 
-            def read_entry(store, entry_key, scope):
-                if CALLS.gave_up():
-                    raise playtest.Cancelled("play_test was cancelled")
-                return cloud.datastore(universe, "get", store, entry_key, scope)
+            def prepare(job):
+                nonlocal seed_report
+                if prepare_source is not None:
+                    prepare_source(job)
+                job.raise_if_cancelled()
+                universe = game.universe(seed_place)
+                job.raise_if_cancelled()
+                cloud = game.cloud()
+                user_id = playtest.resolve_user_id(job.request["user"])
 
-            request["seed"], seed_report = playtest.read_real_seed(read_entry, entries, user_id)
-            if not request["seed"]:
-                raise ToolError(f"Nothing copied from the real data stores: {seed_report}")
+                def read_entry(store, entry_key, scope):
+                    job.raise_if_cancelled()
+                    return cloud.datastore(universe, "get", store, entry_key, scope)
+
+                seed, seed_report = playtest.read_real_seed(read_entry, entries, user_id)
+                job.raise_if_cancelled()
+                if not seed:
+                    raise ToolError(f"Nothing copied from the real data stores: {seed_report}")
+                job.request.update(user=user_id, seed=seed)
 
         def finish(job):
             try:
@@ -4552,12 +4748,27 @@ def start_kiu_play(game, a, *, visual=None):
 
         use_workspace_binary(game.root, request)
         recording = video_request(a) if captures else None
-        if captures:
-            request["capture_dir"] = str(captures.new_run())
-        job = start_play(request, finish, prepare, captures=captures, workspace=game.root)
+        prepare_inputs = prepare
+
+        def admitted(job):
+            if prepare_inputs is not None:
+                prepare_inputs(job)
+            job.raise_if_cancelled()
+            if captures:
+                folder = str(captures.new_run())
+                job.request["capture_dir"] = folder
+                if recording:
+                    with job.lock:
+                        job.recording = {**recording, "folder": folder}
+            play_retention.start(game.root)
+
+        job = start_play(request, finish, admitted, captures=captures, workspace=game.root)
         if recording:
-            job.recording = {**recording, "folder": request["capture_dir"]}
-        play_retention.start(game.root)
+            with job.lock:
+                if not hasattr(job, "recording"):
+                    job.recording = {**recording, "png_files": 0}
+                    if "video_files" in recording:
+                        job.recording["video_png_files"] = 0
         return job
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         raise ToolError(str(error)) from error
@@ -5067,6 +5278,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patien
         listing = {"studios": [mcp_health.diagnostic_state(row) for row in sessions.values()] + unidentified}
         return {**listing, "note": studio_reply.UNIDENTIFIED_NOTE} if unidentified else listing
     scoped = name in studio_session.SCOPED or plugin_action or local is not None or "list_roblox_studios" in tools
+    if EXPECT_PLACE in os.environ and not scoped and name not in mcp_lanes.STUDIO_READS:
+        raise ToolError(f"{EXPECT_PLACE} requires Studio to advertise place-scoped sessions.")
     if (scoped or selected) and "studio_id" not in properties:
         raise ToolError("Studio does not advertise studio_id for this tool. No action was sent.")
     if scoped and "list_roblox_studios" not in tools:
@@ -5743,7 +5956,8 @@ TOOLS = {
                     "code": {**S, "description": "run: Luau text, such as return #place:Query{class=\"MeshPart\"}"},
                     "script": {**S, "description": "run: a .luau file in place of code"},
                     "args": {"type": "array", "items": S, "description": "run: process.args from the second one on"},
-                    "timeout": {**N, "description": "run: seconds the script may take (default 20, up to 50)"},
+                    "timeout": {"type": "integer", "minimum": 1, "maximum": 50,
+                                "description": "run: seconds the script may take (default 20, up to 50)"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
                     "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
                     "class": {**S, "description": "find: exact ClassName; scan: IsA"},
@@ -5825,34 +6039,36 @@ TOOLS = {
                                   "place back. read_only=true runs on the observer's scratch copy "
                                   "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
                   {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
-    "play_test": (tool_play_test, 'Headless Play without Studio. WORLD: file (local place), source="saved" (last '
-                                  'saved to Roblox, works while Studio has the place open), "last" (last live export) '
-                                  "or live (default, needs connect). Isolated: local DataStores, HTTP off unless "
-                                  "allow_http, never saves or publishes. WITHOUT STEPS it plays seconds at real "
-                                  "speed; probe (Luau) starts with it and its return ENDS the run. WITH STEPS (or "
-                                  "mode, watch, until, device, players, perf) it acts as the player, faster than real "
-                                  "time, up to the first step that fails, then runs probe. One action per step: "
-                                  '{"click": button text/name/path} {"click_3d": Workspace path} {"prompt": '
-                                  'ActionText/name} {"fire": remote, "args": [..]} {"key": "E", "hold": s} {"action": '
-                                  'bound action} {"text": "..", "into": TextBox} {"wait": s | Luau condition} {"run": '
-                                  'Luau} {"layout": true} {"capture": ..}. Options: times, every (s), expect (Luau '
-                                  "condition), timeout (default 5 s, waited in full for a missing target), on, "
-                                  "optional, as. Luau sees player, gui, character, and p1..pN with players. PICTURES: "
-                                  '{"capture":true} or {"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to '
-                                  "100 a run, with one player and no allow_http, profile or seeds. "
-                                  '{"capture":{"video":true,"fps":60,"duration":21.6}} gives an MP4, up to 1800 '
-                                  "frames and 30 s a run. Private assets need asset_auth. replication: server and "
-                                  "client worlds of a disposable local fixture, with file and steps. After wait s it "
-                                  "answers running + run_id: call again with it, or with cancel=true. ANSWER: ok "
-                                  "(false when a step failed or the game kicked a player: kicked), steps (why), "
-                                  "watch, errors, assets_failed, http_off, engine_gaps, not_covered (what still needs "
-                                  "Studio). steps_ok tells a failed step from render_incomplete. help topic=play_test "
-                                  "has the rest: video, assets, replication, report.",
+    "play_test": (tool_play_test, 'Headless Play from file, source="saved", "last" (last export) or live '
+                                  '(default, needs connect). Local DataStores, HTTP off unless allow_http, never '
+                                  'saves or publishes. validate_only checks inputs offline. A plain run ends when '
+                                  'probe returns or seconds expire. Scripted Play runs probe after steps. Use one '
+                                  'action per step, e.g. {"click":"Buy"}, {"wait":1}, {"run":"return player.Name"} '
+                                  'or {"capture":true}. Options include times, every, expect, timeout (default 5 s), '
+                                  'on and optional. Steps stop at the first required failure. Luau sees player, '
+                                  'gui, character and p1..pN with players. For MP4 use '
+                                  '{"capture":{"video":true,"fps":60,"duration":21.6}}. Limits per run include '
+                                  '100 PNG captures, 1800 frames and 30 seconds of video. Captures require '
+                                  'one player and no allow_http, profile or seeds. Private assets need asset_auth. '
+                                  'Use replication with a disposable local file and steps. If running, poll with '
+                                  'run_id or add cancel=true. Check steps_ok, kicked, errors, assets_failed and '
+                                  'render_incomplete. A failed required step or a kick makes ok false. '
+                                  'See help topic=play_test for actions, video, assets and reports.',
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
+                   "validate_only": {**B, "description": "Offline structural check"},
+                   "worker": {**S, "enum": ["auto", "dedicated"]},
+                   "task": {**S, "pattern": f"^{play_options.TASK_PATTERN}$"},
+                   "queue_wait": {**N, "minimum": 0, "maximum": 600,
+                                  "description": "Slot wait in seconds, default 0"},
+                   "save_report": {**B, "description": "Return report_id"},
+                   "baseline": {**S, "pattern": f"^{play_options.REPORT_PATTERN}$"},
+                   "sheet": B,
                    "strict_apis": {**B, "default": False},
                    "source": {**S, "enum": ["live", "saved", "last"],
                               "description": "saved needs the Open Cloud key"},
                    "local_scripts": {"description": "true plays unsent script edits, a list only those paths"},
+                   "script_root": {**S, "minLength": 1, "maxLength": 4096},
+                   "create_folders": {**B, "description": "Play copy only"},
                    "seconds": {**N, "description": "game time: default 10 (max 300), scripted 300 (max 3600)"},
                    "probe": S, "probe_target": {**S, "enum": ["server", "client"]},
                    "allow_http": B, "profile": S, "reset_profile": B, "limit": N, "seed_from_real": B,
@@ -5979,8 +6195,8 @@ TOOLS = {
     "packages": (tool_packages, "Packages with scripts: list, or publish a version (preview without confirm; offline "
                  "builds it without Studio).", {**PLACE, "action": {**S, "enum": ["list", "publish"]}, "package": S,
                                                     "offline": B, **CONFIRM}),
-    "help": (tool_help, "The whole text and fields of a tool (topic=play_test) or a guide (topic=pages/save). The "
-                        "descriptions here are the short form. Without topic: the index.", {"topic": S}),
+    "help": (tool_help, "Tool help (topic=play_test, compact=true for fields and examples), guide (topic=pages/save) "
+                        "or index (omit topic).", {"topic": S, "compact": B}),
 }
 
 
@@ -6011,14 +6227,14 @@ def render(value):
     return text
 
 
-INSTRUCTIONS = ("Load deferred tools in one ToolSearch. In a Roblox game folder call status once: its place_id must be "
-                "the game you were asked about. Without studio-workflow.json call setup with the place_id. Scripts: "
+INSTRUCTIONS = ("Load tools in one ToolSearch. In a game folder call status once and match place_id to the requested "
+                "game. Without studio-workflow.json call setup with place_id. Scripts: "
                 "edit .luau files under studio/<place>/Files, then call finish once with all paths (save=true, "
                 "confirm=true if asked). in_place is delivered: no verify_sync or saved after it. A new file creates "
                 "no script: apply once with create=true and paths. studio/<place>/Source is a read-only mirror: leave "
                 "it out of searches. explorer, get_instance and find_instances answer in any state: read source and "
-                "age_seconds. Never repeat a write whose result is unknown: read the target. A refusal gives a reason "
-                "and Next: follow it, do not repeat the call. play_test runs the game without Studio (source=\"saved\" "
+                "age_seconds. Never repeat a write whose result is unknown: read the target. On refusal follow Next. "
+                "play_test runs without Studio (source=\"saved\" "
                 "when Studio has the place open: never take_over a Studio the user works in). Put every check in the "
                 "steps of one run; rerun only after a change. In a Studio playtest keep Play running, leave Files/ "
                 "alone, use studio_call with arguments.studio_id and arguments.datamodel_type, and never stop Play, "
@@ -6026,8 +6242,8 @@ INSTRUCTIONS = ("Load deferred tools in one ToolSearch. In a Roblox game folder 
                 "it then counts for this work and place. Ask each time, for the exact target, to delete, overwrite "
                 "with force, publish, restart servers, ban, message, change player data, prices, passes or badges, run "
                 "cloud code, spend Robux, take over, close Studio or stop a Play. confirm=true only for what was "
-                "approved. A subagent returns path and state of its files and does not save unless told to. Keep wait "
-                "and timeout up to 50 s. Names have a prefix (mcp__plugin_studioworkflow_studioworkflow__ or "
+                "approved. A subagent reports paths and states and does not save unless asked. play_test wait accepts 0–600 s. "
+                "Keep wait and timeout under 50 s on one-minute clients. Prefixes (mcp__plugin_studioworkflow_studioworkflow__ or "
                 "mcp__studioworkflow_connector__). Do not register the server again. A StudioWorkflow command named in "
                 "CLAUDE.md or AGENTS.md comes first. On \"session expired\" use the other prefix or the CLI with "
                 "--root GAME_FOLDER.")
@@ -6304,6 +6520,10 @@ def answer(game, message):
 
 def waits_for_play(message):
     params = message.get("params")
+    if isinstance(params, dict) and params.get("name") == "play_test":
+        arguments = params.get("arguments")
+        if isinstance(arguments, dict) and arguments.get("validate_only") is True:
+            return False
     return (message.get("method") == "tools/call" and isinstance(params, dict)
             and params.get("name") in ("play_test", "seed_assets"))
 

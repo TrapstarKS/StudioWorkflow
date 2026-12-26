@@ -1,7 +1,7 @@
 """Validate workspace configuration before touching mirrors or starting a server."""
 
 import json
-import math
+import os
 from pathlib import Path
 import re
 
@@ -10,6 +10,29 @@ MAX_PLACE_ID = 2**53 - 1
 RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
                   *(f"lpt{i}" for i in range(1, 10))}
 MAX_CONFIG = 1024 * 1024
+EXPECT_PLACE = "STUDIOWORKFLOW_EXPECT_PLACE_ID"
+
+
+def expected_place_id():
+    raw = os.environ.get(EXPECT_PLACE)
+    if raw is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", raw) or int(raw) > MAX_PLACE_ID:
+        raise ValueError(f"{EXPECT_PLACE} must be a positive decimal Place ID up to {MAX_PLACE_ID}.")
+    return int(raw)
+
+
+def require_expected_place(config, alias):
+    """An omitted alias can only stand for a single configured place."""
+    expected = expected_place_id()
+    if expected is None:
+        return
+    places = config["places"]
+    if alias is None and len(places) == 1:
+        alias = next(iter(places))
+    if not isinstance(alias, str) or alias not in places or places[alias]["place_id"] != expected:
+        raise ValueError(f"{EXPECT_PLACE} requires one target matching Place ID {expected}. "
+                         "Check the workspace and alias with status mode=health.")
 
 
 def validate_video(video):
@@ -82,13 +105,13 @@ def validate_config(config):
         raise ValueError("auto_sync must be true or false")
     for name, low, high in (("heartbeat_timeout_seconds", 5, 300), ("sync_debounce_seconds", 0, 60)):
         value = config[name]
-        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+        if type(value) not in (int, float) or not low <= value <= high:
             raise ValueError(f"{name} must be a finite number between {low} and {high}")
     protocol = config["minimum_observer_protocol"]
     if type(protocol) is not int or not 1 <= protocol <= 3:
         raise ValueError("minimum_observer_protocol must be between 1 and 3")
     owner = config.get("package_owner")
-    if owner is not None and owner not in config["places"]:
+    if owner is not None and (not isinstance(owner, str) or owner not in config["places"]):
         raise ValueError("package_owner must be one of the configured place aliases")
     mode = config.get("package_mode")
     if mode is not None and mode not in ("studio", "offline"):

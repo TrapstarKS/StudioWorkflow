@@ -124,7 +124,7 @@ impl Shot {
         if let Some(path) = &self.focus {
             let root = resolve(doc, path)?;
             let mut points = Vec::new();
-            for r in std::iter::once(root).chain(doc.descendants(root)) {
+            for r in std::iter::once(root).chain(doc.walk_descendants(root)) {
                 if !doc.is_a(r, "BasePart") || doc.is_a(r, "Terrain") {
                     continue;
                 }
@@ -197,8 +197,7 @@ fn resolve(doc: &Doc, path: &str) -> Result<Ref, String> {
 }
 
 fn frame(points: &[Vec3], aspect: f32, yaw: f32, pitch: f32, padding: f32) -> Camera {
-    let min = points.iter().copied().reduce(Vec3::min).unwrap();
-    let max = points.iter().copied().reduce(Vec3::max).unwrap();
+    let (min, max) = points[1..].iter().fold((points[0], points[0]), |(min, max), &p| (min.min(p), max.max(p)));
     let center = (min + max) * 0.5;
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
@@ -209,15 +208,16 @@ fn frame(points: &[Vec3], aspect: f32, yaw: f32, pitch: f32, padding: f32) -> Ca
     };
     cam.look_at(Vec3::ZERO);
     let tan = (cam.fov_y_deg.to_radians() * 0.5).tan();
+    let (right, up, forward) = (cam.right(), cam.up(), cam.forward());
     let distance = points
         .iter()
         .map(|p| {
             let d = *p - center;
-            let half = (d.dot(cam.right()).abs() / aspect).max(d.dot(cam.up()).abs());
-            (half * padding / tan).max(0.15) - d.dot(cam.forward())
+            let half = (d.dot(right).abs() / aspect).max(d.dot(up).abs());
+            (half * padding / tan).max(0.15) - d.dot(forward)
         })
         .fold(0.2, f32::max);
-    cam.position = center - cam.forward() * distance;
+    cam.position = center - forward * distance;
     cam
 }
 
@@ -580,7 +580,6 @@ impl Session {
         let video_time = if self.recording.is_some() { time } else { None };
         let frame = self.frames + 1;
         let soft = asset_cutoff(start, deadline, wait, video_round, self.shots.last());
-        // The frames of a video keep its rate.
         let (hard, end) = if spec.at_once || video_tick.is_some() { (soft, deadline) } else {
             self.allowance.reach(soft, deadline)
         };
@@ -712,13 +711,13 @@ impl Session {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
                 };
-                // Asked right after the painting it tells of. A video has it for its first frame.
-                if video_round.is_none_or(|round| round == 0) {
-                    let scale = shot.scale.unwrap_or(1.);
-                    composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, composed.region, scale);
-                }
-                let limit = limit.max(driver::cutoff(waiting.until(), waiting.end(deadline), retried));
-                gpu.read_pixels(read, &mut pixels, limit)?;
+                gpu.read_pixels(read, &mut pixels, |gpu| {
+                    if video_round.is_none_or(|round| round == 0) {
+                        let scale = shot.scale.unwrap_or(1.);
+                        composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, composed.region, scale);
+                    }
+                    limit.max(driver::cutoff(waiting.until(), waiting.end(deadline), retried))
+                })?;
                 gpu.frames.append_ids(&mut missing);
                 Ok(Ok((build, missing, composed, cam, gpu.stats(), pixels)))
             });
@@ -801,9 +800,10 @@ impl Session {
         let elapsed = start.elapsed().as_millis();
         let mut info = json!({"path":path,"width":width,"height":height,"origin":[x,y],"frame":self.frames,"game_time":time,
             "ms":{"init":init,"scene":build-init,"draw_read":read-build,"png":elapsed-read,"total":elapsed},
-            "missing":missing,"ui_pending":loading,"fonts_pending":fonts_pending,
+            "missing":null,"ui_pending":loading,"fonts_pending":fonts_pending,
             "assets_pending":gpu.awaiting + gpu.coming + usize::from(outfit.pending),"sky_missing":gpu.sky_missing,
             "run":compare::run_id(&self.dir)});
+        info["missing"] = missing;
         let undrawn = gpu.not_rendered + gpu.world_frames;
         if gpu.drawn + undrawn > 0 {
             info["viewport_frames"] = json!(gpu.drawn);
@@ -827,7 +827,7 @@ impl Session {
             info["waited_ms"] = json!((gpu.waited + outfit.waited).as_millis().min(u128::from(u32::MAX)) as u64);
             info["wait_timed_out"] = json!(gpu.awaiting + gpu.coming > 0 || held || fonts_pending || outfit.pending);
         }
-        if round == 0 {
+        if video_round.is_none_or(|round| round == 0) {
             info["complete"] = json!(complete(&info));
         }
         if let Some(tick) = video_tick {
@@ -837,7 +837,6 @@ impl Session {
         } else {
             info["view"] = json!(compare::view(spec, &cam, self.size, self.insets, hud));
         }
-        // Retain the entire PNG sequence. Any incomplete frame disqualifies the run.
         let mut failure = None;
         if let Some(request) = comparison {
             let result = request.evaluate(&self.dir, &self.shots, &info, &self.pixels, self.deadline() + self.allowance.left());
@@ -930,6 +929,22 @@ fn points(region: [u32; 4], scale: f32) -> Rect {
     Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
 }
 
+// Clip only the final meshes. Layout, asset discovery and tessellation still see the whole screen.
+fn clip_composition(jobs: &mut Vec<egui::epaint::ClippedPrimitive>, region: [u32; 4], size: [u32; 2], scale: f32) {
+    if region == [0, 0, size[0], size[1]] {
+        return;
+    }
+    // Keep a pixel around the readback for rounding fractional scales back to the scissor grid.
+    let clip = points(region, scale).expand(1. / scale);
+    jobs.retain_mut(|job| {
+        if matches!(&job.primitive, egui::epaint::Primitive::Mesh(_)) {
+            job.clip_rect = job.clip_rect.intersect(clip);
+            return job.clip_rect.is_positive();
+        }
+        true
+    });
+}
+
 /// The HUD's layout alone, with its rects. It asks for no image: only painting does.
 fn laid_out(
     ctx: &egui::Context, gui: &mut kiu_gui2d::GuiRenderer, doc: &Doc, area: Rect, containers: &[Ref], time: Option<f64>,
@@ -962,9 +977,9 @@ fn hud_wait(
 }
 
 // Local uploads and font installation can finish without another store event.
-fn local_pass(previous: Option<(usize, bool)>, pending: usize, fonts: bool, can_upload: bool) -> bool {
+fn local_pass(previous: Option<(usize, bool)>, pending: usize, fonts: bool, can_upload: impl FnOnce() -> bool) -> bool {
     (fonts && previous.is_none_or(|(_, installing)| !installing))
-        || (can_upload && pending > 0 && previous.is_none_or(|(count, _)| pending < count))
+        || (pending > 0 && previous.is_none_or(|(count, _)| pending < count) && can_upload())
 }
 
 /// Passes on the images a picture shows when they are not the ones last told: another screen or
@@ -974,6 +989,18 @@ fn tell(last: &mut Vec<u64>, ids: Vec<u64>, sink: impl FnOnce(&[u64])) {
         sink(&ids);
         *last = ids;
     }
+}
+
+// A moving camera often keeps the same visible assets. Only rewrite the changed suffix.
+fn update_priorities(last: &mut Vec<u64>, ids: impl Iterator<Item = u64>) -> bool {
+    let mut ids = ids.peekable();
+    let prefix = last.iter().take_while(|&id| ids.next_if_eq(id).is_some()).count();
+    if prefix == last.len() && ids.peek().is_none() {
+        return false;
+    }
+    last.truncate(prefix);
+    last.extend(ids);
+    true
 }
 
 fn fitting<'a>(items: impl Iterator<Item = &'a scene::NeedItem>) -> usize {
@@ -1234,9 +1261,12 @@ impl Gpu {
     fn prime(&mut self, doc: &Doc, area: Rect, size: [u32; 2], containers: &[Ref], spec: &Shot, time: Option<f64>) {
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
-        let (mut output, absolute) = laid_out(&self.ctx, &mut self.gui, doc, area, containers, time);
-        self.apply_textures(&mut output);
-        tell(&mut self.preferred, crop_images(doc, area, size, spec, &absolute), |ids| {
+        let ids = {
+            let (mut output, absolute) = laid_out(&self.ctx, &mut self.gui, doc, area, containers, time);
+            self.apply_textures(&mut output);
+            crop_images(doc, area, size, spec, &absolute)
+        };
+        tell(&mut self.preferred, ids, |ids| {
             super::prefer_assets(ids);
             if !ids.is_empty() {
                 super::observe_assets(doc, ids);
@@ -1261,27 +1291,32 @@ impl Gpu {
             fits: self.scene.fits(),
             world: &self.world,
         };
-        let (progress, retry) = request_scene(manifest, shared.model.read().active(), &source);
-        if progress.settled() {
-            ready::Wake::dressed(load, patience);
-            return start.elapsed();
-        }
-        // One limit for both sources. Keep transient scene requests moving while dressing.
+        // Subscribe before requesting so a completion during waiter startup is visible.
         std::thread::scope(|scope| {
             let wake = &self.wake;
-            let waiter = std::thread::Builder::new().name("play-appearance".into()).spawn_scoped(scope, move || {
-                ready::Wake::dressed(load, patience);
-                wake.signal();
-            });
-            if waiter.is_err() {
-                let remaining = patience.until().saturating_duration_since(Instant::now());
-                let delay = retry.unwrap_or(remaining).min(remaining);
-                load.wait_until(Instant::now() + delay);
-                return;
-            }
+            let mut waiting = false;
             wake.settle_with_retry(patience.clone(), || {
-                let model = shared.model.read();
-                let (_, retry) = request_scene(manifest, model.active(), &source);
+                if waiting && load.settled() {
+                    return ((), false, None);
+                }
+                let (progress, retry) = request_scene(manifest, shared.model.read().active(), &source);
+                if !waiting {
+                    if progress.settled() || load.settled() {
+                        ready::Wake::dressed(load, patience);
+                        return ((), false, None);
+                    }
+                    let waiter = std::thread::Builder::new().name("play-appearance".into()).spawn_scoped(scope, move || {
+                        ready::Wake::dressed(load, patience);
+                        wake.signal();
+                    });
+                    if waiter.is_err() {
+                        let remaining = patience.until().saturating_duration_since(Instant::now());
+                        let delay = retry.unwrap_or(remaining).min(remaining);
+                        load.wait_until(Instant::now() + delay);
+                        return ((), false, None);
+                    }
+                    waiting = true;
+                }
                 ((), !load.settled(), retry)
             });
         });
@@ -1293,13 +1328,11 @@ impl Gpu {
         manifest.follow(doc);
         manifest.look(&doc.dom, cam, size);
         let ids = manifest.visible().filter_map(|item| item.need.asset().map(|(_, id)| id))
-            .filter(|id| *id != 0 && *id & kiu_texture::LOCAL_BIT == 0).collect();
-        tell(&mut self.prioritized, ids, |ids| {
-            super::prefer_assets(ids);
-            if !ids.is_empty() {
-                super::observe_assets(doc, ids);
-            }
-        });
+            .filter(|id| *id != 0 && *id & kiu_texture::LOCAL_BIT == 0);
+        if update_priorities(&mut self.prioritized, ids) && !self.prioritized.is_empty() {
+            super::prefer_assets(&self.prioritized);
+            super::observe_assets(doc, &self.prioritized);
+        }
     }
 
     fn world(
@@ -1330,8 +1363,9 @@ impl Gpu {
             let source = scene::Drawn { stores, fits: scene.fits(), world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
             if progress.coming > 0 && let Some(rest) = rebuild_in(built, Instant::now(), patience.until()) {
-                let pending = scene.waiting_visible().max(progress.coming);
-                let outside_view = scene.waiting().saturating_sub(scene.waiting_visible());
+                let visible = scene.waiting_visible();
+                let pending = visible.max(progress.coming);
+                let outside_view = scene.waiting().saturating_sub(visible);
                 return ((pending, outside_view, false), true, Some(retry.map_or(rest, |retry| retry.min(rest))));
             }
             let started = Instant::now();
@@ -1418,23 +1452,26 @@ impl Gpu {
                     return ((), last.images.is_some() || last.faces.is_some() || self.frames.coming > 0);
                 }
             }
-            let mut pass = self.pass(doc, area, containers, Some(id), video_time);
-            // A ViewportFrame drawn now is composited by the next pass.
-            if layers && self.viewports(doc, scale, !containers.is_empty()) {
-                pass = self.pass(doc, area, containers, Some(id), video_time);
-            }
+            // Release the old shapes and layout before painting another full HUD.
+            drop(painted.take());
+            let mut refresh = layers;
             let mut previous = None;
             loop {
-                let (output, absolute) = pass;
+                let (output, absolute) = self.pass(doc, area, containers, Some(id), video_time);
+                // A ViewportFrame drawn now is composited by the next pass.
+                if std::mem::take(&mut refresh) && self.viewports(doc, scale, !containers.is_empty()) {
+                    continue;
+                }
                 let pending = if !containers.is_empty() && self.gui.layer_images_pending() { self.gui.pending_images() } else { 0 };
                 let fonts_pending = !containers.is_empty() && self.gui.fonts_pending();
                 let shown = hud_wait(doc, area, size, spec, &absolute, &self.textures, pending);
-                let can_upload = shown.as_ref().is_some_and(|ids| ids.iter().any(|&key|
-                    matches!(self.textures.get(key), Some(kiu_texture::TextureState::Ready(_)))
-                ));
-                if Instant::now() < patience.until() && local_pass(previous, pending, fonts_pending, can_upload) {
+                let again = local_pass(previous, pending, fonts_pending, || {
+                    shown.as_ref().is_some_and(|ids| ids.iter().any(|&key| {
+                        matches!(self.textures.get(key), Some(kiu_texture::TextureState::Ready(_)))
+                    }))
+                });
+                if Instant::now() < patience.until() && again {
                     previous = Some((pending, fonts_pending));
-                    pass = self.pass(doc, area, containers, Some(id), video_time);
                     continue;
                 }
                 let held = shown.is_some();
@@ -1454,7 +1491,6 @@ impl Gpu {
         });
         self.waited += waited;
         let (output, absolute, pending, fonts_pending, held) = painted.expect("the first probe paints the HUD");
-        let jobs = self.ctx.tessellate(output.shapes, scale);
         let region = crop(doc, area, spec, &absolute, size);
         let region = match region {
             Ok(r) => r,
@@ -1463,7 +1499,9 @@ impl Gpu {
                 return Err(e);
             }
         };
-        let (missing_visible, omitted, hud_assets) = if containers.is_empty() {
+        let mut jobs = self.ctx.tessellate(output.shapes, scale);
+        clip_composition(&mut jobs, region, size, scale);
+        let (missing_visible, omitted, hud_assets) = if containers.is_empty() || self.gui.shown_images().is_empty() {
             (Vec::new(), 0, assets::Status::default())
         } else {
             let shown = assets::painted_images(doc, &absolute, points(region, scale), self.gui.shown_images());
@@ -1566,7 +1604,9 @@ impl Gpu {
         assets::missing_ui(doc, undrawn, |id| assets::texture_fate(&self.textures, id))
     }
 
-    fn read_pixels(&mut self, read: Readback, pixels: &mut Vec<u8>, deadline: Instant) -> Result<(), String> {
+    fn read_pixels(
+        &mut self, read: Readback, pixels: &mut Vec<u8>, before_wait: impl FnOnce(&Self) -> Instant,
+    ) -> Result<(), String> {
         let Readback { buffers, id, row, size: [w, h] } = read;
         let bytes = u64::from(row) * u64::from(h);
         let buffer = self.readback.as_ref().unwrap();
@@ -1580,6 +1620,7 @@ impl Gpu {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
+        let deadline = before_wait(self);
         self.generation.device().poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(deadline.saturating_duration_since(Instant::now())),
@@ -1611,9 +1652,12 @@ impl Gpu {
 fn crop(doc: &Doc, area: Rect, spec: &Shot, absolute: &HashMap<Ref, Rect>, size: [u32; 2]) -> Result<[u32; 4], String> {
     let rect = if let Some(name) = &spec.element {
         let suffix = format!(".{name}");
-        let mut matches = absolute
-            .iter()
-            .filter(|(r, b)| b.intersects(area) && doc.full_name(**r).ends_with(&suffix));
+        // A name can itself contain dots. Reject unrelated leaves before allocating a full path.
+        let tail = name.rsplit('.').next().unwrap();
+        let mut matches = absolute.iter().filter(|(r, b)| {
+            b.intersects(area) && doc.get(**r).is_some_and(|node| node.name.ends_with(tail))
+                && doc.full_name(**r).ends_with(&suffix)
+        });
         let (_, rect) = matches.next().ok_or_else(|| format!("no visible UI element {name:?}"))?;
         if matches.next().is_some() {
             return Err(format!("ambiguous element {name:?}; use a longer path"));
@@ -1736,6 +1780,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn scene_priorities_keep_order_and_duplicates_across_frames() {
+        let mut last = Vec::with_capacity(4);
+        let storage = last.as_ptr();
+        let frames: &[&[u64]] = &[&[], &[7, 4, 4], &[7, 4, 4], &[7, 4, 4, 9], &[7, 9, 4, 4], &[7], &[9], &[], &[7]];
+        for &ids in frames {
+            let changed = last.as_slice() != ids;
+            assert_eq!(update_priorities(&mut last, ids.iter().copied()), changed);
+            assert_eq!(last.as_slice(), ids);
+            assert_eq!(last.as_ptr(), storage);
+        }
+    }
 
     #[test]
     fn sky_faces_need_a_local_file_or_a_resolvable_fallback() {
@@ -1962,7 +2019,6 @@ mod tests {
         let mut refused = ready.clone();
         refused["missing_visible"] = json!([]);
         assert!(complete(&refused));
-        // Nothing is pending once the image was refused, and the picture still lacks it.
         refused["missing_visible"] = json!([{"id":7, "where":"PlayerGui.Hud.Icon", "reason":"http_403"}]);
         assert!(!complete(&refused));
         let mut lost = ready.clone();
@@ -1972,7 +2028,6 @@ mod tests {
         let mut undrawn = ready.clone();
         undrawn["viewport_frames_not_rendered"] = json!(2);
         assert!(complete(&undrawn));
-        // Told, and not a reason to refuse the picture.
         let mut told = ready.clone();
         told["missing_ui"] = json!([{"kind":"font", "asked":"rbxassetid://7 400", "screen":"Hud", "where":"Hud.Title", "reason":"http 403"}]);
         assert!(complete(&told));
@@ -1982,10 +2037,54 @@ mod tests {
     }
 
     #[test]
+    fn element_crops_keep_dotted_names_and_reject_ambiguous_paths() {
+        use kiu_core::InstanceBuilder;
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let hud = doc.create("ScreenGui", doc.service("StarterGui").unwrap());
+        let add = |doc: &mut Doc, parent, name: &str| {
+            doc.insert_builder(InstanceBuilder::new("Frame").with_name(name), parent)
+        };
+        let dotted = add(&mut doc, hud, "Shop.Buy");
+        let different = add(&mut doc, hud, "Shop.ReBuy");
+        let shop = add(&mut doc, hud, "Shop");
+        let nested = add(&mut doc, shop, "Buy");
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 360.));
+        let button = Rect::from_min_size(egui::pos2(3., 5.), Vec2::new(30., 20.));
+        let mut layout = HashMap::from([(dotted, button), (different, area), (shop, area)]);
+        let shot = Shot::parse(&json!({"element":"Shop.Buy"})).unwrap();
+        assert_eq!(crop(&doc, area, &shot, &layout, [640, 360]).unwrap(), [3, 5, 30, 20]);
+        layout.insert(nested, button);
+        assert!(crop(&doc, area, &shot, &layout, [640, 360]).unwrap_err().contains("ambiguous"));
+    }
+
+    #[test]
     fn a_scaled_region_is_read_in_layout_points() {
         assert_eq!(points([0, 0, 640, 360], 1.), Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 360.)));
         assert_eq!(points([100, 50, 200, 80], 2.), Rect::from_min_size(egui::pos2(50., 25.), Vec2::new(100., 40.)));
         assert_eq!(points([10, 20, 30, 40], 0.5), Rect::from_min_size(egui::pos2(20., 40.), Vec2::new(60., 80.)));
+    }
+
+    #[test]
+    fn cropped_composition_keeps_every_read_pixel_and_the_original_layer_order() {
+        use egui::epaint::{ClippedPrimitive, Primitive};
+        let mesh = |clip_rect| ClippedPrimitive { clip_rect, primitive: Primitive::Mesh(Default::default()) };
+        let size = [320, 240];
+        for scale in [0.1, 0.75, 1., 1.33, 2.] {
+            let screen = points([0, 0, 320, 240], scale);
+            let panel = points([102, 80, 6, 10], scale);
+            let outside = points([10, 5, 20, 30], scale);
+            let mut jobs = vec![mesh(screen), mesh(outside), mesh(panel)];
+            clip_composition(&mut jobs, [0, 0, 320, 240], size, scale);
+            assert_eq!(jobs.len(), 3);
+            assert_eq!(jobs[0].clip_rect, screen);
+            let region = [101, 79, 9, 13];
+            clip_composition(&mut jobs, region, size, scale);
+            assert_eq!(jobs.len(), 2);
+            let background = jobs[0].clip_rect;
+            assert!(background.contains_rect(points(region, scale)));
+            assert!(background.width() * scale < 12.);
+            assert_eq!(jobs[1].clip_rect, panel);
+        }
     }
 
     // The images a capture's crop shows, from the layout alone: nothing may have asked for one yet.
@@ -2025,19 +2124,15 @@ mod tests {
         let whole = Shot::default();
         let mut last = Vec::new();
         let mut told: Vec<Vec<u64>> = Vec::new();
-        // The first capture, on a renderer that never painted.
         tell(&mut last, named(&ctx, &mut hud, &doc, container, &whole), |ids| told.push(ids.to_vec()));
         assert_eq!(told, [vec![11]]);
-        // The same screen tells nothing again.
         tell(&mut last, named(&ctx, &mut hud, &doc, container, &whole), |ids| told.push(ids.to_vec()));
         assert_eq!(told.len(), 1);
-        // Another screen names its own images, and only those it shows.
         doc.set_prop(home, "Visible", Some(Variant::Bool(false)));
         doc.set_prop(shop, "Visible", Some(Variant::Bool(true)));
         assert_eq!(assets::hud_images(&doc, container), [22]);
         tell(&mut last, named(&ctx, &mut hud, &doc, container, &whole), |ids| told.push(ids.to_vec()));
         assert_eq!(told, [vec![11], vec![22]]);
-        // A crop away from the icon names none.
         let corner = Shot::parse(&json!({"region":[400, 250, 100, 100]})).unwrap();
         assert!(named(&ctx, &mut hud, &doc, container, &corner).is_empty());
     }
@@ -2198,13 +2293,14 @@ mod tests {
 
     #[test]
     fn local_uploads_progress_without_an_event_and_stall_without_spinning() {
-        assert!(local_pass(None, 3, false, true));
-        assert!(local_pass(Some((3, false)), 1, false, true));
-        assert!(!local_pass(Some((1, false)), 1, false, true));
-        assert!(!local_pass(None, 3, false, false));
-        assert!(!local_pass(None, 0, false, true));
-        assert!(local_pass(None, 0, true, false));
-        assert!(!local_pass(Some((0, true)), 0, true, false));
+        assert!(local_pass(None, 3, false, || true));
+        assert!(local_pass(Some((3, false)), 1, false, || true));
+        assert!(!local_pass(Some((1, false)), 1, false, || unreachable!()));
+        assert!(!local_pass(None, 3, false, || false));
+        assert!(!local_pass(None, 0, false, || unreachable!()));
+        assert!(local_pass(None, 3, true, || unreachable!()));
+        assert!(local_pass(None, 0, true, || unreachable!()));
+        assert!(!local_pass(Some((0, true)), 0, true, || unreachable!()));
     }
 
     #[test]
@@ -2402,6 +2498,30 @@ mod tests {
         compact_missing(&mut invalid);
         assert_eq!(invalid["meshes"], 1);
         assert!(!compare::world_ready(&invalid));
+    }
+
+    #[test]
+    fn focus_includes_the_root_and_parts_nested_inside_folders() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let ws = doc.service("Workspace").unwrap();
+        let root = doc.insert_builder(kiu_core::InstanceBuilder::new("Part").with_name("Target"), ws);
+        let folder = doc.create("Folder", root);
+        let child = doc.create("Part", folder);
+        let mut corners = Vec::new();
+        for (part, y) in [(root, -9.), (child, 17.)] {
+            doc.set_prop(part, "CFrame", Some(lifted(y)));
+            doc.set_prop(part, "Size", Some(Variant::Vector3(rbx_types::Vector3::new(2., 4., 6.))));
+            for x in [-1., 1.] {
+                for dy in [-2., 2.] {
+                    for z in [-3., 3.] {
+                        corners.push(Vec3::new(x, y + dy, z));
+                    }
+                }
+            }
+        }
+        let shot = Shot::parse(&json!({"focus":"Workspace.Target"})).unwrap();
+        let expected = frame(&corners, 1.5, 35., 25., 1.15);
+        assert_eq!(shot.camera(&doc, 1.5).unwrap().position, expected.position);
     }
 
     #[test]

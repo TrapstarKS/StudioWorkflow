@@ -88,6 +88,10 @@ impl Patience {
     /// Where the wait ends, as far as is known now.
     pub(super) fn until(&self) -> Instant {
         let mut limits = self.limits();
+        // A video frame's two limits move together even when the GPU opening is charged later.
+        if limits.from[0] == limits.from[1] {
+            return limits.soft;
+        }
         let count = (limits.arrivals)();
         if count != limits.seen || (limits.working)() {
             limits.seen = count;
@@ -305,6 +309,21 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
             wake.signal();
         }))
+    }
+
+    #[test]
+    fn a_fixed_frame_never_needs_store_progress_to_find_its_deadline() {
+        let start = Instant::now();
+        let frame = Patience::from(start)
+            .while_working(|| panic!("unexpected fit lookup"))
+            .while_opening(|| panic!("unexpected file lookup"));
+        assert_eq!(frame.until(), start);
+        let open = Duration::from_millis(45);
+        frame.postpone(|at| at + open);
+        frame.arrived();
+        assert_eq!(frame.until(), start + open);
+        frame.waited_until(start + open * 2);
+        assert_eq!(frame.late(), Duration::ZERO);
     }
 
     #[test]

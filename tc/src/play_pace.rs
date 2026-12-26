@@ -19,12 +19,31 @@ const STALLED: Duration = Duration::from_secs(10);
 
 // A process plays one place at a time.
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
-static FILES: Mutex<Files> = Mutex::new(Files { waiting: BTreeMap::new(), last: None });
+static FILES: Mutex<Files> = Mutex::new(Files { waiting: BTreeMap::new(), check: None, last: None });
 
 struct Files {
     // Until when each file counts, by asset id.
     waiting: BTreeMap<u64, Instant>,
+    // Earliest possible expiry. Removing a file can leave an early check, never a late one.
+    check: Option<Instant>,
     last: Option<Instant>,
+}
+
+impl Files {
+    fn track(&mut self, id: u64, until: Instant) {
+        self.waiting.insert(id, until);
+        if self.check.is_none_or(|at| until < at) {
+            self.check = Some(until);
+        }
+    }
+
+    fn pending(&mut self, now: Instant) -> usize {
+        if self.check.is_some_and(|at| at <= now) {
+            self.waiting.retain(|_, until| *until > now);
+            self.check = self.waiting.values().copied().min();
+        }
+        self.waiting.len()
+    }
 }
 
 fn files() -> std::sync::MutexGuard<'static, Files> {
@@ -49,7 +68,10 @@ pub(crate) struct Asked(Vec<u64>);
 impl Asked {
     pub(crate) fn new(ids: Vec<u64>, until: Instant) -> Self {
         if !ids.is_empty() {
-            files().waiting.extend(ids.iter().map(|&id| (id, until)));
+            let mut files = files();
+            for &id in &ids {
+                files.track(id, until);
+            }
         }
         Self(ids)
     }
@@ -60,7 +82,7 @@ impl Asked {
         self.0.swap_remove(at);
         let (mut files, now) = (files(), Instant::now());
         if again {
-            files.waiting.insert(id, now + AGAIN);
+            files.track(id, now + AGAIN);
         } else {
             files.waiting.remove(&id);
             files.last = Some(now);
@@ -90,9 +112,8 @@ struct Downloads {
 impl Downloads {
     fn now(others: usize) -> Self {
         let (mut files, now) = (files(), Instant::now());
-        files.waiting.retain(|_, until| *until > now);
         Self {
-            arrivals: arrivals(), files: files.waiting.len(),
+            arrivals: arrivals(), files: files.pending(now),
             settling: files.last.is_some_and(|at| now.duration_since(at) < SETTLES), others,
         }
     }
@@ -104,16 +125,21 @@ pub(super) struct Clock {
     own: Duration,
     pub(super) held: Duration,
     seen: Option<(Downloads, Instant)>,
+    exhausted: bool,
 }
 
 impl Clock {
     pub(super) fn new(allowance: Allowance, real: f64) -> Self {
         let own = if allowance.left().is_zero() { Duration::from_secs_f64(real / 2.0) } else { Duration::ZERO };
-        Self { allowance, own, held: Duration::ZERO, seen: None }
+        Self { allowance, own, held: Duration::ZERO, seen: None, exhausted: false }
     }
 
     /// The real time the next frame has to take, or None to run free.
     pub(super) fn brake(&mut self, others: impl FnOnce() -> usize) -> Option<Duration> {
+        // Neither budget can refill during a run.
+        if self.exhausted {
+            return None;
+        }
         self.pace(Downloads::now(others()), Instant::now())
     }
 
@@ -131,7 +157,8 @@ impl Clock {
             _ => self.seen = Some((downloads, now)),
         }
         let left = if self.own.is_zero() { self.allowance.left() } else { self.own };
-        (!left.is_zero()).then_some(each)
+        self.exhausted = left.is_zero();
+        (!self.exhausted).then_some(each.min(left))
     }
 
     /// Sleeps what is missing from `each`, or until a file a script waits for is here. `paced` is the
@@ -144,7 +171,7 @@ impl Clock {
             if left.is_zero() || files > 0 && Downloads::now(0).files != files {
                 break;
             }
-            std::thread::sleep(left.min(Duration::from_millis(5)));
+            std::thread::sleep(if files == 0 { left } else { left.min(Duration::from_millis(5)) });
         }
         let slept = start.elapsed().min(began.elapsed().saturating_sub(paced));
         self.held += slept;
@@ -159,6 +186,25 @@ mod tests {
 
     fn clock(most: u64) -> Clock {
         Clock::new(Allowance::new(Duration::from_secs(most)), 45.0)
+    }
+
+    #[test]
+    fn polling_tracks_earlier_retries_and_later_replacements() {
+        let mut files = Files { waiting: BTreeMap::new(), check: None, last: None };
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        files.track(1, at(10));
+        files.track(2, at(10));
+        files.track(1, at(2));
+        assert_eq!(files.pending(at(1)), 2);
+        assert_eq!(files.pending(at(2)), 1);
+        files.track(2, at(15));
+        assert_eq!(files.pending(at(10)), 1);
+        files.track(3, at(12));
+        files.waiting.remove(&3);
+        assert_eq!(files.pending(at(12)), 1);
+        assert_eq!(files.pending(at(15)), 0);
+        assert_eq!(files.check, None);
     }
 
     #[test]
@@ -178,6 +224,15 @@ mod tests {
         assert_eq!(clock.pace(Downloads { settling: true, ..idle }, at(11)), Some(FRAME));
         clock.allowance.spend(Duration::from_secs(60));
         assert_eq!(clock.pace(moved, at(12)), None, "the run's allowance is the ceiling");
+        assert_eq!(clock.brake(|| panic!("polled after spending the allowance")), None);
+    }
+
+    #[test]
+    fn final_download_pause_fits_the_remaining_allowance() {
+        let mut clock = clock(1);
+        clock.allowance.spend(Duration::from_millis(993));
+        let file = Downloads { files: 1, ..Downloads::default() };
+        assert_eq!(clock.pace(file, Instant::now()), Some(Duration::from_millis(7)));
     }
 
     #[test]
@@ -204,5 +259,6 @@ mod tests {
         clock.rest(now, Duration::from_millis(25), Duration::ZERO);
         assert!(clock.held >= Duration::from_millis(20) && clock.own.is_zero());
         assert_eq!(clock.pace(image, Instant::now()), None);
+        assert_eq!(clock.brake(|| panic!("polled after spending the run's own time")), None);
     }
 }

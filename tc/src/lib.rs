@@ -87,16 +87,9 @@ fn open_profile(dir: &Path, reset: bool, temp: &Path) -> Result<Profile, String>
     let data = dir.join("data");
     match lock.try_lock() {
         Ok(()) => {
-            if reset {
-                let clear = |result: std::io::Result<()>| match result {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(_) => Err("cannot reset the local profile"),
-                };
-                clear(std::fs::remove_dir_all(&data))?;
-                clear(std::fs::remove_file(dir.join("identity.json")))?;
+            if !reset {
+                std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
             }
-            std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
             Ok(Profile { dir: dir.to_path_buf(), data, mode: "write", reset, _lock: Some(lock) })
         }
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -139,15 +132,16 @@ fn store_file(datastores: &Path, name: &str) -> PathBuf {
     path.join("store.json")
 }
 
-// entries are {store, scope, key, value, user_ids, metadata}
+fn seed_keys(entry: &Value) -> Result<(&str, &str), String> {
+    entry["store"].as_str().zip(entry["key"].as_str()).ok_or_else(|| "each seed entry needs store and key".into())
+}
+
 fn seed_stores(datastores: &Path, seed: &Value) -> Result<Vec<Value>, String> {
     let Some(entries) = seed.as_array() else { return Ok(Vec::new()) };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     let mut report = Vec::new();
     for entry in entries {
-        let (Some(store), Some(key)) = (entry["store"].as_str(), entry["key"].as_str()) else {
-            return Err("each seed entry needs store and key".into());
-        };
+        let (store, key) = seed_keys(entry)?;
         let scope = entry["scope"].as_str().unwrap_or("global");
         let path = store_file(datastores, &format!("{store}/{scope}"));
         std::fs::create_dir_all(path.parent().expect("store file has a folder")).map_err(|e| e.to_string())?;
@@ -238,51 +232,64 @@ fn default_identity() -> Identity {
 
 // Saves are keyed by UserId, so a profile belongs to its first simulated player,
 // kept in identity.json. Another UserId is refused until reset_profile.
-fn identity(request: &Value, profile: Option<&Profile>) -> Result<Identity, String> {
+fn remember(profile: Option<&Profile>, me: &Identity) -> Result<(), String> {
+    if let Some(p) = profile.filter(|p| p.mode == "write") {
+        // Hold the original writer lock, but defer deletion until all players have resolved.
+        if p.reset {
+            let clear = |result: std::io::Result<()>| match result {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err("cannot reset the local profile"),
+            };
+            clear(std::fs::remove_dir_all(&p.data))?;
+            clear(std::fs::remove_file(p.dir.join("identity.json")))?;
+            std::fs::create_dir_all(&p.data).map_err(|e| e.to_string())?;
+        }
+        let tmp = p.dir.join("identity.tmp");
+        let bytes = json!({ "name": me.name, "user_id": me.user_id }).to_string();
+        let _ = std::fs::remove_file(&tmp);
+        File::create_new(&tmp).and_then(|mut f| f.write_all(bytes.as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, p.dir.join("identity.json")))
+            .map_err(|_| "cannot save the local profile identity")?;
+    }
+    Ok(())
+}
+
+fn identities(request: &Value, profile: Option<&Profile>) -> Result<(Identity, Vec<Identity>), String> {
     let saved = profile.filter(|p| !p.reset).and_then(|p| {
         let saved = serde_json::from_str::<Value>(&std::fs::read_to_string(p.dir.join("identity.json")).ok()?).ok()?;
         Some(Identity { name: saved["name"].as_str()?.to_string(), user_id: saved["user_id"].as_i64()?, source: "profile" })
     });
-    let remember = |me: &Identity| -> Result<(), String> {
-        if let Some(p) = profile.filter(|p| p.mode == "write") {
-            let tmp = p.dir.join("identity.tmp");
-            let bytes = json!({ "name": me.name, "user_id": me.user_id }).to_string();
-            let _ = std::fs::remove_file(&tmp);
-            File::create_new(&tmp).and_then(|mut f| f.write_all(bytes.as_bytes()))
-                .and_then(|_| std::fs::rename(&tmp, p.dir.join("identity.json")))
-                .map_err(|_| "cannot save the local profile identity")?;
+    let user = if request["user"].is_null() { &request["players"][0] } else { &request["user"] };
+    let new_profile = saved.is_none();
+    let first = if user.is_null() {
+        saved.unwrap_or_else(default_identity)
+    } else {
+        let me = resolve_user(user)?;
+        if let Some(owner) = saved && owner.user_id != me.user_id {
+            return Err(format!(
+                "this profile belongs to {} ({}): use another profile for {} ({}) or pass reset_profile",
+                owner.name, owner.user_id, me.name, me.user_id
+            ));
         }
-        Ok(())
+        me
     };
-    if !request["user"].is_null() {
-        let me = resolve_user(&request["user"])?;
-        match &saved {
-            Some(owner) if owner.user_id != me.user_id => {
-                return Err(format!(
-                    "this profile belongs to {} ({}): use another profile for {} ({}) or pass reset_profile",
-                    owner.name, owner.user_id, me.name, me.user_id
-                ));
-            }
-            Some(_) => {}
-            None => remember(&me)?,
-        }
-        return Ok(me);
+    let others = other_players(request, &first)?;
+    if new_profile {
+        remember(profile, &first)?;
     }
-    if let Some(saved) = saved {
-        return Ok(saved);
-    }
-    let guest = default_identity();
-    remember(&guest)?;
-    Ok(guest)
+    Ok((first, others))
 }
 
 // `players` is a count (2) or a list including player 1 (["Builderman", 156, null]; null is a
 // local test player). Returns players 2 and up.
 fn other_players(request: &Value, first: &Identity) -> Result<Vec<Identity>, String> {
+    if request["players"].is_null() {
+        return Ok(Vec::new());
+    }
     let local = |number: usize| Identity { name: format!("Player{number}"), user_id: -(number as i64), source: "default" };
     let help = format!("players is how many play (2 to {}) or who they are, the first included ([\"Builderman\", 156, null])", play::MAX_PLAYERS);
-    let others = match &request["players"] {
-        Value::Null => Vec::new(),
+    let others: Vec<Identity> = match &request["players"] {
         Value::Number(count) => match count.as_u64() {
             Some(count) if (1..=play::MAX_PLAYERS as u64).contains(&count) => (2..=count as usize).map(local).collect(),
             _ => return Err(format!("{help}, not {count}")),
@@ -303,6 +310,17 @@ fn other_players(request: &Value, first: &Identity) -> Result<Vec<Identity>, Str
         seen.push(other.user_id);
     }
     Ok(others)
+}
+
+fn prepare_players(request: &Value, temp: &Path) -> Result<(Option<Profile>, Identity, Vec<Identity>), String> {
+    for entry in request["seed"].as_array().into_iter().flatten() {
+        seed_keys(entry)?;
+    }
+    let dir = request["profile_dir"].as_str().map(Path::new);
+    let reset = request["reset_profile"] == true;
+    let profile = dir.map(|dir| open_profile(dir, reset, temp)).transpose()?;
+    let (player, others) = identities(request, profile.as_ref())?;
+    Ok((profile, player, others))
 }
 
 // --- play ---
@@ -328,7 +346,7 @@ fn close_assets(live: &asset_auth::Live, result: &mut Value) {
 }
 
 fn play(
-    request: &Value, temp: &Path, cached: Option<&Doc>, resources: &mut play_serve::Resources,
+    request: &Value, temp: &Path, cached: Option<&play_serve::Place>, resources: &mut play_serve::Resources,
 ) -> Result<Value, String> {
     if !kiu_engine::online::local_stores_forced() {
         return Err("local DataStores are not forced; refusing to play".into());
@@ -350,16 +368,15 @@ fn play(
     if !file.is_file() {
         return Err(format!("no place file {}", file.display()));
     }
-    let scripted = play::wanted(request);
     let strict_apis = api_diagnostics::enabled(request)?;
-    if scripted {
+    let plan = if play::wanted(request) {
         // validate before the profile is opened, reset or seeded
         let count = match &request["players"] {
             Value::Array(users) => users.len(),
             other => other.as_u64().unwrap_or(1) as usize,
         };
-        play::Plan::parse(request, count.clamp(1, play::MAX_PLAYERS))?;
-    }
+        Some(play::Plan::parse(request, count.clamp(1, play::MAX_PLAYERS))?)
+    } else { None };
     let seconds = request["seconds"].as_f64().unwrap_or(10.0).clamp(0.5, 300.0);
     let limit = request["limit"].as_u64().unwrap_or(30).clamp(1, 500) as usize;
     let allow_http = request["allow_http"].as_bool() == Some(true);
@@ -388,7 +405,7 @@ fn play(
     } else {
         None
     };
-    let read_doc = || match cached.or(base.as_ref()) {
+    let read_doc = || match cached.map(play_serve::Place::saved).or(base.as_ref()) {
         Some(doc) => Ok(engine::scratch_copy(doc)),
         None => read_file(),
     };
@@ -419,18 +436,8 @@ fn play(
     let session = active.as_ref().map(play_serve::Active::session);
     resources.authorize_start()?;
     let assets_failed = || live.as_ref().is_some_and(asset_auth::Live::failed);
-    let profile = match request["profile_dir"].as_str() {
-        Some(dir) => Some(open_profile(Path::new(dir), request["reset_profile"].as_bool() == Some(true), temp)?),
-        None => None,
-    };
+    let (profile, player, others) = prepare_players(request, temp)?;
     let persist = profile.as_ref().is_some_and(|profile| profile.mode == "write");
-    let mut request = request.clone();
-    if request["user"].is_null() && !request["players"][0].is_null() {
-        request["user"] = request["players"][0].clone();
-    }
-    let request = &request;
-    let player = identity(request, profile.as_ref())?;
-    let others = if scripted { other_players(request, &player)? } else { Vec::new() };
     let data_dir = profile.as_ref().map(|p| p.data.clone()).unwrap_or_else(|| temp.join("data"));
     let datastores = data_dir.join("datastores");
     let seeded = seed_stores(&datastores, &request["seed"])?;
@@ -452,6 +459,8 @@ fn play(
         if let Some(folder) = &local_scripts {
             let applied = overlay::apply(&mut doc, folder)?;
             let _ = overlaid.set(applied.report());
+        } else if let Some(place) = cached {
+            place.apply_scripts(&mut doc)?;
         }
         if !allow_http {
             if let Some(http) = doc.service("HttpService") {
@@ -474,7 +483,7 @@ fn play(
         }
         out
     });
-    if scripted {
+    if let Some(plan) = plan {
         let mut players = vec![play::Player { name: player.name.clone(), user_id: player.user_id }];
         players.extend(others.iter().map(|other| play::Player { name: other.name.clone(), user_id: other.user_id }));
         let stage = play::Stage {
@@ -483,7 +492,7 @@ fn play(
             players,
             allow_http,
         };
-        let mut result = play::scripted_with(request, &load, &stage, &assets_failed, session, persist)?;
+        let mut result = play::scripted_plan(plan, &load, &stage, &assets_failed, session, persist)?;
         drop(active);
         if let Some(live) = &live {
             close_assets(live, &mut result);
@@ -760,11 +769,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_player_supplies_the_user_without_overriding_an_explicit_one() {
+        let request = json!({"players":[-7,-8]});
+        let (first, others) = identities(&request, None).unwrap();
+        assert_eq!((first.user_id, first.source), (-7, "user"));
+        assert_eq!(others[0].user_id, -8);
+        let conflict = json!({"user":-9,"players":[-7,-8]});
+        assert!(identities(&conflict, None).is_err());
+        assert_eq!(identities(&json!({"players":2}), None).unwrap().0.source, "default");
+    }
+
+    #[test]
+    fn an_invalid_roster_or_seed_cannot_reset_a_profile() {
+        let temp = scratch().unwrap();
+        let dir = temp.join("profile");
+        let owner = open_profile(&dir, false, &temp).unwrap();
+        assert!(identities(&json!({"players":[-4,-4]}), Some(&owner)).is_err());
+        assert!(!dir.join("identity.json").exists());
+        identities(&json!({"user":-4}), Some(&owner)).unwrap();
+        std::fs::write(owner.data.join("save"), "keep").unwrap();
+        drop(owner);
+        let mut request = json!({"profile_dir":dir,"reset_profile":true,"players":[-1,-1]});
+        assert!(prepare_players(&request, &temp).is_err());
+        request["players"] = json!([-7,-8]);
+        request["seed"] = json!([{"store":"test"}]);
+        assert!(prepare_players(&request, &temp).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("data/save")).unwrap(), "keep");
+        request["seed"] = Value::Null;
+        let (owner, player, _) = prepare_players(&request, &temp).unwrap();
+        assert_eq!(player.user_id, -7);
+        assert_eq!(owner.as_ref().unwrap().mode, "write");
+        assert!(!dir.join("data/save").exists());
+        drop(owner);
+        let owner = open_profile(&dir, false, &temp).unwrap();
+        assert_eq!(identities(&json!({}), Some(&owner)).unwrap().0.user_id, -7);
+        drop(owner);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn five_temp_roots_and_reset_snapshots_keep_the_writer_and_its_player() {
         let dirs = (0..5).map(|_| scratch().unwrap()).collect::<Vec<_>>();
         let profile = dirs[0].join("local");
         let owner = open_profile(&profile, false, &dirs[0]).unwrap();
-        let user = identity(&json!({"user":-7}), Some(&owner)).unwrap();
+        let (user, _) = identities(&json!({"user":-7}), Some(&owner)).unwrap();
         assert_eq!(user.user_id, -7);
         std::fs::write(owner.data.join("writer"), "keep").unwrap();
         for dir in &dirs[1..] {
@@ -772,12 +820,12 @@ mod tests {
             assert_eq!(copy.mode, "snapshot");
             assert!(copy.data.starts_with(dir));
             assert!(!copy.data.join("writer").exists());
-            let guest = identity(&json!({"asset_auth":"studio"}), Some(&copy)).unwrap();
+            let (guest, _) = identities(&json!({"asset_auth":"studio"}), Some(&copy)).unwrap();
             assert_eq!((guest.user_id, guest.source), (-1, "default"));
             File::create_new(copy.data.join("new")).unwrap();
         }
         assert!(!owner.data.join("new").exists());
-        assert_eq!(identity(&json!({}), Some(&owner)).unwrap().user_id, -7);
+        assert_eq!(identities(&json!({}), Some(&owner)).unwrap().0.user_id, -7);
         drop(owner);
         for dir in dirs {
             std::fs::remove_dir_all(dir).unwrap();

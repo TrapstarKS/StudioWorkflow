@@ -460,6 +460,25 @@ fn only_successful_grants_reset_the_service_limit_streak() {
 }
 
 #[test]
+fn later_rows_and_new_priorities_can_pass_a_previously_scanned_prefix() {
+    let line = Line::default();
+    let shown = Mutex::new(BTreeSet::from([9, 10, 11]));
+    let next = || line.next(&shown, || false).map(|(id, _)| id);
+    for id in [1, 2, 3, 4] {
+        line.push(id, None);
+    }
+    assert_eq!(next(), Some(1));
+    for id in [9, 8, 10] {
+        line.push(id, None);
+    }
+    assert_eq!([next(), next(), next()], [Some(9), Some(10), Some(2)]);
+    held(&shown).insert(4);
+    line.push(11, None);
+    drop(LastRow(&line));
+    assert_eq!([next(), next(), next(), next(), next()], [Some(4), Some(11), Some(3), Some(8), None]);
+}
+
+#[test]
 fn an_asset_that_becomes_visible_passes_the_others_of_its_batch() {
     let home = Folder::new();
     let mut broker = home.open(7, None, success);
@@ -558,6 +577,19 @@ fn direct_delivery_invalidates_the_source_on_logout_or_account_change() {
         assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Closed));
         assert_eq!(held(&broker.source.posts).len(), 1);
     }
+}
+
+#[test]
+fn mixed_grants_keep_first_request_order_and_share_each_cached_or_new_body() {
+    let home = Folder::new();
+    let broker = home.open(7, None, success);
+    assert_eq!(fetch(&broker, &[2, 4], soon()), [Ok(sound(2)), Ok(sound(4))]);
+    let ids = [4, 3, 2, 4, 1, 3, 4];
+    assert_eq!(fetch(&broker, &ids, soon()), ids.iter().map(|&id| Ok(sound(id))).collect::<Vec<_>>());
+    assert_eq!(*held(&broker.source.posts), [vec![2, 4], vec![3, 1]]);
+    assert!(held(&broker.source.singles).is_empty());
+    assert_eq!(broker.source.bodies.load(Ordering::Relaxed), 4);
+    assert_eq!(broker.access(true).grants, [2, 2, 0]);
 }
 
 #[test]
@@ -809,6 +841,31 @@ fn changing_account_between_request_and_reply_stops_every_download() {
 
 fn refused(items: &[Value], _: usize) -> (u16, Value) {
     (200, Value::Array(items.iter().map(|item| error(item, 403)).collect()))
+}
+
+#[test]
+fn repeating_a_denied_batch_keeps_each_failure_and_checks_the_account_on_the_caller() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, refused);
+    broker.direct = true;
+    let ids = [1, 2, 3, 1];
+    assert_eq!(fetch(&broker, &ids, soon()), vec![Err(DENIED); ids.len()]);
+    let caller = std::thread::current().id();
+    let positions = Mutex::new(Vec::new());
+    broker.fetch_batch(&ids, &[], Fetch { until: soon(), wait: false }, |indices, result| {
+        assert_eq!(std::thread::current().id(), caller);
+        assert_eq!(result, Err(DENIED));
+        held(&positions).extend_from_slice(indices);
+        true
+    });
+    let mut positions = positions.into_inner().unwrap();
+    positions.sort_unstable();
+    assert_eq!(positions, [0, 1, 2, 3]);
+    assert_eq!(broker.access(true).reasons["http_403"].count, 3);
+    assert_eq!(broker.source.bodies.load(Ordering::SeqCst), 0);
+    broker.source.current.store(0, Ordering::SeqCst);
+    assert_eq!(fetch(&broker, &ids, soon()), vec![Err(CHANGED); ids.len()]);
+    assert_eq!(*held(&broker.source.posts), [vec![1, 2, 3]]);
 }
 
 fn save(broker: &Broker<Server>) -> permissions::Snapshot {

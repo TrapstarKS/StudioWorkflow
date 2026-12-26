@@ -140,9 +140,10 @@ class LostWrite(CloudError):
         self.details = {"code": self.code, "action": "Read back what it changes. Do not repeat it before that."}
 
 
-def call(request, *, timeout=60, lost=LOST):
+def call(request, *, timeout=60, lost=LOST, bad_request=None):
     """A read without an answer is asked again while `timeout` lasts. Anything else is sent once, and without a clear
-    answer it is a LostWrite. lost=None is for a POST that changes nothing."""
+    answer it is a LostWrite. lost=None is for a POST that changes nothing. bad_request can recognize a
+    specific HTTP 400 reply and return a CloudError with a fixed, local message."""
     deadline = time.monotonic() + timeout
     writes = request.get_method() != "GET" and lost is not None
     pauses = iter(READ_PAUSES if request.get_method() == "GET" else ())
@@ -153,13 +154,21 @@ def call(request, *, timeout=60, lost=LOST):
                 raw = response.read()
             try:
                 return json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 if not writes:
                     raise
                 raise LostWrite("Roblox answered with something else than JSON", lost) from None
         except HTTPError as error:
-            error.close()
             failure = CloudError(error.code)
+            try:
+                if error.code == 400 and bad_request is not None:
+                    body = error.read(8193)
+                    if len(body) <= 8192:
+                        failure = bad_request(body) or failure
+            except (OSError, HTTPException, ValueError, RecursionError):
+                pass  # An unreadable explanation does not change the refusal.
+            finally:
+                error.close()
         except (URLError, OSError, HTTPException):
             failure = CloudError()
         if writes and (failure.status is None or failure.status < 400 or failure.status == 408 or failure.status >= 500):
@@ -252,7 +261,7 @@ def create(workspace, file, name, *, group=None, user=None, description="", conf
     request_field = {"assetType": "Model", "displayName": name, "description": description,
                      "creationContext": {"creator": creator}}
     result = {"file": str(path), "bytes": len(data), "name": name, "creator": creator}
-    if not confirm:
+    if confirm is not True:
         return {**result, "state": "dry_run", "next": "repeat with --confirm to create the package"}
     response = submit(read_key(workspace), f"{ASSETS_API}/assets", "POST", request_field, path.name, data,
                       wanted="assetId", lost=PACKAGE_LOST)
@@ -305,7 +314,7 @@ def publish(workspace, place, selector, *, confirm=False, wait=60, calls=None):
         result["removed"] = sorted(path for path in before if path not in manifest)
     else:
         result["note"] = "First publish through StudioWorkflow; no earlier manifest to compare"
-    if not confirm:
+    if confirm is not True:
         return {**result, "state": "dry_run",
                 "next": f"package-publish --place {place} --package {package_id} --confirm"}
     key = read_key(workspace)
@@ -430,7 +439,7 @@ def publish_offline(workspace, place, selector, *, confirm=False, calls=None):
         sources[path] = content
     output = workspace.state / "packages" / package_id / f"draft-{secrets.token_hex(8)}.rbxm"
     try:
-        report = apply_sources(workspace, cache["file"], package, sources, output if confirm else None)
+        report = apply_sources(workspace, cache["file"], package, sources, output if confirm is True else None)
         if report["missing"] or report["ambiguous"]:
             raise ValueError("Local files do not map onto the cached package (new, renamed or duplicate-named scripts need Studio): "
                              + ", ".join((report["missing"] + report["ambiguous"])[:5]))
@@ -438,7 +447,7 @@ def publish_offline(workspace, place, selector, *, confirm=False, calls=None):
                   "changed": sorted(report["changed"]), "unchanged_scripts": report["matched"]}
         if not report["changed"]:
             return {**result, "state": "unchanged"}
-        if not confirm:
+        if confirm is not True:
             return {**result, "state": "dry_run", "next": f"package-publish --place {place} --package {package_id} --offline --confirm"}
         data = output.read_bytes()
         if latest_version(key, package_id) != cache["revision"]:

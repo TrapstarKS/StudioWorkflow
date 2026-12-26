@@ -106,7 +106,8 @@ def plan(name, arguments, locate):
     place = a.get("place")
     # Reads name their project only when the route already does: looking it up would cost each of them a disk read.
     named = place.split("/", 1)[0] if isinstance(place, str) and "/" in place else None
-    if name in READS or name == "rbxl_query" and not a.get("out"):
+    if (name in READS or name == "rbxl_query" and not a.get("out")
+            or name == "play_test" and a.get("validate_only") is True):
         return Plan(project=named)
     if name in ("play_test", "seed_assets") and (
             "run_id" in a or a.get("file") and not a.get("local_scripts")):

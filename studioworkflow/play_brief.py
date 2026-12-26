@@ -11,6 +11,7 @@ FIRST = ("ok", "error", "summary", "failed_step", "steps_ok")
 # What a passed step repeats from the request or measures. Any other field is an answer.
 SILENT = {"i", "ok", "t", "ms", "frames", "wait", "run", "on", "as", "player", "target", "click", "key", "fire", "action",
           "prompt", "click_3d", "times", "every", "simulation_tick"}
+SILENT_CAPTURE = SILENT | {"capture", "value"}
 SHOT_DETAIL = "ms", "view", "origin"
 # Advice that explains neither a failed step nor why ok is false.
 STANDING = "Assets were requested without an account", "The first frame is incomplete", "The failure log is partial"
@@ -24,9 +25,11 @@ def _steps(steps):
     kept = []
     for step in steps:
         if isinstance(step, dict) and step.get("ok") is True and "why" not in step:
-            fields = step.keys() - SILENT
             # The value of a capture is its frame, listed in visual.
-            if not fields or "capture" in step and fields <= {"capture", "value"} and type(step.get("value", 0)) is int:
+            if "capture" in step:
+                if type(step.get("value", 0)) is int and SILENT_CAPTURE.issuperset(step):
+                    continue
+            elif SILENT.issuperset(step):
                 continue
         kept.append(step)
     return kept
@@ -53,23 +56,50 @@ def _cut(out, key, value):
 
 def _shots(shots):
     kept, before = [], (None, None)
+    evidence = {}
     for shot in shots:
         if isinstance(shot, dict):
-            whole = shot.get("missing")
             shot = {key: value for key, value in shot.items() if key not in SHOT_DETAIL
                     and (value or key in ("frame", "game_time") or not key.endswith(("pending", "missing")))}
             for key in ("missing_visible", "missing_ui"):
-                if key in shot:
-                    _cut(shot, key, shot[key])
+                rows = shot.get(key)
+                if not isinstance(rows, list) or not rows:
+                    continue
+                # Compare the complete supplied list before sampling, including any native omissions.
+                detail = rows, shot.get(f"{key}_omitted", 0)
+                if key in evidence and evidence[key][1] == detail:
+                    del shot[key]
+                    shot.pop(f"{key}_omitted", None)
+                    shot[f"{key}_as_frame"] = evidence[key][0]
+                else:
+                    if type(shot.get("frame")) is int:
+                        evidence[key] = shot["frame"], detail
+                    _cut(shot, key, rows)
             if isinstance(shot.get("missing"), dict):
-                missing = _missing(shot.pop("missing"))
-                if missing and whole == before[1]:
+                whole = shot.pop("missing")
+                if whole == before[1]:
                     shot["missing"] = f"as in frame {before[0]}"
-                elif missing:
+                elif missing := _missing(whole):
                     shot["missing"] = missing
                     before = shot.get("frame"), whole
         kept.append(shot)
     return kept
+
+
+def _assets(out):
+    access = out.get("asset_access")
+    if isinstance(access, dict) and isinstance(access.get("reasons"), dict):
+        reasons = None
+        for reason, detail in access["reasons"].items():
+            samples = detail.get("samples") if isinstance(detail, dict) else None
+            if isinstance(samples, list) and len(samples) > SAMPLES:
+                if reasons is None:
+                    reasons = dict(access["reasons"])
+                    out["asset_access"] = dict(access, reasons=reasons, truncated=True)
+                reasons[reason] = dict(detail, samples=samples[:SAMPLES], truncated=True)
+    report = out.get("asset_report")
+    if isinstance(report, dict) and isinstance(report.get("failed"), list) and len(report["failed"]) > SAMPLES:
+        out["asset_report"] = dict(report, failed=report["failed"][:SAMPLES], failed_truncated=True)
 
 
 def _files(files):
@@ -80,12 +110,27 @@ def _files(files):
     return [*files[:FILES], f"+{more} more"] if more else files
 
 
-def brief(report, told):
-    """(answer, names of the shortened fields). told(topic) is True from the second time on in a session."""
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _small(report, size, original_limits):
+    if size is not None:
+        if size <= SMALL:
+            return True
+        # Both braces together cover the comma removed if not_covered disappears.
+        if original_limits is None or size - _size({"not_covered": original_limits}) > SMALL:
+            return False
+    return _size(report) <= SMALL
+
+
+def brief(report, told, *, size=None, original_limits=None):
+    """(answer, names of the shortened fields). told(topic) is True from the second time on in a session.
+    size counts compact JSON characters before filtering not_covered from original_limits."""
     visual = report.get("visual")
     if (any(key in report for key in ("perf", "perf_id", "perf_comparison", "video"))  # a measurement is all evidence
             or isinstance(visual, dict) and "comparisons_requested" in visual
-            or len(json.dumps(report, ensure_ascii=False, separators=(",", ":"))) <= SMALL):
+            or _small(report, size, original_limits)):
         return report, []
     out = {key: report[key] for key in FIRST if key in report}
     out.update((key, value) for key, value in report.items() if key not in out)
@@ -100,6 +145,7 @@ def brief(report, told):
         del out[key]
     if isinstance(out.get("steps"), list):
         out["steps"] = _steps(out["steps"])
+    _assets(out)
     if isinstance(visual, dict):
         out["visual"] = {key: value for key, value in visual.items()
                          if key not in ("play_ms", "load_ms")
@@ -112,8 +158,15 @@ def brief(report, told):
         del out["asset_note"]
     rows = out.get("assets_failed_no_id")
     if isinstance(rows, list):
-        out["assets_failed_no_id"] = [row for row in rows if not told(("no_id", repr(
-            [row.get("asked"), row.get("where")] if isinstance(row, dict) else row)))]
+        fresh = []
+        for row in rows:
+            if len(fresh) == FILES:
+                break
+            if not told(("no_id", repr(row))):
+                fresh.append(row)
+        out["assets_failed_no_id"] = fresh
+        if len(fresh) < len(rows):
+            out["assets_failed_no_id_omitted"] = out.get("assets_failed_no_id_omitted", 0) + len(rows) - len(fresh)
     gaps = out.get("engine_gaps")
     if isinstance(gaps, dict):
         for key in ("top", "items"):

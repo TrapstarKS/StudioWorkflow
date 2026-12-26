@@ -356,6 +356,7 @@ def run(game, args, *, wait, save, proof, cancelled):
                         issue = mcp_health.issue("Team Create save not confirmed. The observed edits remain in place.",
                                                  "save", code=receipt.get("code") or "save_unconfirmed")
                         return {**report, **issue, "save": state, "save_via": observer_save.VIA,
+                                **observer_save.sync_fields(receipt),
                                 "action": receipt.get("action") or "Do not resend or close. Inspect saved content."}
                     report["receipt_confirmed"] = True
                 if (state not in ("saved", "nothing_new", "unconfirmed") or receipt.get("error")

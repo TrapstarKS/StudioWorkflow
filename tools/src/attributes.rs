@@ -9,6 +9,35 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_POINTS: usize = 64;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
+struct Bytes(usize);
+
+impl std::io::Write for Bytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn json_bytes(value: &Value) -> usize {
+    let mut bytes = Bytes(0);
+    serde_json::to_writer(&mut bytes, value).expect("a JSON value is serializable");
+    bytes.0
+}
+
+pub(super) fn string_bytes(text: &str) -> usize {
+    let mut bytes = Bytes(0);
+    serde_json::to_writer(&mut bytes, text).expect("a JSON string is serializable");
+    bytes.0
+}
+
+fn typed(kind: String, value: Value) -> Value {
+    Value::Object(Map::from_iter([("type".into(), Value::String(kind)), ("value".into(), value)]))
+}
+
 fn has_null(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -35,7 +64,7 @@ fn item(value: &Variant, options: GetOptions) -> Result<(Value, Option<Value>), 
             return Err("limit_exceeded");
         }
         let (slice, page) = options.page(text);
-        let result = if options.decode_attributes { json!({"type":"String","value":slice}) } else { slice };
+        let result = if options.decode_attributes { typed("String".into(), slice) } else { slice };
         return Ok((result, page));
     }
 
@@ -67,7 +96,7 @@ fn item(value: &Variant, options: GetOptions) -> Result<(Value, Option<Value>), 
     if has_null(&data) {
         return Err("non_finite");
     }
-    Ok((json!({"type":kind,"value":data}), None))
+    Ok((typed(kind, data), None))
 }
 
 pub(super) fn read(value: &Variant, options: GetOptions, info: &mut Map<String, Value>) -> Value {
@@ -95,11 +124,12 @@ pub(super) fn read(value: &Variant, options: GetOptions, info: &mut Map<String, 
     let mut more = false;
     let mut bytes = 2;
     for (key, value) in attrs.iter() {
+        let field = string_bytes(key) + 2;
         let data = match item(value, options) {
             Ok((data, page)) => {
                 if let Some(page) = page {
                     more |= page["truncated"] == true;
-                    bytes += json!(key).to_string().len() + 2 + page.to_string().len();
+                    bytes += field + json_bytes(&page);
                     pages.insert(key.clone(), page);
                 }
                 data
@@ -109,7 +139,7 @@ pub(super) fn read(value: &Variant, options: GetOptions, info: &mut Map<String, 
                 json!({"type": format!("{:?}", value.ty()), "error":reason})
             }
         };
-        bytes += json!(key).to_string().len() + 2 + data.to_string().len();
+        bytes += field + json_bytes(&data);
         if bytes > MAX_OUTPUT_BYTES {
             info.insert("attribute_status".into(), json!("limit_exceeded"));
             return Value::Null;
@@ -124,4 +154,36 @@ pub(super) fn read(value: &Variant, options: GetOptions, info: &mut Map<String, 
         info.insert("attribute_status".into(), json!(if partial { "partial" } else { "ok" }));
     }
     Value::Object(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::types::Attributes;
+
+    #[test]
+    fn escaped_name_and_value_count_in_both_page_and_data_budgets() {
+        let key = "A\"\\🧭";
+        let options = GetOptions { offset: 0, max_chars: 16_000, paged: true, decode_attributes: true };
+        let inspect = |text: &str| {
+            let value = Variant::Attributes(Attributes::new().with(key, text.to_string()));
+            let mut info = Map::new();
+            (read(&value, options, &mut info), info)
+        };
+        // Padding to the boundary leaves both page counts at four digits.
+        let mut text = "\0".repeat(5000);
+        let (output, info) = inspect(&text);
+        let used = 2 + 2 * (json!(key).to_string().len() + 2)
+            + output[key].to_string().len() + info["attribute_pages"][key].to_string().len();
+        text.push_str(&"x".repeat(MAX_OUTPUT_BYTES - used));
+        let (output, info) = inspect(&text);
+        assert_eq!(info["attribute_status"], "ok");
+        assert_eq!(output[key]["value"], text);
+
+        text.push('x');
+        let (output, info) = inspect(&text);
+        assert_eq!(output, Value::Null);
+        assert_eq!(info["attribute_status"], "limit_exceeded");
+        assert!(!info.contains_key("attribute_pages"));
+    }
 }

@@ -1,6 +1,7 @@
 """Bounded local inputs for one Play. Never write into the script mirror."""
 
 import contextlib
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -11,6 +12,9 @@ import unicodedata
 MAX_ENTRIES = 50_000
 MAX_BYTES = 128 * 1024 * 1024
 SNAPSHOT_SECONDS = 60
+FOLDER_MARKER = ".sw-create-folders"
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_BLOCK = 256 * 1024
 
 
 def _stamp(info):
@@ -19,7 +23,7 @@ def _stamp(info):
 
 
 def _inspect(path, directory, label="local_scripts"):
-    info = path.lstat()
+    info = os.lstat(path)
     valid = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     if not valid or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError(f"{label} requires ordinary directories and unlinked files")
@@ -29,6 +33,21 @@ def _inspect(path, directory, label="local_scripts"):
 def _check(info, expected):
     if _stamp(info) != expected:
         raise ValueError("local_scripts changed during snapshot. Retry after edits finish.")
+
+
+@contextlib.contextmanager
+def _script_reader(path, stamp):
+    fd = os.open(path, _READ_FLAGS)
+    try:
+        opened = os.fstat(fd)
+        # Windows can report creation time via lstat and change time via fstat for the same file.
+        if os.name == "nt":
+            stamp = (*stamp[:-1], opened.st_ctime_ns)
+        _check(opened, stamp)
+        yield fd
+        _check(os.fstat(fd), stamp)
+    finally:
+        os.close(fd)
 
 
 def script_paths(paths, place=None):
@@ -59,14 +78,39 @@ def script_paths(paths, place=None):
     return selected
 
 
-def snapshot_scripts(source, scratch, job, paths=None):
+def _read_script(reader, remaining, checkpoint, consume):
+    while chunk := os.read(reader, min(_BLOCK, remaining + 1)):
+        checkpoint()
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise ValueError("local_scripts grew during snapshot")
+        consume(chunk)
+    if remaining:
+        raise ValueError("local_scripts changed during snapshot. Retry after edits finish.")
+
+
+def snapshot_scripts(source, scratch, job, paths=None, *, deadline=None):
+    return _snapshot_scripts(source, Path(scratch) / "Files", job, paths, deadline=deadline)
+
+
+def script_hashes(source):
+    """Hash the same guarded snapshot without writing an overlay."""
+    return _snapshot_scripts(source, None, None, None)
+
+
+def _snapshot_scripts(source, target, job, paths, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + SNAPSHOT_SECONDS
     if not isinstance(source, str) or not source.strip():
         raise ValueError("local_scripts is the folder of the place's script files")
     root = Path(source).absolute()
     if ".." in root.parts:
         raise ValueError("Invalid local_scripts directory")
-    target = Path(scratch) / "Files"
-    deadline = time.monotonic() + SNAPSHOT_SECONDS
+    options = getattr(job, "options", {})
+    if "script_root" in options:
+        from . import play_script_root
+        if not job.workspace or play_script_root.resolve(job.workspace, options["script_root"]) != root:
+            raise ValueError("script_root must match the workspace script directory")
 
     def checkpoint():
         if job:
@@ -74,18 +118,22 @@ def snapshot_scripts(source, scratch, job, paths=None):
         if time.monotonic() >= deadline:
             raise RuntimeError("local_scripts snapshot timed out")
 
-    # Include the workspace mirror's parents so a redirected place directory is rejected too.
+    checkpoint()
+    ancestors = {}
     if root.name == "Files" and root.parent.parent.name == "studio":
-        _inspect(root.parent.parent, True)
-        _inspect(root.parent, True)
+        ancestors = {p: _inspect(p, True) for p in (root.parent.parent, root.parent)}
     try:
         _inspect(root, True)
     except OSError:
         raise ValueError("local_scripts is the folder of the place's script files. Check the directory.") from None
     pending = [root] if paths is None else []
-    entries = remaining = 0
-    stamps = {}
-    target.mkdir(mode=0o700)
+    entries = total = 0
+    stamps = []
+    if target is None:
+        hashes = {}
+    else:
+        target.mkdir(mode=0o700)
+        destinations = {str(target)}
     if paths is not None:
         parents = {root: _inspect(root, True)}
         for relative in script_paths(paths, root.parent.name):
@@ -100,63 +148,83 @@ def snapshot_scripts(source, scratch, job, paths=None):
             except FileNotFoundError:
                 raise ValueError("Selected local_scripts file is missing. Deleted scripts keep their saved version. "
                                  "Choose an existing .luau file or omit the overlay.") from None
-            remaining += info.st_size
-            if remaining > MAX_BYTES:
+            total += info.st_size
+            if total > MAX_BYTES:
                 raise ValueError("local_scripts exceeds the 128 MiB snapshot limit")
-            stamps[path] = _stamp(info)
+            stamps.append((path, _stamp(info), target / relative.parent, relative.name))
     while pending:
         checkpoint()
         directory = pending.pop()
-        stamps[directory] = _stamp(_inspect(directory, True))
+        stamps.append((directory, _stamp(_inspect(directory, True)), None, None))
+        relative = directory.relative_to(root)
+        if target is None:
+            destination = relative.as_posix() + "/" if relative.parts else ""
+        else:
+            destination = target / relative
         with os.scandir(directory) as listing:
             for entry in listing:
                 checkpoint()
                 entries += 1
                 if entries > MAX_ENTRIES:
                     raise ValueError("local_scripts exceeds the 50000-entry inspection limit")
-                path = Path(entry.path)
                 if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                    path = Path(entry.path)
                     _inspect(path, True)
                     pending.append(path)
                 elif entry.name.endswith(".luau"):
-                    info = _inspect(path, False)
-                    remaining += info.st_size
-                    if remaining > MAX_BYTES:
+                    info = _inspect(entry.path, False)
+                    total += info.st_size
+                    if total > MAX_BYTES:
                         raise ValueError("local_scripts exceeds the 128 MiB snapshot limit")
-                    stamps[path] = _stamp(info)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    for path, stamp in stamps.items():
+                    stamps.append((entry.path, _stamp(info), destination, entry.name))
+                elif target is None and entry.name.casefold().endswith(".luau"):
+                    raise ValueError("A script inventory requires the exact .luau extension")
+    for path, stamp, destination, name in stamps:
         checkpoint()
         if paths is not None:
             for parent in reversed(path.relative_to(root).parents):
                 folder = root / parent
                 if not os.path.samestat(parents[folder], _inspect(folder, True)):
                     raise ValueError("local_scripts directory changed during snapshot")
-        _check(path.lstat(), stamp)
-        if stat.S_ISDIR(stamp[2]):
+        _check(os.lstat(path), stamp)
+        if destination is None:
             continue
-        out = target / path.relative_to(root)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with os.fdopen(os.open(path, flags), "rb") as reader, out.open("xb") as writer:
-            opened = os.fstat(reader.fileno())
-            # Windows can report creation time via lstat and change time via fstat for the same file.
-            handle_stamp = (*stamp[:-1], opened.st_ctime_ns) if os.name == "nt" else stamp
-            _check(opened, handle_stamp)
-            while chunk := reader.read(256 * 1024):
-                checkpoint()
-                remaining -= len(chunk)
-                if remaining < 0:
-                    raise ValueError("local_scripts grew during snapshot")
-                writer.write(chunk)
-            _check(os.fstat(reader.fileno()), handle_stamp)
-    for path, stamp in stamps.items():
+        if target is None:
+            key = destination + name
+            if key.startswith(FOLDER_MARKER + "/") or key in hashes:
+                raise ValueError("The script snapshot contains a reserved or duplicate path")
+            digest = hashlib.sha256()
+            with _script_reader(path, stamp) as reader:
+                _read_script(reader, stamp[3], checkpoint, digest.update)
+            hashes[key] = digest.hexdigest()
+            continue
+        if str(destination) not in destinations:
+            destination.mkdir(parents=True, exist_ok=True)
+            destinations.add(str(destination))
+        with _script_reader(path, stamp) as reader, (destination / name).open("xb") as writer:
+            _read_script(reader, stamp[3], checkpoint, writer.write)
+    for path, stamp, _, _ in stamps:
         checkpoint()
-        _check(path.lstat(), stamp)
+        _check(os.lstat(path), stamp)
     if paths is not None:
         for folder, info in parents.items():
             checkpoint()
             if not os.path.samestat(info, _inspect(folder, True)):
                 raise ValueError("local_scripts directory changed during snapshot")
+    for folder, info in ancestors.items():
+        if not os.path.samestat(info, _inspect(folder, True)):
+            raise ValueError("local_scripts directory changed during snapshot")
+    if "script_root" in options and play_script_root.resolve(job.workspace, options["script_root"]) != root:
+        raise ValueError("script_root changed during snapshot")
+    checkpoint()
+    if target is None:
+        return hashes
+    marker = target / FOLDER_MARKER
+    if os.path.lexists(marker):
+        raise ValueError("The script snapshot contains a reserved path")
+    if options.get("create_folders") is True:
+        with marker.open("xb") as handle:
+            handle.write(b"1\n")
     return str(target)
 
 

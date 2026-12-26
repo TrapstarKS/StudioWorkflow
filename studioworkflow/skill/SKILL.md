@@ -16,9 +16,9 @@ Follow the line of your task and stop at **Done**. Send independent calls in one
 
 1. **Edit scripts.** Make every edit under `Files/` with your file tools, then one `finish` with all the `paths`: it compiles, delivers and proves them. **Done:** `verdict: "in_place"`. If `syntax` is `not_checked`, say so.
 2. **New scripts.** Write all the new files, `check_syntax` on their `paths`, then one `apply` with `create: true` and the same `paths`. Only then edit the existing scripts that require them, and follow line 1 for those. **Done:** each new file is `created` with `confirmed: true`. A saved file alone never creates its script, and a deleted file never deletes one.
-3. **Interface or behavior.** One `play_test` with `source: "saved"`, or a `file`, and the changed files in `local_scripts`. Put every screen, check and camera angle in its `steps`. Pictures take one device per run: launch two runs together. List all that is wrong, fix it, run once more, then line 1. **Done:** the last run shows it. If the code must not reach the place before the test, take `hold(action="checkout", path=PATH)` before the edit and deliver with `apply`.
+3. **Interface or behavior.** Use `play_test` with `source: "saved"` or a `file`, edits in `local_scripts` and all checks in `steps`. Use `validate_only: true` to check structure. Capture one device per run. Respect Play limits and use `queue_wait` when busy. **Done:** the run shows the fix. Then follow line 1. To keep edits private until tested, take `hold(action="checkout", path=PATH)` before editing and deliver with `apply`.
 4. **Instances.** `find_instances` or `explorer` for the exact paths, then one `set_properties` or `create_instance` with all the changes in `edits`, and one `get_instance` with all the `paths`. `live_luau` only for what these cannot do. **Done:** the values are right and `delivery.status` is not `partial`.
-5. **Read a place or model.** `rbxl_query` with `action: "scan"` answers one question about the whole file in one call: every use of an asset, every value of a property. `action: "run"` runs a Luau script on the file, in place of Lune. `explorer`, `find_instances` and `get_instance` read the place in the observer, in Studio or closed.
+5. **Read a place or model.** Use `rbxl_query` with `action: "scan"` for asset uses or properties, `action: "run"` for read-only Luau. CLI `rbxl-batch --file FILE PLAN.json` shares one reader across queries. `explorer`, `find_instances` and `get_instance` read the place in the observer, in Studio or closed.
 6. **Save.** Give the last `finish` `save: true, confirm: true`, or without scripts call `studio(action="save", place=ALIAS)` once. **Done:** `verdict` is `saved`, or `state` is `saved` or `nothing_new` without `receipt_confirmed: false` or `read_only: true`. `content_saved` proves only the scripts: do what `next` says. A save is not a publication.
 
 ## Do not do again
@@ -57,7 +57,7 @@ Follow the line of your task and stop at **Done**. Send independent calls in one
 
 ## Pages
 
-The lines above need no page. Open one, beside this file or with `help`, for its case:
+Open a page beside this file or with `help` as needed.
 
 - [pages/edit.md](pages/edit.md): `change`, proof of one delivery, conflicting answers.
 - [pages/save.md](pages/save.md): a save without receipt, what a version contains.
@@ -68,6 +68,6 @@ The lines above need no page. Open one, beside this file or with `help`, for its
 - [pages/assets.md](pages/assets.md): long reads of a file, private assets, pictures and video.
 - [pages/recovery.md](pages/recovery.md): offline, conflict, lost session, setup and versions.
 
-`help` has the whole text of a tool.
+Use `help(topic="play_test", compact=true)` for fields and an example.
 
-At the end say what was delivered, tested and saved, what is pending, and what was not checked.
+Report delivery, tests, saves, pending work and unchecked results.

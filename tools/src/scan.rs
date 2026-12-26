@@ -1,8 +1,8 @@
 //! One pass over the file for the questions a tree or a name search cannot answer.
 use super::tree::{Id, Tree};
-use super::{COMPUTED, below, bounded, children_of, descriptor, get_str, path_of, render, resolve, target, text_of};
+use super::{COMPUTED, below, bounded, children_of, descriptor, get_str, name_matches, path_of, render, resolve, target, text_of};
 use rbx_dom_weak::types::{Variant, VariantType};
-use rbx_dom_weak::{Ustr, ustr};
+use rbx_dom_weak::Ustr;
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -19,7 +19,6 @@ const SHORT_TEXT: usize = 200;
 const MAX_EXCERPTS: usize = 5;
 // a pattern without properties leaves these out, and the answer says so
 const NOT_READ: [&str; 5] = ["Attributes", "Name", "Source", "SourceAssetId", "Tags"];
-// what every_text can read
 const TEXTS: [VariantType; 5] =
     [VariantType::String, VariantType::ContentId, VariantType::Content, VariantType::Int64, VariantType::Font];
 // the MCP server cuts a reply at 60,000 characters
@@ -95,8 +94,13 @@ enum Column<'a> {
     Name,
     ClassName,
     Attribute(&'a str),
-    // stored names in order of preference, each with its enum
-    Stored(Vec<(Ustr, Option<&'static str>)>),
+    Stored(Vec<StoredName<'a>>),
+}
+
+struct StoredName<'a> {
+    name: &'a str,
+    key: Option<Ustr>,
+    kind: Option<&'static str>,
 }
 
 struct Hit<'a> {
@@ -117,7 +121,7 @@ fn is_a(class: &str, wanted: &str) -> bool {
         .is_some_and(|found| database.superclasses_iter(found).any(|above| above.name == wanted))
 }
 
-fn column<'a>(class: &str, asked: &'a str) -> Column<'a> {
+fn column<'a>(class: &str, asked: &'a str, shape: Option<&[&'a str]>) -> Column<'a> {
     match asked {
         "Name" => return Column::Name,
         "ClassName" => return Column::ClassName,
@@ -158,53 +162,80 @@ fn column<'a>(class: &str, asked: &'a str) -> Column<'a> {
     // a content property newer than the database: as MeshId, kept as MeshContent
     let short = asked.strip_suffix("Id").or(asked.strip_suffix("ID")).unwrap_or(asked);
     names.extend([short, asked].map(|name| format!("{name}Content")).into_iter().filter(|name| descriptor(class, name).is_none()));
-    let mut stored: Vec<(Ustr, Option<&'static str>)> = Vec::new();
+    let mut stored: Vec<StoredName> = Vec::new();
     for name in names {
-        let key = ustr(&name);
-        if stored.iter().all(|(seen, _)| *seen != key) {
-            let kind = match descriptor(class, &name).map(|found| &found.data_type) {
+        // Interned names survive every request in --serve. Borrow binary column names directly.
+        let (name, key) = if let Some(shape) = shape {
+            let Some(&stored) = shape.iter().find(|&&candidate| candidate == name.as_str()) else { continue };
+            (stored, None)
+        } else {
+            let Some(key) = Ustr::from_existing(&name) else { continue };
+            (key.as_str(), Some(key))
+        };
+        if stored.iter().all(|seen| seen.name != name) {
+            let kind = match descriptor(class, name).map(|found| &found.data_type) {
                 Some(DataType::Enum(kind)) => Some(*kind),
                 _ => None,
             };
-            stored.push((key, kind));
+            stored.push(StoredName { name, key, kind });
         }
     }
     Column::Stored(stored)
 }
 
-fn text(value: Variant, kind: Option<&str>, target: &dyn Fn(bool) -> Value) -> (String, bool) {
-    if let Variant::String(text) = value {
-        return (text, false);
+fn text<'a>(value: &'a Variant, kind: Option<&str>, target: &dyn Fn(bool) -> Value) -> (Cow<'a, str>, bool) {
+    match value {
+        Variant::Bool(v) => return (Cow::Borrowed(if *v { "true" } else { "false" }), true),
+        Variant::Int32(v) => return (Cow::Owned(v.to_string()), true),
+        Variant::Int64(v) => return (Cow::Owned(v.to_string()), true),
+        _ => {}
     }
-    if let Some(text) = text_of(&value) {
-        return (text.to_string(), false);
+    if let Some(text) = text_of(value) {
+        return (Cow::Borrowed(text), false);
     }
-    match render(&value, kind, target) {
-        Value::String(text) => (text, false),
-        other => (other.to_string(), true),
+    match render(value, kind, target) {
+        Value::String(text) => (Cow::Owned(text), false),
+        other => (Cow::Owned(other.to_string()), true),
     }
 }
 
-fn attribute(value: &Variant) -> (String, bool) {
+fn attribute(value: &Variant) -> (Cow<'_, str>, bool) {
     // attributes keep their strings as bytes
     if let Variant::BinaryString(bytes) = value
         && let Ok(text) = std::str::from_utf8(bytes.as_ref())
     {
-        return (text.to_string(), false);
+        return (Cow::Borrowed(text), false);
     }
-    text(value.clone(), None, &|_| Value::Null)
+    text(value, None, &|_| Value::Null)
 }
 
 struct Reader<'a> {
     tree: &'a dyn Tree,
     asked: Vec<&'a str>,
     found: Vec<bool>,
-    stored_as: Vec<BTreeSet<&'static str>>,
+    stored_as: Vec<BTreeSet<&'a str>>,
 }
 
 impl<'a> Reader<'a> {
-    fn read(&mut self, id: Id, columns: &[Column<'a>], hits: &mut Vec<Hit<'a>>) {
-        for (index, column) in columns.iter().enumerate() {
+    fn columns(&self, id: Id, class: &str, shape: Option<usize>) -> Vec<(usize, Column<'a>)> {
+        // All possible names, including a migration that may fail for this particular row.
+        let stored = shape.map(|_| self.tree.names(id));
+        self.asked.iter().enumerate().filter_map(|(index, &asked)| {
+            let column = column(class, asked, stored.as_deref());
+            match &column {
+                Column::Attribute(_) if stored.as_ref().is_some_and(|names| !names.contains(&"Attributes")) => return None,
+                Column::Stored(keys) if keys.is_empty() => return None,
+                _ => {}
+            }
+            Some((index, column))
+        }).collect()
+    }
+
+    fn read(&mut self, id: Id, columns: &[(usize, Column<'a>)], need_text: bool, hits: &mut Vec<Hit<'a>>) {
+        // Attributes and Attributes.<name> can share one decoded map, or one miss.
+        let mut attributes: Option<Option<Cow<'a, Variant>>> = None;
+        let tree = self.tree;
+        for &(index, ref column) in columns {
             let asked = self.asked[index];
             match column {
                 Column::Name => hits.push(Hit { property: asked, text: Cow::Borrowed(self.tree.name(id)), json: false }),
@@ -212,21 +243,39 @@ impl<'a> Reader<'a> {
                     hits.push(Hit { property: asked, text: Cow::Borrowed(self.tree.class(id)), json: false });
                 }
                 Column::Attribute(name) => {
-                    let Some(Variant::Attributes(all)) = self.tree.value(id, "Attributes") else { continue };
+                    let saved = attributes.get_or_insert_with(|| tree.read(id, "Attributes"));
+                    let Some(Variant::Attributes(all)) = saved.as_deref() else { continue };
                     let Some(value) = all.get(*name) else { continue };
-                    let (text, json) = attribute(value);
-                    hits.push(Hit { property: asked, text: Cow::Owned(text), json });
+                    if need_text {
+                        let (text, json) = attribute(value);
+                        hits.push(Hit { property: asked, text: Cow::Owned(text.into_owned()), json });
+                    } else {
+                        hits.push(Hit { property: asked, text: Cow::Borrowed(""), json: false });
+                    }
                 }
                 Column::Stored(names) => {
-                    let Some((name, kind, value)) = names.iter()
-                        .find_map(|(name, kind)| self.tree.value(id, name).map(|value| (name.as_str(), *kind, value)))
-                    else { continue };
+                    let Some((name, kind, mut value)) = names.iter().find_map(|stored| {
+                        let read = || match stored.key {
+                            Some(key) => tree.read_key(id, key),
+                            None => tree.read(id, stored.name),
+                        };
+                        let value = if stored.name == "Attributes" {
+                            attributes.get_or_insert_with(read).take()
+                        } else {
+                            read()
+                        };
+                        Some((stored.name, stored.kind, value?))
+                    }) else { continue };
                     if name != asked {
                         self.stored_as[index].insert(name);
                     }
                     // two asked names can lead to one stored property
                     if !hits.iter().any(|hit| hit.property == name) {
-                        self.stored(id, name, value, kind, hits);
+                        self.stored(id, name, &mut value, kind, need_text, hits);
+                    }
+                    if name == "Attributes" {
+                        // A malformed map can also be an expensive binary fallback.
+                        attributes = Some(Some(value));
                     }
                 }
             }
@@ -234,13 +283,29 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn stored(&self, id: Id, property: &'a str, value: Variant, kind: Option<&str>, hits: &mut Vec<Hit<'a>>) {
-        let mut add = |text: String, json| hits.push(Hit { property, text: Cow::Owned(text), json });
-        match value {
-            Variant::Attributes(all) => all.iter().for_each(|(name, value)| add(format!("{name}={}", attribute(value).0), false)),
-            Variant::Tags(tags) => tags.iter().for_each(|tag| add(tag.to_string(), false)),
-            value => {
-                let (text, json) = text(value, kind, &|known| target(self.tree, id, property, known));
+    fn stored(&self, id: Id, property: &'a str, value: &mut Cow<'a, Variant>, kind: Option<&str>, need_text: bool, hits: &mut Vec<Hit<'a>>) {
+        let mut add = |text, json| hits.push(Hit { property, text, json });
+        match value.as_ref() {
+            Variant::Attributes(all) => for (key, item) in all.iter() {
+                add(if need_text { Cow::Owned(format!("{key}={}", attribute(item).0)) } else { Cow::Borrowed("") }, false);
+            },
+            Variant::Tags(tags) => for tag in tags.iter() {
+                add(if need_text { Cow::Owned(tag.to_string()) } else { Cow::Borrowed("") }, false);
+            },
+            // A reference can still report a decoding fault when it is followed.
+            other if !need_text && (!matches!(other, Variant::Ref(_) | Variant::Content(_)) || text_of(other).is_some()) => {
+                add(Cow::Borrowed(""), false);
+            }
+            _ => {
+                let target = |known| target(self.tree, id, property, known);
+                let (text, json) = match value {
+                    Cow::Borrowed(value) => text(*value, kind, &target),
+                    Cow::Owned(Variant::String(s)) => (Cow::Owned(std::mem::take(s)), false),
+                    Cow::Owned(value) => {
+                        let (text, json) = text(value, kind, &target);
+                        (Cow::Owned(text.into_owned()), json)
+                    }
+                };
                 add(text, json);
             }
         }
@@ -249,8 +314,8 @@ impl<'a> Reader<'a> {
 
 /// The names that every_text reads, for all the instances of one shape.
 fn text_names(tree: &dyn Tree, id: Id) -> Vec<&str> {
-    let mut names = tree.names(id);
-    names.retain(|name| !NOT_READ.contains(name) && tree.may_be(id, name, &TEXTS));
+    let mut names = tree.names_of_types(id, &TEXTS);
+    names.retain(|name| !NOT_READ.contains(name));
     names.sort_unstable();
     names
 }
@@ -258,21 +323,27 @@ fn text_names(tree: &dyn Tree, id: Id) -> Vec<&str> {
 // without properties: every text but NOT_READ, and what else names an asset, as FontFace and HumanoidDescription.Shirt do
 fn every_text<'a>(tree: &'a dyn Tree, id: Id, names: &[&'a str], hits: &mut Vec<Hit<'a>>) {
     hits.extend(names.iter().filter_map(|property| {
-        let (text, json) = match tree.value(id, property)? {
-            Variant::Int64(number) if number > 0 => (number.to_string(), true),
-            Variant::Font(font) => (font.family, false),
-            Variant::String(text) => (text, false),
-            value => (text_of(&value)?.to_string(), false),
+        let (text, json) = match tree.read(id, property)? {
+            Cow::Borrowed(Variant::Int64(number)) if *number > 0 => (Cow::Owned(number.to_string()), true),
+            Cow::Owned(Variant::Int64(number)) if number > 0 => (Cow::Owned(number.to_string()), true),
+            Cow::Borrowed(Variant::Font(font)) => (Cow::Borrowed(font.family.as_str()), false),
+            Cow::Owned(Variant::Font(font)) => (Cow::Owned(font.family), false),
+            Cow::Owned(Variant::String(text)) => (Cow::Owned(text), false),
+            Cow::Borrowed(value) => (Cow::Borrowed(text_of(value)?), false),
+            Cow::Owned(value) => (Cow::Owned(text_of(&value)?.to_string()), false),
         };
-        Some(Hit { property, text: Cow::Owned(text), json })
+        Some(Hit { property, text, json })
     }));
 }
 
 fn clip(text: &str, characters: usize) -> &str {
+    if text.len() <= characters {
+        return text;
+    }
     text.char_indices().nth(characters).map_or(text, |(end, _)| &text[..end])
 }
 
-fn excerpts(text: &str, pattern: &Regex, context: usize) -> Value {
+fn excerpts(text: &str, pattern: &Regex, context: usize) -> Option<Value> {
     let (mut shown, mut hits, mut end) = (Vec::new(), 0usize, 0usize);
     let (mut line, mut counted) = (1usize, 0usize);
     for found in pattern.find_iter(text) {
@@ -288,54 +359,95 @@ fn excerpts(text: &str, pattern: &Regex, context: usize) -> Value {
         end = found.start() + hit + clip(&text[found.start() + hit..], context).len();
         shown.push(json!({"line": line, "text": &text[from..end]}));
     }
-    json!({"chars": text.chars().count(), "hits": hits, "excerpts": shown})
+    if hits == 0 {
+        return None;
+    }
+    let mut result = json!({"chars": text.chars().count(), "hits": hits});
+    result["excerpts"] = Value::Array(shown);
+    Some(result)
 }
 
-fn shown(hit: &Hit, options: &Options) -> Value {
+fn shown(hit: &Hit, options: &Options) -> Option<Value> {
+    if let Some(pattern) = &options.pattern {
+        if !hit.json && (hit.property == "Source" || clip(&hit.text, SHORT_TEXT).len() < hit.text.len()) {
+            return excerpts(&hit.text, pattern, options.context);
+        }
+        if !pattern.is_match(&hit.text) {
+            return None;
+        }
+    }
     if hit.json {
-        return serde_json::from_str(&hit.text).unwrap_or(Value::Null);
+        return Some(serde_json::from_str(&hit.text).unwrap_or(Value::Null));
     }
     let short = clip(&hit.text, SHORT_TEXT);
-    match &options.pattern {
-        Some(pattern) if hit.property == "Source" || short.len() < hit.text.len() => excerpts(&hit.text, pattern, options.context),
-        None if short.len() < hit.text.len() => json!({"chars": hit.text.chars().count(), "text": short}),
-        _ => json!(short),
-    }
+    Some(if short.len() < hit.text.len() {
+        json!({"chars": hit.text.chars().count(), "text": short})
+    } else {
+        json!(short)
+    })
 }
 
-// always one row, whatever its size
-fn page(rows: impl Iterator<Item = Value>, limit: usize) -> Vec<Value> {
-    let mut bytes = 0;
-    let mut kept = Vec::new();
-    for row in rows.take(limit) {
-        bytes += row.to_string().len();
-        if bytes > MAX_ROWS_BYTES && !kept.is_empty() {
-            break;
+#[derive(Default)]
+struct Page {
+    rows: Vec<Value>,
+    bytes: usize,
+}
+
+impl Page {
+    fn full(&self, limit: usize) -> bool {
+        self.rows.len() >= limit || self.bytes >= MAX_ROWS_BYTES
+    }
+
+    fn push(&mut self, row: Value) {
+        self.bytes += super::attributes::json_bytes(&row);
+        // Always one row, whatever its size.
+        if self.bytes <= MAX_ROWS_BYTES || self.rows.is_empty() {
+            self.rows.push(row);
         }
-        kept.push(row);
     }
-    kept
 }
 
-fn row(tree: &dyn Tree, id: Id, hits: &[Hit], options: &Options) -> Value {
-    let mut result = json!({"path": path_of(tree, Some(id)), "class": tree.class(id)});
-    let below = below(tree, tree.children(id)).count();
-    if below > 0 {
-        result["descendants"] = json!(below);
+fn count_matches<'a>(pattern: &Regex, hits: &[Hit<'a>], mut add: impl FnMut(&str, Option<&'a str>)) -> bool {
+    let mut matched = false;
+    for hit in hits {
+        if pattern.captures_len() == 1 {
+            for found in pattern.find_iter(&hit.text) {
+                add(found.as_str(), Some(hit.property));
+                matched = true;
+            }
+        } else {
+            for found in pattern.captures_iter(&hit.text) {
+                let part = found.get(1).or_else(|| found.get(0)).map_or("", |part| part.as_str());
+                add(part, Some(hit.property));
+                matched = true;
+            }
+        }
     }
+    matched
+}
+
+fn row(tree: &dyn Tree, id: Id, hits: &[Hit], options: &Options) -> Option<Value> {
     let mut values = Map::new();
     for hit in hits {
-        let value = shown(hit, options);
+        let Some(value) = shown(hit, options) else { continue };
         if !matches!(hit.property, "Tags" | "Attributes") {
             values.insert(hit.property.to_string(), value);
         } else if let Value::Array(list) = values.entry(hit.property).or_insert_with(|| json!([])) {
             list.push(value);
         }
     }
+    if !hits.is_empty() && values.is_empty() {
+        return None;
+    }
+    let mut result = json!({"path": path_of(tree, Some(id)), "class": tree.class(id)});
+    let below = below(tree, tree.children(id)).count();
+    if below > 0 {
+        result["descendants"] = json!(below);
+    }
     if !values.is_empty() {
         result["values"] = Value::Object(values);
     }
-    result
+    Some(result)
 }
 
 fn left_out() -> String {
@@ -380,12 +492,14 @@ pub(super) fn scan<'a>(tree: &'a dyn Tree, request: &'a Value, options: &Options
         }
     }
     let count = asked.len();
+    let source_only = options.group.is_none() && asked == ["Source"];
     let mut reader = Reader { tree, asked, found: vec![false; count], stored_as: vec![BTreeSet::new(); count] };
     let reads = count > 0 || options.pattern.is_some();
-    let mut classes: HashMap<&str, Option<Vec<Column>>> = HashMap::new();
+    let mut classes = HashMap::new();
+    let mut columns = HashMap::new();
     let mut shapes: HashMap<usize, Vec<&str>> = HashMap::new();
     let mut groups: HashMap<String, Tally> = HashMap::new();
-    let mut matches: Vec<(Id, Vec<Hit>)> = Vec::new();
+    let mut page = Page::default();
     let mut hits: Vec<Hit> = Vec::new();
     let (mut scanned, mut selected, mut read, mut total) = (0usize, 0usize, 0usize, 0usize);
     for child in children_of(tree, start) {
@@ -393,15 +507,25 @@ pub(super) fn scan<'a>(tree: &'a dyn Tree, request: &'a Value, options: &Options
         for id in below(tree, std::slice::from_ref(child)) {
             scanned += 1;
             let own = tree.class(id);
-            let columns = classes.entry(own).or_insert_with(|| {
-                class.is_none_or(|wanted| is_a(own, wanted)).then(|| reader.asked.iter().map(|name| column(own, name)).collect())
-            });
-            let Some(columns) = columns else { continue };
-            if name.as_ref().is_some_and(|part| !tree.name(id).to_lowercase().contains(part.as_str())) {
+            if let Some(wanted) = class && !*classes.entry(own).or_insert_with(|| is_a(own, wanted)) {
+                continue;
+            }
+            if name.as_ref().is_some_and(|part| !name_matches(tree.name(id), part)) {
                 continue;
             }
             selected += 1;
             hits.clear();
+            let show = options.group.is_none() && !page.full(options.limit);
+            let mut record = |hits: &[Hit]| {
+                // Visible rows do their own matching while collecting excerpts.
+                if show {
+                    let Some(row) = row(tree, id, hits, options) else { return };
+                    page.push(row);
+                } else if let Some(pattern) = &options.pattern && !hits.iter().any(|hit| pattern.is_match(&hit.text)) {
+                    return;
+                }
+                total += 1;
+            };
             if reads {
                 if count == 0 {
                     match tree.shape(id) {
@@ -409,43 +533,63 @@ pub(super) fn scan<'a>(tree: &'a dyn Tree, request: &'a Value, options: &Options
                         None => every_text(tree, id, &text_names(tree, id), &mut hits),
                     }
                 } else {
-                    reader.read(id, columns, &mut hits);
+                    let shape = tree.shape(id);
+                    let columns = columns.entry((own, shape)).or_insert_with(|| reader.columns(id, own, shape));
+                    if source_only && shape.is_some() && !columns.is_empty()
+                        && tree.visit_string(id, "Source", &mut |text| {
+                            record(&[Hit { property: "Source", text: Cow::Borrowed(text), json: false }]);
+                        })
+                    {
+                        reader.found[0] = true;
+                        read += 1;
+                        continue;
+                    }
+                    let need_text = show || options.pattern.is_some() || matches!(options.group, Some((_, Group::Value)));
+                    reader.read(id, columns, need_text, &mut hits);
                 }
                 read += hits.len();
-                if let Some(pattern) = &options.pattern {
-                    hits.retain(|hit| pattern.is_match(&hit.text));
+                if let Some(pattern) = &options.pattern && let Some((_, group)) = options.group {
+                    match group {
+                        Group::Match => {} // count_matches does the search
+                        Group::Class | Group::Parent => {
+                            if !hits.iter().any(|hit| pattern.is_match(&hit.text)) {
+                                continue;
+                            }
+                        }
+                        _ => hits.retain(|hit| pattern.is_match(&hit.text)),
+                    }
                 }
                 if hits.is_empty() {
                     continue;
                 }
             }
-            total += 1;
             let Some((_, group)) = options.group else {
-                if matches.len() < options.limit {
-                    matches.push((id, std::mem::take(&mut hits)));
-                }
+                record(&hits);
                 continue;
             };
-            let mut add = |key: &str, property: Option<&'a str>| {
-                let tally = match groups.get_mut(key) {
+            let mut add = |key: Cow<'_, str>, property: Option<&'a str>| {
+                let tally = match groups.get_mut(key.as_ref()) {
                     Some(tally) => tally,
-                    None => groups.entry(key.to_string())
+                    None => groups.entry(key.into_owned())
                         .or_insert(Tally { count: 0, first: id, properties: BTreeSet::new() }),
                 };
                 tally.count += 1;
-                tally.properties.extend(property);
+                if count != 1 {
+                    tally.properties.extend(property);
+                }
             };
             match (group, &options.pattern) {
-                (Group::Class, _) => add(own, None),
-                (Group::Parent, _) => add(branch, None),
-                (Group::Property, _) => hits.iter().for_each(|hit| add(hit.property, None)),
-                (Group::Match, Some(pattern)) => for hit in &hits {
-                    for found in pattern.captures_iter(&hit.text) {
-                        add(found.get(1).or(found.get(0)).map_or("", |part| part.as_str()), Some(hit.property));
+                (Group::Class, _) => add(Cow::Borrowed(own), None),
+                (Group::Parent, _) => add(Cow::Borrowed(branch), None),
+                (Group::Property, _) => hits.iter().for_each(|hit| add(Cow::Borrowed(hit.property), None)),
+                (Group::Match, Some(pattern)) => {
+                    if !count_matches(pattern, &hits, |key, property| add(Cow::Borrowed(key), property)) {
+                        continue;
                     }
-                },
-                (Group::Value | Group::Match, _) => hits.iter().for_each(|hit| add(&hit.text, Some(hit.property))),
+                }
+                (Group::Value | Group::Match, _) => hits.drain(..).for_each(|hit| add(hit.text, Some(hit.property))),
             }
+            total += 1;
         }
     }
     let mut result = json!({"scanned": scanned, "total": total});
@@ -455,16 +599,24 @@ pub(super) fn scan<'a>(tree: &'a dyn Tree, request: &'a Value, options: &Options
             result["not_read"] = json!(NOT_READ);
         }
     }
-    let (key, rows, all) = match options.group {
-        None => {
-            let rows = page(matches.iter().map(|(id, hits)| row(tree, *id, hits, options)), options.limit);
-            ("matches", rows, total)
-        }
+    let (key, all) = match options.group {
+        None => ("matches", total),
         Some((label, group)) => {
+            let all = groups.len();
             let mut sorted: Vec<_> = groups.into_iter().collect();
-            sorted.sort_unstable_by(|(a, one), (b, other)| other.count.cmp(&one.count).then_with(|| a.cmp(b)));
-            result["total_groups"] = json!(sorted.len());
-            let rows = page(sorted.iter().map(|(name, tally)| {
+            let order = |(a, one): &(String, Tally), (b, other): &(String, Tally)| {
+                other.count.cmp(&one.count).then_with(|| a.cmp(b))
+            };
+            if all > options.limit {
+                sorted.select_nth_unstable_by(options.limit, order);
+                sorted.truncate(options.limit);
+            }
+            sorted.sort_unstable_by(order);
+            result["total_groups"] = json!(all);
+            for (name, tally) in &sorted {
+                if page.full(options.limit) {
+                    break;
+                }
                 let short = clip(name, SHORT_TEXT);
                 let mut row = json!({(label): short, "count": tally.count});
                 if short.len() < name.len() {
@@ -476,13 +628,13 @@ pub(super) fn scan<'a>(tree: &'a dyn Tree, request: &'a Value, options: &Options
                 if count != 1 && !tally.properties.is_empty() {
                     row["properties"] = json!(tally.properties);
                 }
-                row
-            }), options.limit);
-            ("groups", rows, sorted.len())
+                page.push(row);
+            }
+            ("groups", all)
         }
     };
-    result["truncated"] = json!(rows.len() < all);
-    result[key] = Value::Array(rows);
+    result["truncated"] = json!(page.rows.len() < all);
+    result[key] = Value::Array(page.rows);
     let named = reader.asked.iter().zip(&reader.stored_as).filter(|(_, names)| !names.is_empty());
     let stored_as: Map<String, Value> = named.map(|(asked, names)| (asked.to_string(), json!(names))).collect();
     if !stored_as.is_empty() {
@@ -573,6 +725,19 @@ mod tests {
     }
 
     #[test]
+    fn request_names_do_not_enter_the_process_string_cache() {
+        let name = "MissingProperty_q9u1w48";
+        let generated = format!("{name}Content");
+        assert!(Ustr::from_existing(name).is_none());
+        assert!(Ustr::from_existing(&generated).is_none());
+        let shaped = column("Folder", name, Some(&[&generated]));
+        assert!(matches!(shaped, Column::Stored(names) if names.len() == 1 && names[0].name == generated));
+        assert!(matches!(column("Folder", name, None), Column::Stored(names) if names.is_empty()));
+        assert!(Ustr::from_existing(name).is_none());
+        assert!(Ustr::from_existing(&generated).is_none());
+    }
+
+    #[test]
     fn each_class_answers_with_the_name_it_stores() {
         let dom = place();
         let result = ask(&dom, json!({"properties": ["MeshId", "TextureID", "SoundId", "Bogus"], "pattern": r"\d{5,}"}));
@@ -657,6 +822,30 @@ mod tests {
     }
 
     #[test]
+    fn match_groups_use_the_first_capture_or_the_whole_match_and_keep_the_top_ties_in_order() {
+        let scripts = [("aa", "aa bb aa zz"), ("bb", "bb cc"), ("other", "none")];
+        let dom = decoded(WeakDom::new(InstanceBuilder::new("DataModel").with_children(
+            scripts.map(|(name, text)| new("ModuleScript", name).with_property("Source", text)),
+        )));
+        let groups = |pattern: &str| ask(&dom, json!({
+            "properties": ["Source", "Name"], "pattern": pattern, "group_by": "match", "limit": 3,
+        }));
+        let matched = groups("a(a)|bb|zz|cc");
+        assert_eq!(counts(&matched, "match"), [("a".to_string(), 3), ("bb".to_string(), 3), ("cc".to_string(), 1)]);
+        assert_eq!(matched["groups"][1]["example"], "aa");
+        assert_eq!(matched["groups"][1]["properties"], json!(["Name", "Source"]));
+        assert_eq!(matched["total"], 2);
+        assert_eq!(matched["total_groups"], 4);
+        assert_eq!(matched["read"], 6);
+        assert_eq!(matched["truncated"], true);
+        assert_eq!(counts(&groups("aa|bb"), "match"), [("aa".to_string(), 3), ("bb".to_string(), 3)]);
+        assert_eq!(counts(&groups("^|$"), "match"), [(String::new(), 12)]);
+        let none = groups("absent");
+        assert_eq!(none["total"], 0);
+        assert!(none["note"].as_str().unwrap().contains("6 values were read"));
+    }
+
+    #[test]
     fn a_class_takes_its_subclasses_and_a_name_any_case() {
         let dom = place();
         assert_eq!(ask(&dom, json!({"class": "BasePart"}))["total"], 2);
@@ -688,6 +877,47 @@ mod tests {
         assert_eq!((&source["hits"], source["excerpts"].as_array().unwrap().len()), (&json!(3), 1), "one excerpt holds the three");
         let plain = ask(&dom, json!({"class": "ModuleScript", "properties": ["Source"]}));
         assert_eq!(plain["matches"][0]["values"]["Source"]["text"].as_str().unwrap().chars().count(), SHORT_TEXT);
+        let by_name = ask(&dom, json!({"properties": ["Source", "Name"], "pattern": "^Logic$"}));
+        assert_eq!(paths(&by_name), ["ReplicatedStorage.Logic"]);
+        assert_eq!(by_name["matches"][0]["values"], json!({"Name": "Logic"}));
+    }
+
+    #[test]
+    fn source_scans_visit_scripts_in_place_even_after_the_page_fills() {
+        struct Scripts;
+        impl Tree for Scripts {
+            fn len(&self) -> usize { 4 }
+            fn roots(&self) -> &[Id] { &[0, 1, 2, 3] }
+            fn class(&self, _: Id) -> &str { "ModuleScript" }
+            fn name(&self, id: Id) -> &str { ["First", "Miss", "Later", "Other"][id as usize] }
+            fn parent(&self, _: Id) -> Option<Id> { None }
+            fn children(&self, _: Id) -> &[Id] { &[] }
+            fn reference(&self, _: Id, _: &str) -> Option<Id> { None }
+            fn shape(&self, _: Id) -> Option<usize> { Some(0) }
+            fn stored(&self, _: Id) -> Vec<&str> { vec!["Source"] }
+            fn visit_string(&self, id: Id, stored: &str, visit: &mut dyn FnMut(&str)) -> bool {
+                assert_eq!(stored, "Source");
+                if id == 3 {
+                    return false;
+                }
+                visit(["é\nkey", "other", "key"][id as usize]);
+                true
+            }
+            fn value(&self, id: Id, stored: &str) -> Option<Variant> {
+                assert_eq!((id, stored), (3, "Source"));
+                Some(Variant::Int32(17))
+            }
+        }
+        let request = json!({"properties": ["Source", "Source"], "pattern": "key|17", "context": 0, "limit": 1});
+        let result = scan(&Scripts, &request, &Options::parse(&request).unwrap()).unwrap();
+        assert_eq!(paths(&result), ["First"]);
+        assert_eq!(result["matches"][0]["values"]["Source"], json!({
+            "chars": 5, "hits": 1, "excerpts": [{"line": 2, "text": "key"}],
+        }));
+        assert_eq!(result["read"], 4);
+        assert_eq!(result["total"], 3);
+        assert_eq!(result["truncated"], true);
+        assert!(result.get("missing").is_none());
     }
 
     #[test]
@@ -706,6 +936,87 @@ mod tests {
     }
 
     #[test]
+    fn a_full_page_still_counts_values_and_collects_aliases_from_later_instances() {
+        let dom = decoded(WeakDom::new(InstanceBuilder::new("DataModel").with_children([
+            new("Folder", "First").with_property("Value", "first"),
+            new("Part", "Later")
+                .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity()))
+                .with_property("Tags", Tags::from(vec!["x".to_string(), "y".to_string()]))
+                .with_property("Attributes", Attributes::new().with("A", true).with("B", "last")),
+        ])));
+        let mut request = json!({
+            "properties": ["Value", "Position", "Rotation", "Attributes.B", "Attributes", "Tags", "Absent"],
+            "limit": 1,
+        });
+        let first = ask(&dom, request.clone());
+        assert_eq!(paths(&first), ["First"]);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["read"], 7);
+        assert_eq!(first["stored_as"], json!({"Position": ["CFrame"], "Rotation": ["CFrame"]}));
+        assert_eq!(first["missing"], json!(["Absent"]));
+        request["pattern"] = json!("first|last");
+        let filtered = ask(&dom, request.clone());
+        assert_eq!(filtered, first);
+        request["group_by"] = json!("class");
+        let classes = ask(&dom, request);
+        assert_eq!(classes["read"], 7);
+        assert_eq!(classes["total"], 2);
+        assert_eq!(counts(&classes, "class"), [("Folder".to_string(), 1)]);
+    }
+
+    #[test]
+    fn each_shape_reads_only_its_columns_and_decodes_attributes_once() {
+        struct File(std::cell::Cell<usize>, Option<Variant>);
+        impl Tree for File {
+            fn len(&self) -> usize { 2 }
+            fn roots(&self) -> &[Id] { &[0, 1] }
+            fn class(&self, _: Id) -> &str { "Folder" }
+            fn name(&self, id: Id) -> &str { if id == 0 { "Left" } else { "Right" } }
+            fn parent(&self, _: Id) -> Option<Id> { None }
+            fn children(&self, _: Id) -> &[Id] { &[] }
+            fn reference(&self, _: Id, _: &str) -> Option<Id> { None }
+            fn shape(&self, id: Id) -> Option<usize> { Some(id as usize) }
+            fn stored(&self, id: Id) -> Vec<&str> {
+                if id == 0 { vec!["Attributes"] } else { vec!["FutureContent"] }
+            }
+            fn value(&self, id: Id, stored: &str) -> Option<Variant> {
+                match (id, stored) {
+                    (0, "Attributes") => {
+                        self.0.set(self.0.get() + 1);
+                        self.1.clone()
+                    }
+                    (1, "FutureContent") => Some(Variant::String("asset".into())),
+                    _ => panic!("unexpected read of {stored} at {id}"),
+                }
+            }
+        }
+        let request = json!({"properties": ["Attributes.A", "Attributes", "Attributes.B", "FutureId"]});
+        let inspect = |value| {
+            let file = File(std::cell::Cell::new(0), value);
+            let result = scan(&file, &request, &Options::parse(&request).unwrap()).unwrap();
+            assert_eq!(file.0.get(), 1);
+            result
+        };
+        let result = inspect(Some(Variant::Attributes(Attributes::new().with("A", true).with("B", false))));
+        assert_eq!(result["read"], 5);
+        assert_eq!(result["matches"][0]["values"], json!({
+            "Attributes.A": true, "Attributes": ["A=true", "B=false"], "Attributes.B": false,
+        }));
+        assert_eq!(result["stored_as"], json!({"FutureId": ["FutureContent"]}));
+
+        let absent = inspect(None);
+        assert_eq!(absent["missing"], json!(["Attributes.A", "Attributes", "Attributes.B"]));
+        assert_eq!(absent["read"], 1);
+        assert_eq!(paths(&absent), ["Right"]);
+
+        let binary = inspect(Some(Variant::BinaryString(BinaryString::from(vec![0xff]))));
+        assert_eq!(binary["missing"], json!(["Attributes.A", "Attributes.B"]));
+        assert_eq!(binary["read"], 2);
+        assert_eq!(binary["matches"][0]["values"], json!({"Attributes": ["<1 bytes>"]}));
+    }
+
+    #[test]
     fn a_first_instance_without_the_new_name_hides_no_other() {
         let font = |number| new("TextLabel", "Label").with_property("Fonz", Enum::from_u32(number));
         let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([font(999), font(3)]));
@@ -718,6 +1029,8 @@ mod tests {
         let mut readers = decoded(rbx_binary::from_reader(file.as_slice()).unwrap());
         readers.push(Box::new(Place::open(file).unwrap()));
         assert_eq!(ask(&readers, json!({"pattern": "SourceSans"}))["total"], 1);
+        let named = ask(&readers, json!({"properties": ["FontFace"]}));
+        assert_eq!(named["total"], 1);
     }
 
     #[test]
@@ -727,6 +1040,27 @@ mod tests {
         let result = ask(&dom, json!({"properties": ["Value"], "limit": 1000}));
         assert_eq!((&result["total"], &result["truncated"]), (&json!(900), &json!(true)));
         assert!((30_000..45_000).contains(&result.to_string().len()));
+    }
+
+    #[test]
+    fn byte_cutoff_keeps_the_first_oversized_row_and_stops_at_the_first_overflow() {
+        let mut page = Page::default();
+        page.push(json!("x".repeat(MAX_ROWS_BYTES - 4)));
+        page.push(json!(""));
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.full(MAX_LIMIT));
+
+        let oversized = json!({"quoted": "\0".repeat(MAX_ROWS_BYTES / 6)});
+        let mut page = Page::default();
+        page.push(oversized.clone());
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.full(MAX_LIMIT));
+
+        let mut page = Page::default();
+        page.push(json!("ok"));
+        page.push(oversized);
+        assert_eq!(page.rows, [json!("ok")]);
+        assert!(page.full(MAX_LIMIT));
     }
 
     #[test]

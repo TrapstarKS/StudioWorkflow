@@ -234,14 +234,31 @@ fn nonce() -> String {
     format!("{:x}{:x}{:x}", std::process::id(), nanos, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+fn expression(code: &str) -> Option<String> {
+    if let Some(rest) = code.trim_start().strip_prefix("return")
+        && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let expression = format!("return {code}");
+    mlua::chunk::Compiler::new().compile(expression.as_bytes()).is_ok().then_some(expression)
+}
+
 /// `code` as a function body; a lone expression such as `workspace.Gravity` returns its value.
 pub fn body(code: &str) -> String {
-    let expression = format!("return {code}");
-    if !code.trim_start().starts_with("return") && mlua::chunk::Compiler::new().compile(expression.as_bytes()).is_ok() { expression } else { code.to_string() }
+    expression(code).unwrap_or_else(|| code.to_string())
+}
+
+/// Keep the exact body that passed the syntax check, including any implicit return.
+pub(crate) fn checked_body(code: &str) -> Result<String, String> {
+    if let Some(body) = expression(code) {
+        return Ok(body);
+    }
+    mlua::chunk::Compiler::new().compile(code.as_bytes()).map(|_| code.to_string()).map_err(|e| e.to_string())
 }
 
 pub fn syntax_error(code: &str) -> Option<String> {
-    mlua::chunk::Compiler::new().compile(body(code).as_bytes()).err().map(|e| e.to_string())
+    checked_body(code).err()
 }
 
 pub fn wrap(code: &str) -> Wrapped {
@@ -251,10 +268,47 @@ pub fn wrap(code: &str) -> Wrapped {
 /// `wrap` with `setup` joined into the first line, so its locals are visible to `code` and line
 /// numbers do not shift.
 pub fn wrap_with(setup: &str, code: &str) -> Wrapped {
+    wrap_body(setup, &body(code))
+}
+
+/// Statements or an already prepared body. Each invocation still gets its own reply marker.
+pub(crate) fn wrap_body(setup: &str, body: &str) -> Wrapped {
+    static LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| PRELUDE.trim().replace('\n', " "));
+    let (head, tail) = LINE.split_once("%NONCE%").expect("marker in the prelude");
     let nonce = nonce();
-    let prelude = PRELUDE.trim().replace('\n', " ").replace("%NONCE%", &nonce);
-    let setup = one_line(setup);
-    Wrapped { code: format!("{prelude}{setup} {}{EPILOGUE}", body(code)), marker: format!("\u{1}SW{nonce}") }
+    let flat;
+    let setup = if setup.contains('\n') {
+        flat = one_line(setup);
+        flat.as_str()
+    } else {
+        setup.trim()
+    };
+    let code = [head, nonce.as_str(), tail, setup, " ", body, EPILOGUE].concat();
+    Wrapped { code, marker: format!("\u{1}SW{nonce}") }
+}
+
+#[test]
+fn prepared_bodies_keep_lines_and_fresh_markers_on_each_call() {
+    for (source, expected) in [
+        ("workspace.Gravity", "return workspace.Gravity"),
+        ("returnValue + 1", "return returnValue + 1"),
+        ("return_user()", "return return_user()"),
+        ("return(4)", "return(4)"),
+        ("  return 4", "  return 4"),
+        ("local n = 3\nreturn n", "local n = 3\nreturn n"),
+    ] {
+        let body = checked_body(source).unwrap();
+        assert_eq!(body, expected);
+        for setup in ["", " local n = 1 ", "\nlocal p = 1\r\n  local q = 2\n"] {
+            let wrapped = wrap_body(setup, &body);
+            let nonce = wrapped.marker.strip_prefix("\u{1}SW").unwrap();
+            let prelude = PRELUDE.trim().replace('\n', " ").replace("%NONCE%", nonce);
+            assert_eq!(wrapped.code, format!("{prelude}{} {expected}{EPILOGUE}", one_line(setup)));
+            assert_ne!(wrapped.marker, wrap_body(setup, &body).marker);
+        }
+    }
+    assert!(checked_body("return (").is_err());
+    assert!(checked_body("1 +").is_err());
 }
 
 /// Joins statements onto one line; only safe for code without comments or multi-line strings.

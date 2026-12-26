@@ -437,7 +437,7 @@ _TC_EXITS = {"stop_requested", "signal", "duplicate_login", "studio_open", "stud
              "universe_lookup_failed", "panic", "unrecorded"}
 _TC_ERRORS = {"join_failed", "join_timeout", "session_lost", "studio_unidentified", "panic", "universe_lookup_failed",
               "observer_exited_without_reason", "studio_place_or_universe_conflict"}
-_TC_BRIDGE_ERRORS = {"bridge_unreachable", "record_too_large", "bridge_protocol_error"}
+_TC_BRIDGE_ERRORS = {"bridge_unreachable", "record_too_large", "bridge_protocol_error", "script_path_collision"}
 _PLUGIN_ERRORS = {"private_ip_blocked", "timeout", "connect_failed", "http_disabled",
                   "transport_failed", "authentication_failed", "http_error", "invalid_response"}
 

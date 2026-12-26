@@ -63,15 +63,15 @@ class InstalledVersion(unittest.TestCase):
         self.read = self.enterContext(patch("importlib.metadata.version", return_value="9.9.9"))
 
     def test_it_comes_from_the_name_of_the_folder_pip_leaves(self):
-        (self.site / "studioworkflow-1.8.5.dist-info").mkdir()
+        (self.site / "studioworkflow-1.8.6.dist-info").mkdir()
         (self.site / "studioworkflowish-3.0.dist-info").mkdir()
-        self.assertEqual(mcp_health.installed_version(), "1.8.5")
+        self.assertEqual(mcp_health.installed_version(), "1.8.6")
         self.read.assert_not_called()
 
     def test_none_or_two_are_left_to_the_library(self):
         import importlib.metadata
         self.assertEqual(mcp_health.installed_version(), "9.9.9")
-        for version in ("1.8.4", "1.8.5"):  # an update that was interrupted
+        for version in ("1.8.5", "1.8.6"):  # an update that was interrupted
             (self.site / f"studioworkflow-{version}.dist-info").mkdir()
         self.assertEqual(mcp_health.installed_version(), "9.9.9")
         self.read.side_effect = importlib.metadata.PackageNotFoundError

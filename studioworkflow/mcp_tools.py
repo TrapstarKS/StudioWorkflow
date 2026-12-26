@@ -50,9 +50,9 @@ SHORT = {
     "luau": ("action: live (code on the open place, Edit; its changes replicate, so confirm, or read_only=true for a "
              "scratch copy in the observer), cloud (script on a Roblox server against the saved place; data stores are "
              "real, so confirm).", None, {"live": ("live_luau", {}), "cloud": ("cloud_luau", {})}),
-    "play": ("The game without Studio. action: run (default: file, or place with source=saved while Studio has it open; "
-             "seconds, steps, mode), assets (prepares authorized assets and runs nothing). A long run returns run_id to "
-             "read later.", "run", {"run": ("play_test", {}), "assets": ("seed_assets", {})}),
+    "play": ("Run without Studio using file or place with source=saved. The default action=run accepts seconds, steps "
+             "and mode. Use validate_only=true to check offline. Poll long runs with run_id. action=assets prepares "
+             "authorized assets without Play.", "run", {"run": ("play_test", {}), "assets": ("seed_assets", {})}),
     "studio": ("The open Studio. action: open, save, resolve_save (settles a save without receipt), saved "
                "(checks a version: paths), close, wait, tools (what Studio offers now), call (tool, arguments with a "
                "pinned studio_id). Opening, saving and closing each need the "
@@ -76,8 +76,8 @@ SHORT = {
                   "publish_message": ("publish_message", {})}),
     "admin": ("action: setup (a game folder: place_id, folder), update (plugin, skill and bridge of this game, when "
               "status asks for it and the user agrees).", None, {"setup": ("setup", {}), "update": ("update", {})}),
-    "help": ("The full text and fields of a tool or action: topic such as edit, edit.checkout, an older name such as "
-             "wait_synced, or a guide such as pages/save. Without topic: the index.", None, {}),
+    "help": ("Tool or action help (topic=play.run or play_test, compact=true for fields and examples), guide "
+             "(topic=pages/save) or index (omit topic).", None, {}),
 }
 
 INSTRUCTIONS = (
@@ -192,7 +192,7 @@ def fields(tools, name):
 def describe(tools):
     listed = []
     for name, (description, default, actions) in SHORT.items():
-        properties = {"topic": {"type": "string"}} if name == "help" else fields(tools, name)
+        properties = fields(tools, name)
         required = {"required": ["action"]} if actions and default is None else {}
         listed.append({"name": name, "description": description,
                        "inputSchema": {"type": "object", "properties": properties, **required}})
@@ -203,9 +203,46 @@ def spelled(name, action):
     return f"{name} action={action}"
 
 
+_EXAMPLES = {
+    "status": {"mode": "health"},
+    "help": {"topic": "play.run", "compact": True},
+    "play_test": {"file": "sample.rbxl", "mode": "check", "seconds": 3, "report": "verdict"},
+    "read_script": {"path": "Example.luau", "lines": 20},
+    "search": {"query": "GetService", "limit": 5},
+    "rbxl_query": {"file": "sample.rbxl", "action": "tree", "limit": 20},
+}
+
+
+def _details(tools, tool, brief, action="", fixed=None):
+    _, description, properties = tools[tool]
+    if not brief:
+        from . import tool_texts
+        text, accepted = tool_texts.whole(tool, description, properties)
+        return {"text": text, "fields": accepted}
+    fields = [key for key in properties if key not in (fixed or {})]
+    result = {"fields": fields}
+    choices = {key: properties[key]["enum"] for key in fields if "enum" in properties[key]}
+    if choices:
+        result["choices"] = choices
+    example = _EXAMPLES.get(tool)
+    if example and (not action or example.get("action", action) == action):
+        result["example"] = {**example, **({"action": action} if action else {})}
+    if tool == "play_test":
+        result["note"] = ("Use a trusted disposable file. validate_only=true checks offline. "
+                          "Use queue_wait for a slot and wait for a reply (0 to 600 s each). Poll with run_id. "
+                          "Check steps_ok and render_incomplete separately.")
+    elif "confirm" in fields:
+        result["note"] = "Read full help before a change. Only confirm the exact action the user approved."
+    elif tool == "studio":
+        result["note"] = "Get separate approval to open, save or close. Never save or close during Play."
+    return result
+
+
 def help_text(tools, arguments):
-    from . import tool_texts  # the process that only relays reads this module too
     topic = arguments.get("topic") if isinstance(arguments, dict) else None
+    brief = arguments.get("compact", False) if isinstance(arguments, dict) else False
+    if not isinstance(brief, bool):
+        raise ValueError("compact must be true or false")
     if topic is not None and not isinstance(topic, str):
         raise ValueError("topic must be text")
     topic = (topic or "").strip()
@@ -225,20 +262,20 @@ def help_text(tools, arguments):
     if topic.removesuffix(".md") in guides:
         return {"guide": topic, "text": guides[topic.removesuffix(".md")].read_text(encoding="utf-8")}
     if topic in tools and not short_list():
-        text, accepted = tool_texts.whole(topic, *tools[topic][1:])
-        return {"tool": topic, "text": text, "fields": accepted}
+        return {"tool": topic, **_details(tools, topic, brief)}
     name, _, action = topic.partition(".")
     if name in SHORT and name != "help" and (not action or action in SHORT[name][2]):
         _, default, actions = SHORT[name]
         chosen = {action: actions[action]} if action else actions
+        if brief and actions and not action:
+            return {"tool": name, "default": default, "actions": list(actions),
+                    "next": f"Use topic={name}.<action> for fields"}
         if len({tool for tool, _ in chosen.values()}) <= 1:
-            tool = next(iter(chosen.values()))[0] if chosen else name
-            text, accepted = tool_texts.whole(tool, *tools[tool][1:])
-            return {"tool": name, "actions": list(chosen), "text": text, "fields": accepted}
+            tool, fixed = next(iter(chosen.values())) if chosen else (name, {})
+            return {"tool": name, "actions": list(chosen), **_details(tools, tool, brief, action, fixed)}
         return {"tool": name, "default": default, "next": f"help topic={name}.<action> has the full text",
                 "actions": {one: {"older_name": tool, "fields": [f for f in tools[tool][2] if f not in fixed]}
                             for one, (tool, fixed) in chosen.items()}}
     if topic in tools:
-        text, accepted = tool_texts.whole(topic, *tools[topic][1:])
-        return {"tool": topic, "call": older.get(topic, [topic]), "text": text, "fields": accepted}
+        return {"tool": topic, "call": older.get(topic, [topic]), **_details(tools, topic, brief)}
     raise ValueError(f"No help for {topic!r}. Call help without topic for the index")

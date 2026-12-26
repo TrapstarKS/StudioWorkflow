@@ -13,9 +13,10 @@ import sys
 import time
 
 from . import PACKAGE_ROOT, __version__, code_fingerprint, studio_session
+from .config import EXPECT_PLACE, expected_place_id, read_config
 
 
-_hashed = None, None  # (package files as listed, their fingerprint)
+_hashed = None, None
 
 
 def _package_files(folder):
@@ -58,7 +59,7 @@ def installed_version():
                   if entry.name.startswith("studioworkflow-") and entry.name.endswith(".dist-info")]
         if len(beside) == 1:
             return beside[0][len("studioworkflow-"):-len(".dist-info")]
-        import importlib.metadata  # 10 ms, for a checkout or an editable install
+        import importlib.metadata
         return importlib.metadata.version("studioworkflow")
     except (OSError, ValueError, ImportError):  # PackageNotFoundError is an ImportError
         return None
@@ -125,10 +126,10 @@ def release_warnings(game, health):
     """This server, the bridge, the Studio plugin and the copy that set the game up should be one version."""
     from . import installation
     code = (health or {}).get("code") or {}
-    version, python = installation.other_copy(game) or (None, None)
     if _newer(code.get("version")) and code.get("python"):
         version, python, what = code["version"], code["python"], "sync bridge runs"
     else:
+        version, python = installation.other_copy(game) or (None, None)
         what = "game is set up with"
     if _newer(version):
         return [f"This MCP server is {__version__} and the {what} {version}. Do not call update from this session: it "
@@ -199,7 +200,10 @@ def issue(message, phase, *, code=None, retry_safe=False):
         return {"code": code, "message": _LIFECYCLE_PROBLEMS[code], "action": _PRESERVE_SESSION,
                 "phase": phase, "retryable": False, "retry_safe": False}
     kind, action, transient = "request_failed", "Check status mode=health and the request arguments.", False
-    if "database is locked" in low or "index is busy" in low or "index stayed busy" in low:
+    if value.startswith(EXPECT_PLACE):
+        kind = "place_identity_mismatch"
+        action = "Check status mode=health, the workspace root and the expected Place ID before editing."
+    elif "database is locked" in low or "index is busy" in low or "index stayed busy" in low:
         kind, action, transient = "index_busy", "Wait 3 s and check pending operations.", True
     elif "key" in low and any(k in low for k in ("no ", "missing", "configure", "not found")):
         kind, action = "no_api_key", "Configure the Open Cloud key and run key-check."
@@ -285,14 +289,21 @@ def plugin_sessions(game, places):
         return {}
     try:
         with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            places = tuple(places)
             result = {}
-            for place in places:
-                row = db.execute("SELECT session,complete,heartbeat FROM sessions WHERE place=?", (place,)).fetchone()
-                if row and not row[0].startswith("tc"):
-                    result[place] = {"session": hashlib.sha256(row[0].encode()).hexdigest()[:12],
-                                     "complete": bool(row[1]), "heartbeat_age_seconds":
-                                     round(max(0, time.time() - row[2]), 1) if row[2] else None}
-            return result
+            size = 500  # Older SQLite builds allow 999 parameters.
+            for start in range(0, len(places), size):
+                batch = places[start:start + size]
+                placeholders = ",".join("?" * len(batch))
+                rows = db.execute(f"SELECT place,session,complete,heartbeat FROM sessions WHERE place IN ({placeholders})",
+                                  batch)
+                for place, session, complete, heartbeat in rows:
+                    if session.startswith("tc"):
+                        continue
+                    age = round(max(0, time.time() - heartbeat), 1) if heartbeat else None
+                    result[place] = {"session": hashlib.sha256(session.encode()).hexdigest()[:12],
+                                     "complete": bool(complete), "heartbeat_age_seconds": age}
+            return {place: result[place] for place in places if place in result}
     except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError):
         return {}
 
@@ -337,6 +348,29 @@ def _lifecycle_summary(game, place):
     return summary
 
 
+def workspace_identity(game, places):
+    # Distinguish equal folder names without returning the full path or installation ID.
+    root = Path(game.root).resolve()
+    root_id = hashlib.sha256(os.fsencode(os.path.normcase(root))).hexdigest()[:16]
+    identity = {"root_name": root.name[:80] if root.name.isprintable() else None, "root_id": root_id}
+    try:
+        expected = expected_place_id()
+    except ValueError:
+        return {**identity, "guard": "invalid"}
+    if expected is None:
+        return identity
+    identity["expected_place_id"] = expected
+    try:
+        if game.config != read_config(root):
+            return {**identity, "guard": "workspace_changed"}
+    except (OSError, ValueError, RecursionError):
+        return {**identity, "guard": "workspace_unavailable"}
+    for alias in places:
+        if game.place_id(alias) == expected:
+            return {**identity, "guard": "matched", "expected_alias": alias}
+    return {**identity, "guard": "mismatch"}
+
+
 def summary(game, places, health, latency, versions, heartbeat, warnings, tool_error):
     from . import edit_owner, observer_save, studio
     code = (health or {}).get("code") or {}
@@ -344,7 +378,8 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
     bridge_version = code.get("version")
     if bridge_version is None and LOADED and code.get("fingerprint") == LOADED:
         bridge_version = __version__
-    result = {"version": __version__, "versions": versions, "supervisor": heartbeat,
+    identity = workspace_identity(game, places)
+    result = {"version": __version__, "workspace": identity, "versions": versions, "supervisor": heartbeat,
               "bridge": {"running": bool(health), "port": game.config.get("port"), "latency_ms": latency,
                          "version": bridge_version, "fingerprint": code.get("fingerprint")},
               "studio_mcp": {"launcher": bool(studio.studio_mcp_command())},
@@ -406,6 +441,10 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
             result.setdefault("next", f"Check status place={place} before editing.")
         elif info.get("sync_issues") or info.get("sync_pending"):
             result.setdefault("next", f"Inspect changes place={place} before editing.")
+    if identity.get("guard") not in (None, "matched"):
+        warnings.append(f"{EXPECT_PLACE} check failed ({identity['guard']}). "
+                        "Verify the workspace, alias and expected Place ID before editing.")
+        result["next"] = lifecycle_advice or receipt_advice or warnings[-1]
     if warnings:
         result["warnings"] = warnings
     result.setdefault("next", lifecycle_advice or receipt_advice or "Read the target scripts before editing.")

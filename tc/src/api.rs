@@ -2,12 +2,15 @@
 //! the main loop, which owns the session. Submitting local edits does not confirm replication.
 
 use crate::Session;
+use crate::paths::{class, name as instance_name, sibling_ordinal, sibling_ordinals};
 use crate::save::{Outcome, Saves, Ticket};
 use kiu_core::reflect;
-use kiu_core::{DomEvent, Ref, Variant, VariantType};
+use kiu_core::{Doc, DomEvent, Ref, Variant, VariantType};
 use rbx_reflection::DataType;
 use rbx_types::{Attributes, BrickColor, CFrame, Color3, Color3uint8, Content, ContentId, Enum, Matrix3, Tags, UDim, UDim2, Vector2, Vector3};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
@@ -376,58 +379,151 @@ mod offline_tests {
         }
         assert!(!offline_read(&json!({"op": "run"})));
     }
+
+    #[test]
+    fn an_invalid_path_item_cannot_select_an_unnamed_instance() {
+        use kiu_core::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let unnamed = dom.insert(root, InstanceBuilder::new("Folder").with_name(""));
+        let doc = Doc::new(dom);
+        assert_eq!(resolve(&doc, &json!([""])).unwrap(), unnamed);
+        assert!(resolve(&doc, &json!([null])).is_err());
+        assert!(resolve(&doc, &json!([2])).is_err());
+    }
+
+    #[test]
+    fn filtered_paths_use_all_siblings_and_keep_matching_ancestors() {
+        use kiu_core::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let first = dom.insert(root, InstanceBuilder::new("Folder").with_name("Map"));
+        let second = dom.insert(root, InstanceBuilder::new("Folder").with_name("Map"));
+        dom.insert(second, InstanceBuilder::new("Folder").with_name("Door"));
+        let door = dom.insert(second, InstanceBuilder::new("Part").with_name("Door"));
+        dom.insert(second, InstanceBuilder::new("Part").with_name("Door"));
+        let doc = Doc::new(dom);
+        assert_eq!(resolve(&doc, &json!("game.Map~0")).unwrap(), first);
+        assert_eq!(resolve(&doc, &json!(["Map~2", "Door~2"])).unwrap(), door);
+        assert_eq!(resolve(&doc, &json!("Map~2.Door~4")).unwrap_err(), "Map~2 has no child named \"Door\"");
+        let result = tree(&doc, &json!({"class":"Part","depth":2})).unwrap();
+        assert_eq!(result["path"], "game");
+        assert_eq!(result["items"], json!([{
+            "name":"Map", "class":"Folder", "path":"Map~2", "children":3,
+            "items":[
+                {"name":"Door","class":"Part","path":"Map~2.Door~2","children":0},
+                {"name":"Door","class":"Part","path":"Map~2.Door~3","children":0}
+            ]
+        }]));
+        let limited = tree(&doc, &json!({"class":"Part","depth":2,"limit":1})).unwrap();
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(limited["items"][0]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn find_preserves_case_folding_hidden_services_and_limit_reporting() {
+        use kiu_core::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let hidden = dom.insert(root, InstanceBuilder::new("Folder").with_name("CoreGui"));
+        dom.insert(hidden, InstanceBuilder::new("Part").with_name("Door"));
+        let map = dom.insert(root, InstanceBuilder::new("Folder").with_name("Map"));
+        for name in ["Door", "DÖÖR", "Outdoor"] {
+            dom.insert(map, InstanceBuilder::new("Part").with_name(name));
+        }
+        let doc = Doc::new(dom);
+        let parts = find(&doc, &json!({"class":"Part"})).unwrap();
+        assert_eq!(parts["scanned"], 4);
+        assert_eq!(parts["results"].as_array().unwrap().len(), 3);
+        let partial = find(&doc, &json!({"name":"DOOR","limit":2})).unwrap();
+        assert_eq!(partial["results"][0]["path"], "Map.Door");
+        assert_eq!(partial["results"][1]["path"], "Map.Outdoor");
+        assert_eq!(partial["truncated"], true);
+        assert!(partial.get("scanned").is_none());
+        let exact = find(&doc, &json!({"name":"döör","exact":true})).unwrap();
+        assert_eq!(exact["results"][0]["path"], "Map.DÖÖR");
+        let direct = find(&doc, &json!({"under":"CoreGui","name":"door","exact":true})).unwrap();
+        assert_eq!(direct["results"][0]["path"], "CoreGui.Door");
+    }
 }
 
 // --- paths ---
 
+// Per listing. A shared ancestor alone doesn't justify indexing all its siblings.
+enum SiblingIndex {
+    One(Ref, Option<usize>),
+    All(HashMap<Ref, usize>),
+}
+
+type SiblingIndexes = HashMap<Ref, SiblingIndex>;
+
+fn ordinal(doc: &Doc, parent: Ref, r: Ref, own: &str, indexes: Option<&mut SiblingIndexes>) -> Option<usize> {
+    if parent.is_none() || doc.children_of(parent).len() < 2 {
+        return None;
+    }
+    let Some(indexes) = indexes else { return sibling_ordinal(doc, parent, r, own) };
+    let index = indexes.entry(parent).or_insert_with(|| SiblingIndex::One(r, sibling_ordinal(doc, parent, r, own)));
+    match index {
+        SiblingIndex::One(child, number) if *child == r => *number,
+        SiblingIndex::All(ordinals) => ordinals.get(&r).copied(),
+        SiblingIndex::One(..) => {
+            let ordinals = sibling_ordinals(doc, parent);
+            let number = ordinals.get(&r).copied();
+            *index = SiblingIndex::All(ordinals);
+            number
+        }
+    }
+}
+
 /// Unique dotted path such as `Workspace.Map.Part`, with `~N` when siblings share a name.
-pub fn path_of(session: &Session, r: Ref) -> String {
-    let doc = &session.doc;
+fn dotted_path(doc: &Doc, r: Ref, mut indexes: Option<&mut SiblingIndexes>) -> String {
     let root = doc.root();
     let mut segments = Vec::new();
     let mut current = r;
     while !current.is_none() && current != root && doc.exists(current) {
-        let name = doc.name_of(current);
+        let name = instance_name(doc, current);
         let parent = doc.parent_of(current);
-        let mut count = 0;
-        let mut ordinal = 0;
-        if !parent.is_none() {
-            for &sibling in doc.children_of(parent) {
-                if doc.name_of(sibling) == name {
-                    count += 1;
-                    if sibling == current {
-                        ordinal = count;
-                    }
-                }
-            }
-        }
-        segments.push(if count > 1 { format!("{name}~{ordinal}") } else { name });
+        segments.push((name, ordinal(doc, parent, current, name, indexes.as_deref_mut())));
         current = parent;
     }
-    segments.reverse();
-    if segments.is_empty() { "game".into() } else { segments.join(".") }
+    if segments.is_empty() {
+        return "game".into();
+    }
+    let mut path = String::new();
+    for (i, (name, number)) in segments.into_iter().rev().enumerate() {
+        if i != 0 {
+            path.push('.');
+        }
+        path.push_str(name);
+        if let Some(n) = number {
+            let _ = write!(path, "~{n}");
+        }
+    }
+    path
 }
 
-fn resolve(session: &Session, path: &Value) -> Result<Ref, String> {
-    let doc = &session.doc;
-    let segments: Vec<String> = match path {
+pub fn path_of(session: &Session, r: Ref) -> String {
+    dotted_path(&session.doc, r, None)
+}
+
+fn resolve(doc: &Doc, path: &Value) -> Result<Ref, String> {
+    let segments: Vec<&str> = match path {
         Value::Null => Vec::new(),
         Value::String(s) => {
             let s = s.trim();
             let s = if s == "game" { "" } else { s.strip_prefix("game.").unwrap_or(s) };
-            if s.is_empty() { Vec::new() } else { s.split('.').map(str::to_string).collect() }
+            if s.is_empty() { Vec::new() } else { s.split('.').collect() }
         }
-        Value::Array(items) => items.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect(),
+        Value::Array(items) => items.iter().map(|v| v.as_str().ok_or("path names must be strings"))
+            .collect::<Result<_, _>>()?,
         _ => return Err("path must be a dotted string or an array of names".into()),
     };
     let mut current = doc.root();
-    for (index, segment) in segments.iter().enumerate() {
-        let (name, ordinal) = match segment.rsplit_once('~') {
-            Some((name, n)) if n.parse::<usize>().is_ok() => (name, n.parse::<usize>().unwrap()),
-            _ => (segment.as_str(), 1),
-        };
-        let matches: Vec<Ref> = doc.children_of(current).iter().copied().filter(|&c| doc.name_of(c) == name).collect();
-        current = *matches.get(ordinal.saturating_sub(1)).ok_or_else(|| {
+    for (index, &segment) in segments.iter().enumerate() {
+        let (name, ordinal) = segment.rsplit_once('~')
+            .and_then(|(name, n)| n.parse::<usize>().ok().map(|n| (name, n))).unwrap_or((segment, 1));
+        let mut matches = doc.children_of(current).iter().copied().filter(|&c| instance_name(doc, c) == name);
+        current = matches.nth(ordinal.saturating_sub(1)).ok_or_else(|| {
             format!("{} has no child named {name:?}", if index == 0 { "game".to_string() } else { segments[..index].join(".") })
         })?;
     }
@@ -436,15 +532,11 @@ fn resolve(session: &Session, path: &Value) -> Result<Ref, String> {
 
 /// What an edit changes or points at. An empty path is the whole place, and no edit means that.
 fn one(session: &Session, path: &Value, what: &str) -> Result<Ref, String> {
-    let found = resolve(session, path)?;
+    let found = resolve(&session.doc, path)?;
     if found == session.doc.root() {
         return Err(format!("{what} must name one instance, such as Workspace.Map.Door"));
     }
     Ok(found)
-}
-
-fn class(session: &Session, r: Ref) -> String {
-    session.doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()
 }
 
 // --- values ---
@@ -534,8 +626,8 @@ fn vector3(n: &[f64]) -> Vector3 {
 }
 
 fn from_json(session: &Session, r: Ref, property: &str, value: &Value) -> Result<Variant, String> {
-    let class_name = class(session, r);
-    let info = reflect::prop(&class_name, property).ok_or_else(|| format!("{class_name} has no property {property}"))?;
+    let class_name = class(&session.doc, r);
+    let info = reflect::prop(class_name, property).ok_or_else(|| format!("{class_name} has no property {property}"))?;
     let kind = match &info.descriptor.data_type {
         DataType::Enum(name) => {
             let number = match value {
@@ -638,9 +730,9 @@ fn attribute_value(value: &Value) -> Result<Variant, String> {
 
 fn local_read(session: &Session, body: &Value) -> Result<Value, String> {
     match body["op"].as_str() {
-        Some("tree") => tree(session, body),
+        Some("tree") => tree(&session.doc, body),
         Some("get") => get(session, body),
-        Some("find") => find(session, body),
+        Some("find") => find(&session.doc, body),
         Some("history") => Ok(json!({ "undo": session.doc.undo_label(), "redo": session.doc.redo_label() })),
         Some("run") if body["read_only"] == true => {
             let (code, timeout) = run_arguments(body)?;
@@ -702,80 +794,87 @@ pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadl
     Ok(result)
 }
 
-fn summary(session: &Session, r: Ref) -> Value {
-    json!({
-        "name": session.doc.name_of(r),
-        "class": class(session, r),
-        "path": path_of(session, r),
-        "children": session.doc.children_of(r).len(),
-    })
+fn summary(doc: &Doc, r: Ref, indexes: Option<&mut SiblingIndexes>) -> Value {
+    Value::Object(Map::from_iter([
+        ("name".to_string(), instance_name(doc, r).into()),
+        ("class".to_string(), class(doc, r).into()),
+        ("path".to_string(), Value::String(dotted_path(doc, r, indexes))),
+        ("children".to_string(), doc.children_of(r).len().into()),
+    ]))
 }
 
-fn tree(session: &Session, body: &Value) -> Result<Value, String> {
-    let start = resolve(session, &body["path"])?;
+fn tree(doc: &Doc, body: &Value) -> Result<Value, String> {
+    let start = resolve(doc, &body["path"])?;
     let depth = body["depth"].as_u64().unwrap_or(1).clamp(1, 6) as usize;
     let limit = body["limit"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
     let class_filter = body["class"].as_str();
     let mut count = 0;
     let mut truncated = false;
-    fn walk(session: &Session, r: Ref, depth: usize, limit: usize, filter: Option<&str>, count: &mut usize, truncated: &mut bool) -> Vec<Value> {
+    fn walk(doc: &Doc, r: Ref, depth: usize, limit: usize, filter: Option<&str>, count: &mut usize,
+            truncated: &mut bool, indexes: &mut SiblingIndexes) -> Vec<Value> {
         let mut out = Vec::new();
-        for &child in session.doc.children_of(r) {
+        for &child in doc.children_of(r) {
             if *count >= limit {
                 *truncated = true;
                 break;
             }
-            let child_class = class(session, child);
-            let matches = filter.is_none_or(|f| reflect::is_a(&child_class, f));
-            let mut node = summary(session, child);
-            if depth > 1 && !session.doc.children_of(child).is_empty() {
-                let nested = walk(session, child, depth - 1, limit, filter, count, truncated);
+            let nested = if depth > 1 && !doc.children_of(child).is_empty() {
+                walk(doc, child, depth - 1, limit, filter, count, truncated, indexes)
+            } else {
+                Vec::new()
+            };
+            if !nested.is_empty() || filter.is_none_or(|f| reflect::is_a(class(doc, child), f)) {
+                let mut node = summary(doc, child, Some(indexes));
                 if !nested.is_empty() {
                     node["items"] = Value::Array(nested);
                 }
-            }
-            if matches || node.get("items").is_some() {
                 *count += 1;
                 out.push(node);
             }
         }
         out
     }
-    let items = walk(session, start, depth, limit, class_filter, &mut count, &mut truncated);
-    Ok(json!({ "path": path_of(session, start), "class": class(session, start), "items": items, "truncated": truncated }))
+    let mut indexes = SiblingIndexes::new();
+    let items = walk(doc, start, depth, limit, class_filter, &mut count, &mut truncated, &mut indexes);
+    Ok(Value::Object(Map::from_iter([
+        ("path".to_string(), Value::String(dotted_path(doc, start, Some(&mut indexes)))),
+        ("class".to_string(), class(doc, start).into()),
+        ("items".to_string(), Value::Array(items)),
+        ("truncated".to_string(), truncated.into()),
+    ])))
 }
 
 fn get(session: &Session, body: &Value) -> Result<Value, String> {
-    let r = resolve(session, &body["path"])?;
-    let class_name = class(session, r);
+    let r = resolve(&session.doc, &body["path"])?;
+    let class_name = class(&session.doc, r);
     let mut properties = Map::new();
     match body["properties"].as_array() {
         Some(names) => {
             for name in names.iter().filter_map(Value::as_str) {
-                let value = session.doc.get_prop(r, name).map(|v| to_json(session, &class_name, name, &v)).unwrap_or(Value::Null);
+                let value = match session.doc.get_prop(r, name) {
+                    Some(Variant::String(s)) => Value::String(s),
+                    Some(v) => to_json(session, class_name, name, &v),
+                    None => Value::Null,
+                };
                 properties.insert(name.to_string(), value);
             }
         }
         None => {
             if let Some(instance) = session.doc.get(r) {
-                let mut names: Vec<&str> = instance.properties.keys().map(|k| k.as_str()).collect();
-                names.sort_unstable();
-                for name in names {
-                    if matches!(name, "Source" | "Attributes" | "Tags" | "ScriptGuid") {
-                        continue;
-                    }
-                    if let Some(value) = instance.properties.get(&kiu_core::ustr(name)) {
-                        properties.insert(name.to_string(), to_json(session, &class_name, name, value));
-                    }
+                let mut entries: Vec<_> = instance.properties.iter().map(|(k, v)| (k.as_str(), v))
+                    .filter(|&(name, _)| !matches!(name, "Source" | "Attributes" | "Tags" | "ScriptGuid")).collect();
+                entries.sort_unstable_by_key(|&(name, _)| name);
+                for (name, value) in entries {
+                    properties.insert(name.to_string(), to_json(session, class_name, name, value));
                 }
             }
         }
     }
-    let mut result = summary(session, r);
+    let mut result = summary(&session.doc, r, None);
     result["properties"] = Value::Object(properties);
     if let Some(Variant::Attributes(a)) = session.doc.get_prop(r, "Attributes") {
         if !a.is_empty() {
-            result["attributes"] = to_json(session, &class_name, "Attributes", &Variant::Attributes(a));
+            result["attributes"] = to_json(session, class_name, "Attributes", &Variant::Attributes(a));
         }
     }
     if let Some(Variant::Tags(t)) = session.doc.get_prop(r, "Tags") {
@@ -783,9 +882,9 @@ fn get(session: &Session, body: &Value) -> Result<Value, String> {
             result["tags"] = json!(t.iter().collect::<Vec<_>>());
         }
     }
-    if crate::paths::is_script(&class_name) {
+    if crate::paths::is_script(class_name) {
         result["file"] = json!(crate::paths::file_path(&session.doc, r).0);
-        result["source_lines"] = json!(session.source(r).map(|s| s.lines().count()).unwrap_or(0));
+        result["source_lines"] = json!(session.source_text(r).map(|s| s.lines().count()).unwrap_or(0));
     }
     let parent = session.doc.parent_of(r);
     if !parent.is_none() {
@@ -794,8 +893,8 @@ fn get(session: &Session, body: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
-fn find(session: &Session, body: &Value) -> Result<Value, String> {
-    let start = resolve(session, &body["under"])?;
+fn find(doc: &Doc, body: &Value) -> Result<Value, String> {
+    let start = resolve(doc, &body["under"])?;
     let name = body["name"].as_str().map(str::to_lowercase);
     let exact = body["exact"].as_bool().unwrap_or(false);
     let class_filter = body["class"].as_str();
@@ -803,35 +902,56 @@ fn find(session: &Session, body: &Value) -> Result<Value, String> {
     if name.is_none() && class_filter.is_none() {
         return Err("give name and/or class".into());
     }
+    let mut lower = String::new();
+    let mut matches_name = |candidate: &str, needle: &str| {
+        if candidate.is_ascii() {
+            if exact {
+                return candidate.eq_ignore_ascii_case(needle);
+            }
+            lower.clear();
+            lower.push_str(candidate);
+            lower.make_ascii_lowercase();
+        } else {
+            lower = candidate.to_lowercase();
+        }
+        if exact { lower == needle } else { lower.contains(needle) }
+    };
+    let mut indexes = SiblingIndexes::new();
     let mut found = Vec::new();
     let mut scanned = 0usize;
-    let root = session.doc.root();
+    let root = doc.root();
     let mut stack = vec![start];
-    while let Some(r) = stack.pop() {
-        for &child in session.doc.children_of(r) {
+    'scan: while let Some(r) = stack.pop() {
+        for &child in doc.children_of(r) {
             // Roblox internals (RobloxReplicatedStorage, CoreGui...) only when asked for
-            if r == root && internal_service(session, child) {
+            if r == root && internal_service(instance_name(doc, child)) {
                 continue;
             }
             scanned += 1;
-            let child_name = session.doc.name_of(child).to_lowercase();
-            let name_ok = name.as_ref().is_none_or(|n| if exact { child_name == *n } else { child_name.contains(n.as_str()) });
-            let class_ok = class_filter.is_none_or(|c| reflect::is_a(&class(session, child), c));
-            if name_ok && class_ok {
-                found.push(summary(session, child));
+            if name.as_deref().is_none_or(|n| matches_name(instance_name(doc, child), n))
+                && class_filter.is_none_or(|c| reflect::is_a(class(doc, child), c))
+            {
+                found.push(summary(doc, child, Some(&mut indexes)));
                 if found.len() >= limit {
-                    return Ok(json!({ "results": found, "truncated": true }));
+                    break 'scan;
                 }
             }
             stack.push(child);
         }
     }
-    Ok(json!({ "results": found, "truncated": false, "scanned": scanned }))
+    let truncated = found.len() >= limit;
+    let mut result = Map::from_iter([
+        ("results".to_string(), Value::Array(found)),
+        ("truncated".to_string(), truncated.into()),
+    ]);
+    if !truncated {
+        result.insert("scanned".into(), scanned.into());
+    }
+    Ok(Value::Object(result))
 }
 
-fn internal_service(session: &Session, r: Ref) -> bool {
-    let name = session.doc.name_of(r);
-    name.starts_with("Roblox") || matches!(name.as_str(), "CoreGui" | "CorePackages" | "StudioData" | "PluginGuiService")
+fn internal_service(name: &str) -> bool {
+    name.starts_with("Roblox") || matches!(name, "CoreGui" | "CorePackages" | "StudioData" | "PluginGuiService")
 }
 
 fn protected(session: &Session, r: Ref) -> bool {
@@ -921,7 +1041,7 @@ fn set(session: &mut Session, body: &Value) -> Result<Value, String> {
 }
 
 fn create(session: &mut Session, body: &Value) -> Result<Value, String> {
-    let parent = resolve(session, &body["parent"])?;
+    let parent = resolve(&session.doc, &body["parent"])?;
     if parent == session.doc.root() {
         return Err("create under a service, not directly under game".into());
     }
@@ -956,7 +1076,7 @@ fn create(session: &mut Session, body: &Value) -> Result<Value, String> {
         session.doc.destroy(r);
         return Err("Team Create refused the parent".into());
     }
-    let mut result = summary(session, r);
+    let mut result = summary(&session.doc, r, None);
     report_ignored(&mut result, ignored);
     if crate::paths::is_script(class_name) {
         result["file"] = json!(crate::paths::file_path(&session.doc, r).0);
@@ -1012,7 +1132,7 @@ fn send_edits(session: &mut Session, scripts: bool, deadline: Instant) -> delive
             continue;
         }
         added.extend(session.doc.children_of(r).iter().copied());
-        if crate::paths::is_script(&class(session, r))
+        if crate::paths::is_script(class(&session.doc, r))
             && !matches!(session.doc.get_prop(r, "ScriptGuid"), Some(Variant::String(g)) if !g.is_empty())
             && session.client.has_draft(&session.doc, r).is_none()
         {
@@ -1077,8 +1197,10 @@ fn export(session: &Session, body: &Value) -> Result<Value, String> {
     let mut copy = crate::engine::scratch_copy(&session.doc);
     let mut scripts = 0;
     for r in crate::paths::scripts(&session.doc) {
-        if let Some(source) = session.source(r) {
-            copy.set_prop(r, "Source", Some(Variant::String(source)));
+        if let Some(source) = session.source_text(r) {
+            if !matches!(copy.get_raw(r, "Source"), Some(Variant::String(text)) if text.as_str() == source.as_ref()) {
+                copy.set_prop(r, "Source", Some(Variant::String(source.into_owned())));
+            }
             scripts += 1;
         }
     }

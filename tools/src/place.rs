@@ -11,16 +11,15 @@ use rbx_reflection::{ClassDescriptor, PropertyKind, PropertyMigration, PropertyS
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HEADER: &[u8] = b"<roblox!\x89\xff\r\n\x1a\n\0\0";
 const ZSTD: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
-// what one block may claim to hold; the largest one seen in a real place is 11 MB
 const MAX_BLOCK: usize = 512 << 20;
-// the blocks open at the same time for the tree and the names: 7 MB in a place of 460,000 instances
+// Aggregate across all threads opening the tree and names.
 const MAX_TREE: usize = 512 << 20;
 pub const MAX_FILE: usize = 1 << 30;
-// enough for the class, the name and the type of a property
 const PREFIX: usize = 192;
 const WORKERS: usize = 4;
 const KEPT_BYTES: usize = 128 << 20;
@@ -37,7 +36,6 @@ pub enum Refusal {
 type Outcome<T> = Result<T, Refusal>;
 
 fn database() -> &'static ReflectionDatabase<'static> {
-    // the one rbx_binary decodes with
     rbx_reflection_database::get().unwrap_or_else(|_| rbx_reflection_database::get_bundled())
 }
 
@@ -76,6 +74,18 @@ impl<'a> Cursor<'a> {
     }
     fn text(&mut self) -> Option<&'a str> {
         std::str::from_utf8(self.blob()?).ok()
+    }
+    fn offsets(&mut self, rows: usize, step: impl Fn(&mut Self) -> Option<()>) -> Option<Vec<u32>> {
+        // No variable-size value is smaller than a byte.
+        if rows > self.data.len().checked_sub(self.at)? {
+            return None;
+        }
+        let mut starts = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            starts.push(self.at as u32);
+            step(self)?;
+        }
+        Some(starts)
     }
 }
 
@@ -131,34 +141,53 @@ fn blocks(file: &[u8]) -> Outcome<Vec<Block>> {
     }
 }
 
-fn unpack(file: &[u8], block: &Block) -> Option<Vec<u8>> {
+/// Raw blocks can share the file even after the column enters the cache.
+enum BlockData {
+    Raw(Arc<Vec<u8>>, std::ops::Range<usize>),
+    Decoded(Vec<u8>),
+}
+
+impl std::ops::Deref for BlockData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Raw(file, range) => &file[range.clone()],
+            Self::Decoded(data) => data,
+        }
+    }
+}
+
+fn unpack(file: &Arc<Vec<u8>>, block: &Block) -> Option<BlockData> {
+    if !block.packed {
+        return (block.stored == block.size).then(|| BlockData::Raw(file.clone(), block.at..block.at + block.stored));
+    }
     let data = &file[block.at..block.at + block.stored];
-    let whole = if !block.packed {
-        data.to_vec()
-    } else if data.starts_with(ZSTD) {
+    let whole = if data.starts_with(ZSTD) {
         zstd::bulk::decompress(data, block.size).ok()?
     } else {
         lz4_flex::block::decompress(data, block.size).ok()?
     };
-    (whole.len() == block.size).then_some(whole)
+    (whole.len() == block.size).then_some(BlockData::Decoded(whole))
 }
 
-fn unpack_start(file: &[u8], block: &Block) -> Option<Vec<u8>> {
+fn unpack_start<'a>(file: &'a [u8], block: &Block, buffer: &'a mut [u8; PREFIX]) -> Option<&'a [u8]> {
     use std::io::Read;
     let data = &file[block.at..block.at + block.stored];
     let want = PREFIX.min(block.size);
     if !block.packed {
-        return Some(data[..want].to_vec());
+        return data.get(..want);
     }
-    if !data.starts_with(ZSTD) {
-        return lz4_start(data, want);
+    let start = &mut buffer[..want];
+    if data.starts_with(ZSTD) {
+        zstd::stream::read::Decoder::with_buffer(data).ok()?.read_exact(start).ok()?;
+    } else {
+        lz4_start(data, start)?;
     }
-    let mut start = vec![0; want];
-    zstd::stream::read::Decoder::with_buffer(data).ok()?.read_exact(&mut start).ok()?;
     Some(start)
 }
 
-fn lz4_start(data: &[u8], want: usize) -> Option<Vec<u8>> {
+fn lz4_start(data: &[u8], start: &mut [u8]) -> Option<()> {
     fn length(cursor: &mut Cursor, nibble: u8) -> Option<usize> {
         let mut total = nibble as usize;
         if nibble == 15 {
@@ -173,77 +202,83 @@ fn lz4_start(data: &[u8], want: usize) -> Option<Vec<u8>> {
         Some(total)
     }
     let mut cursor = Cursor { data, at: 0 };
-    let mut start = Vec::with_capacity(want);
-    while start.len() < want {
+    let mut used = 0;
+    while used < start.len() {
         let token = cursor.u8()?;
         let literals = length(&mut cursor, token >> 4)?;
         let taken = cursor.bytes(literals)?;
-        start.extend_from_slice(&taken[..literals.min(want - start.len())]);
-        if start.len() == want {
+        let count = literals.min(start.len() - used);
+        start[used..used + count].copy_from_slice(&taken[..count]);
+        used += count;
+        if used == start.len() {
             break;
         }
         let back = cursor.u16()? as usize;
-        let from = start.len().checked_sub(back).filter(|_| back > 0)?;
-        for at in from..from + (length(&mut cursor, token & 15)? + 4).min(want - start.len()) {
-            start.push(start[at]);
+        let from = used.checked_sub(back).filter(|_| back > 0)?;
+        for at in from..from + (length(&mut cursor, token & 15)? + 4).min(start.len() - used) {
+            start[used] = start[at];
+            used += 1;
         }
     }
-    Some(start)
+    Some(())
 }
 
-/// `work` for each index, in a few threads when there is enough of it.
-fn each<T: Send>(count: usize, bytes: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(WORKERS).min(count);
-    if workers < 2 || bytes < 1 << 20 {
+fn each<T: Send>(count: usize, bytes: usize, work: impl Fn(usize) -> Option<T> + Sync) -> Vec<Option<T>> {
+    let workers = if count < 2 || bytes < 1 << 20 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from).min(WORKERS).min(count)
+    };
+    if workers < 2 {
         return (0..count).map(work).collect();
     }
-    let next = AtomicUsize::new(0);
-    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let run = || {
-            let mut mine = Vec::new();
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= count {
-                    return mine;
-                }
-                mine.push((index, work(index)));
+    // Claim short runs of disjoint output slots. A single large block can outweigh many headers.
+    let batch = (count / workers / 4).clamp(1, 8);
+    let mut done = Vec::with_capacity(count);
+    done.resize_with(count, || None);
+    let runs = Mutex::new(done.chunks_mut(batch).enumerate());
+    std::thread::scope(|scope| {
+        let run = || loop {
+            let Some((number, slots)) = runs.lock().expect("a reader thread panicked").next() else { break };
+            for (offset, slot) in slots.iter_mut().enumerate() {
+                *slot = work(number * batch + offset);
             }
         };
-        let threads: Vec<_> = (1..workers).map(|_| scope.spawn(run)).collect();
-        let mut all = run();
-        for thread in threads {
-            all.extend(thread.join().expect("a reader thread panicked"));
+        for _ in 1..workers {
+            scope.spawn(run);
         }
-        all
+        run();
     });
-    done.sort_unstable_by_key(|(index, _)| *index);
-    done.into_iter().map(|(_, result)| result).collect()
+    drop(runs);
+    done
 }
 
 enum Part {
     Skipped,
-    Whole(Vec<u8>),
+    Whole(BlockData),
     /// class, property, type byte, where the values start, and the block when it holds the names
-    Property(u32, String, Option<u8>, usize, Option<Vec<u8>>),
+    Property(u32, String, Option<u8>, usize, Option<BlockData>),
 }
 
-/// `spent` counts what every thread opened. A file of a few megabytes can claim many times the memory of a computer.
-fn open_whole(file: &[u8], block: &Block, spent: &AtomicUsize) -> Option<Vec<u8>> {
+fn open_whole(file: &Arc<Vec<u8>>, block: &Block, spent: &AtomicUsize) -> Option<BlockData> {
     if spent.fetch_add(block.size, Ordering::Relaxed) + block.size > MAX_TREE {
         return None;
     }
     unpack(file, block)
 }
 
-fn part(file: &[u8], block: &Block, spent: &AtomicUsize) -> Option<Part> {
+fn part(file: &Arc<Vec<u8>>, block: &Block, spent: &AtomicUsize) -> Option<Part> {
     match &block.name {
         b"INST" | b"PRNT" => open_whole(file, block, spent).map(Part::Whole),
         b"PROP" => {
-            let mut start = unpack_start(file, block)?;
-            if start.len() < block.size && (Cursor { data: &start, at: 4 }).u32()? as usize > start.len() - 9 {
-                start = open_whole(file, block, spent)?;
+            let mut buffer = [0; PREFIX];
+            let mut start = unpack_start(file, block, &mut buffer)?;
+            let extended;
+            if start.len() < block.size && (Cursor { data: start, at: 4 }).u32()? as usize > start.len() - 9 {
+                extended = open_whole(file, block, spent)?;
+                start = &extended;
             }
-            let mut cursor = Cursor { data: &start, at: 0 };
+            let mut cursor = Cursor { data: start, at: 0 };
             let class = cursor.u32()?;
             let name = cursor.text()?.to_string();
             let kind = cursor.u8();
@@ -340,9 +375,9 @@ fn fits(kind: u8, wanted: VariantType) -> bool {
 type Migration = &'static PropertyMigration<'static>;
 
 /// The name and type rbx_binary gives a property, or None for one that it leaves out.
-fn canonical(class: Option<&'static ClassDescriptor<'static>>, name: &str, kind: u8) -> Option<(String, VariantType, Option<Migration>)> {
+fn canonical(class: Option<&'static ClassDescriptor<'static>>, name: String, kind: u8) -> Option<(String, VariantType, Option<Migration>)> {
     let known = class.and_then(|class| {
-        let (owner, found) = database().superclasses_iter(class).find_map(|c| Some((c, c.properties.get(name)?)))?;
+        let (owner, found) = database().superclasses_iter(class).find_map(|c| Some((c, c.properties.get(name.as_str())?)))?;
         match &found.kind {
             PropertyKind::Canonical { serialization } => Some((found, serialization)),
             PropertyKind::Alias { alias_for } => {
@@ -362,9 +397,10 @@ fn canonical(class: Option<&'static ClassDescriptor<'static>>, name: &str, kind:
                 PropertySerialization::Migrate(migration) => Some(migration),
                 _ => None,
             };
-            Some((found.name.to_string(), found.data_type.ty(), migration))
+            let name = if found.name == name.as_str() { name } else { found.name.to_string() };
+            Some((name, found.data_type.ty(), migration))
         }
-        None => Some((name.to_string(), default_type(kind)?, None)),
+        None => Some((name, default_type(kind)?, None)),
     }
 }
 
@@ -377,8 +413,24 @@ struct Source {
     migration: Option<Migration>,
 }
 
+fn may_be(sources: &[Source], types: &[VariantType]) -> bool {
+    use VariantType as T;
+    sources.iter().any(|source| {
+        if source.migration.is_some() || types.contains(&source.wanted) {
+            return true;
+        }
+        match (source.kind, source.wanted) {
+            (kind::COLOR3UINT8, _) => types.contains(&T::Color3uint8),
+            (kind::FLOAT64, _) => types.contains(&T::Float64),
+            (kind::STRING, T::Attributes | T::MaterialColors) => types.contains(&T::BinaryString),
+            _ => false,
+        }
+    })
+}
+
 struct Class {
     name: String,
+    has_names: bool,
     descriptor: Option<&'static ClassDescriptor<'static>>,
     first: usize,
     rows: usize,
@@ -387,8 +439,8 @@ struct Class {
 
 impl Class {
     // A value under its own name replaces what came before. One made from an old property only fills a gap.
-    fn add(&mut self, name: &str, source: Source) {
-        let sources = self.stored.entry(name.to_string()).or_default();
+    fn add(&mut self, name: String, source: Source) {
+        let sources = self.stored.entry(name).or_default();
         if source.migration.is_none() {
             sources.clear();
         } else if sources.iter().any(|other| other.migration.is_none()) {
@@ -433,7 +485,7 @@ impl Referents {
 
 /// The values of one property for every instance of a class, still as the file has them.
 struct Column {
-    data: Vec<u8>,
+    data: BlockData,
     rows: usize,
     // the first value, or for a CFrame its first position
     at: usize,
@@ -444,23 +496,11 @@ struct Column {
 }
 
 impl Column {
-    fn new(data: Vec<u8>, source: &Source, rows: usize, ids: &Referents) -> Option<Self> {
+    fn new(data: BlockData, source: &Source, rows: usize, ids: &Referents) -> Option<Self> {
         let mut marks = Vec::new();
         let mut tags = Vec::new();
         let mut cursor = Cursor { data: &data, at: source.at };
         let mut at = source.at;
-        let mut walk = |cursor: &mut Cursor, step: &dyn Fn(&mut Cursor) -> Option<()>| {
-            // no value is smaller than a byte
-            if rows > data.len() {
-                return None;
-            }
-            marks.reserve_exact(rows);
-            for _ in 0..rows {
-                marks.push(cursor.at as u32);
-                step(cursor)?;
-            }
-            Some(())
-        };
         let rotation = |cursor: &mut Cursor| match cursor.u8()? {
             0 => cursor.bytes(36).map(|_| ()),
             id => Matrix3::from_basic_rotation_id(id).ok().map(|_| ()),
@@ -471,23 +511,23 @@ impl Column {
         };
         let fixed = match source.kind {
             kind::STRING => {
-                walk(&mut cursor, &|c| c.blob().map(|_| ()))?;
+                marks = cursor.offsets(rows, |c| c.blob().map(|_| ()))?;
                 0
             }
             kind::FONT => {
-                walk(&mut cursor, &|c| c.blob().and_then(|_| c.bytes(3)).and_then(|_| c.blob()).map(|_| ()))?;
+                marks = cursor.offsets(rows, |c| c.blob().and_then(|_| c.bytes(3)).and_then(|_| c.blob()).map(|_| ()))?;
                 0
             }
             kind::NUMBER_SEQUENCE => {
-                walk(&mut cursor, &|c| keypoints(c, 12))?;
+                marks = cursor.offsets(rows, |c| keypoints(c, 12))?;
                 0
             }
             kind::COLOR_SEQUENCE => {
-                walk(&mut cursor, &|c| keypoints(c, 20))?;
+                marks = cursor.offsets(rows, |c| keypoints(c, 20))?;
                 0
             }
             kind::PHYSICAL => {
-                walk(&mut cursor, &|c| match c.u8()? {
+                marks = cursor.offsets(rows, |c| match c.u8()? {
                     0b00 | 0b10 => Some(()),
                     0b01 => c.bytes(20).map(|_| ()),
                     0b11 => c.bytes(24).map(|_| ()),
@@ -496,13 +536,13 @@ impl Column {
                 0
             }
             kind::CFRAME => {
-                walk(&mut cursor, &rotation)?;
+                marks = cursor.offsets(rows, rotation)?;
                 at = cursor.at;
                 12
             }
             kind::OPTIONAL_CFRAME => {
                 (cursor.u8()? == kind::CFRAME).then_some(())?;
-                walk(&mut cursor, &rotation)?;
+                marks = cursor.offsets(rows, rotation)?;
                 at = cursor.at;
                 cursor.bytes(rows.checked_mul(12)?)?;
                 (cursor.u8()? == kind::BOOL).then_some(())?;
@@ -513,14 +553,17 @@ impl Column {
             kind::REF => {
                 cursor.bytes(rows.checked_mul(4)?)?;
                 marks = referents(&data, at, rows).map(|referent| ids.id(referent)).collect();
-                0
+                // The ids are the entire column once the deltas are resolved.
+                return Some(Self { data: BlockData::Decoded(Vec::new()), rows, at: 0, marks, tags });
             }
             kind::CONTENT => {
                 cursor.bytes(rows.checked_mul(4)?)?;
                 let count = cursor.u32()? as usize;
                 let mut uris = Vec::new();
                 for _ in 0..count {
-                    uris.push(cursor.at as u32);
+                    if uris.len() < rows {
+                        uris.push(cursor.at as u32);
+                    }
                     cursor.text()?;
                 }
                 let count = cursor.u32()? as usize;
@@ -530,6 +573,8 @@ impl Column {
                 // only Roblox reads the external ones that follow
                 cursor.u32()?;
                 let mut uris = uris.into_iter();
+                tags.reserve_exact(rows);
+                marks.reserve_exact(rows);
                 for row in 0..rows {
                     let (tag, mark) = match signed(word(&data, at, rows, row)) {
                         0 => (0, NONE),
@@ -558,7 +603,11 @@ impl Column {
     }
 
     fn bytes(&self) -> usize {
-        self.data.len() + self.marks.len() * 4 + self.tags.len()
+        let decoded = match &self.data {
+            BlockData::Raw(..) => 0,
+            BlockData::Decoded(data) => data.capacity(),
+        };
+        decoded + self.marks.capacity() * 4 + self.tags.capacity()
     }
 
     /// `array` counts the arrays of 4-byte values before this one.
@@ -592,7 +641,6 @@ impl Column {
         Some(CFrame::new(self.vector3(row), rotation))
     }
 
-    /// None when the bytes are not a value of that type.
     fn value(&self, source: &Source, row: usize, shared: impl Fn(u32) -> Option<SharedString>) -> Option<Variant> {
         Some(match source.kind {
             kind::STRING => {
@@ -653,8 +701,7 @@ impl Column {
                 let points = (0..cursor.u32()?).map(|_| {
                     let time = cursor.f32()?;
                     let color = Color3::new(cursor.f32()?, cursor.f32()?, cursor.f32()?);
-                    // an envelope that means nothing
-                    cursor.f32()?;
+                    cursor.f32()?; // unused envelope
                     Some(ColorSequenceKeypoint::new(time, color))
                 });
                 ColorSequence { keypoints: points.collect::<Option<_>>()? }.into()
@@ -718,7 +765,6 @@ impl Column {
     }
 }
 
-/// Decoded columns, the least used dropped first.
 struct Kept {
     columns: Vec<Option<(Rc<Column>, u64)>>,
     dropped: Vec<bool>,
@@ -736,15 +782,22 @@ impl Kept {
     }
 
     fn put(&mut self, block: usize, column: &Rc<Column>) {
-        self.bytes += column.bytes();
-        // one that comes back is in use together with the others, and decoding it for each instance would not end
-        if self.dropped[block] {
-            self.limit += column.bytes();
-        }
         self.columns[block] = Some((column.clone(), self.clock));
+        let bytes = column.bytes();
+        if bytes == 0 {
+            return;
+        }
+        self.bytes += bytes;
+        // Avoid decoding the same working set for every row.
+        if self.dropped[block] {
+            self.limit += bytes;
+        }
         while self.bytes > self.limit {
             let oldest = self.columns.iter().enumerate()
-                .filter_map(|(at, kept)| kept.as_ref().filter(|_| at != block).map(|(_, used)| (*used, at))).min();
+                .filter_map(|(at, kept)| {
+                    let (column, used) = kept.as_ref()?;
+                    (at != block && column.bytes() != 0).then_some((*used, at))
+                }).min();
             let Some((_, at)) = oldest else { break };
             if let Some((column, _)) = self.columns[at].take() {
                 self.bytes -= column.bytes();
@@ -755,7 +808,7 @@ impl Kept {
 }
 
 pub struct Place {
-    file: Vec<u8>,
+    file: Arc<Vec<u8>>,
     blocks: Vec<Block>,
     classes: Vec<Class>,
     class_of: Vec<u32>,
@@ -789,6 +842,7 @@ impl Place {
         if declared > blocks.iter().filter(|block| &block.name == b"INST").map(|block| block.size / 4).sum() {
             return Err(Refusal::Broken("the header claims more instances than the file holds"));
         }
+        let file = Arc::new(file);
         let spent = AtomicUsize::new(0);
         let parts = each(blocks.len(), file.len(), |index| part(&file, &blocks[index], &spent));
         if spent.into_inner() > MAX_TREE {
@@ -799,7 +853,7 @@ impl Place {
         let mut classes: Vec<Class> = Vec::new();
         let mut by_number: HashMap<u32, usize> = HashMap::new();
         let mut all: Vec<i32> = Vec::new();
-        let mut named: Vec<Option<(Vec<u8>, usize)>> = Vec::new();
+        let mut named: Vec<Option<(BlockData, usize)>> = Vec::new();
         let mut parenting = Vec::new();
         for (index, part) in parts.into_iter().enumerate() {
             match part.ok_or_else(broken)? {
@@ -818,25 +872,26 @@ impl Place {
                         return Err(Refusal::Unusual);
                     }
                     let descriptor = database().classes.get(name);
-                    classes.push(Class { name: name.to_string(), descriptor, first, rows, stored: BTreeMap::new() });
+                    classes.push(Class { name: name.to_string(), has_names: false, descriptor, first, rows, stored: BTreeMap::new() });
                     named.push(None);
                 }
                 Part::Property(number, name, kind, at, whole) => {
                     let class = *by_number.get(&number).ok_or(Refusal::Unusual)?;
                     let Some(kind) = kind.filter(|kind| default_type(*kind).is_some()) else { continue };
                     if let Some(whole) = whole {
+                        classes[class].has_names = true;
                         named[class] = Some((whole, at));
                         continue;
                     }
                     let class = &mut classes[class];
-                    let Some((name, wanted, migration)) = canonical(class.descriptor, &name, kind) else { continue };
+                    let Some((name, wanted, migration)) = canonical(class.descriptor, name, kind) else { continue };
                     if !fits(kind, wanted) {
                         return Err(Refusal::Unusual);
                     }
                     let source = Source { block: index, at, kind, wanted, migration };
                     match migration {
-                        None => class.add(&name, source),
-                        Some(to) => to.new_property_names().iter().for_each(|name| class.add(name, source)),
+                        None => class.add(name, source),
+                        Some(to) => to.new_property_names().iter().for_each(|name| class.add(name.to_string(), source)),
                     }
                 }
             }
@@ -846,14 +901,16 @@ impl Place {
         let mut name_starts = Vec::with_capacity(all.len() + 1);
         let mut class_of = Vec::with_capacity(all.len());
         for (index, (class, named)) in classes.iter().zip(named).enumerate() {
-            let mut cursor = named.as_ref().map(|(data, at)| Cursor { data, at: *at });
+            class_of.resize(class.first + class.rows, index as u32);
+            let Some((data, at)) = named else {
+                // A missing Name column defaults to the class name, shared across all rows.
+                name_starts.resize(class.first + class.rows, names.len() as u32);
+                continue;
+            };
+            let mut cursor = Cursor { data: &data, at };
             for _ in 0..class.rows {
                 name_starts.push(names.len() as u32);
-                class_of.push(index as u32);
-                match &mut cursor {
-                    None => names.push_str(&class.name),
-                    Some(cursor) => names.push_str(&String::from_utf8_lossy(cursor.blob().ok_or_else(broken)?)),
-                }
+                names.push_str(&String::from_utf8_lossy(cursor.blob().ok_or_else(broken)?));
             }
             if names.len() >= NONE as usize {
                 return Err(Refusal::Unusual);
@@ -864,23 +921,27 @@ impl Place {
         let referents = Referents::new(&all)?;
         drop(all);
         let count = class_of.len();
-        let (parents, order) = family(&parenting, &referents, count)?;
+        let (parents, order) = family(parenting, &referents, count)?;
         let mut child_starts = vec![0u32; count + 1];
         for parent in parents.iter().filter(|parent| **parent != NONE) {
             child_starts[*parent as usize + 1] += 1;
         }
-        for at in 0..count {
-            child_starts[at + 1] += child_starts[at];
+        // Slot parent + 1 starts at the first child and advances to the end of that parent's slice.
+        let mut edges = 0u32;
+        for slot in &mut child_starts[1..] {
+            let size = *slot;
+            *slot = edges;
+            edges += size;
         }
-        let mut next = child_starts.clone();
-        let mut children = vec![0; child_starts[count] as usize];
-        let mut roots = Vec::new();
-        for id in order {
+        let mut children = vec![0; edges as usize];
+        let mut roots = Vec::with_capacity(count - edges as usize);
+        for &id in &order {
             match parents[id as usize] {
                 NONE => roots.push(id),
                 parent => {
-                    children[next[parent as usize] as usize] = id;
-                    next[parent as usize] += 1;
+                    let next = &mut child_starts[parent as usize + 1];
+                    children[*next as usize] = id;
+                    *next += 1;
                 }
             }
         }
@@ -892,7 +953,9 @@ impl Place {
             shared: OnceCell::new(), kept: RefCell::new(kept), fault: Cell::new(None),
         };
         // a loop of parents hangs from no root, and rbx_binary leaves it out
-        let mut reached = place.roots.clone();
+        let mut reached = order;
+        reached.clear();
+        reached.extend_from_slice(&place.roots);
         let mut at = 0;
         while at < reached.len() {
             reached.extend_from_slice(place.children(reached[at]));
@@ -902,16 +965,18 @@ impl Place {
     }
 
     fn shared(&self, index: u32) -> Option<SharedString> {
-        let read = |block: &Block| {
-            let data = unpack(&self.file, block)?;
-            let mut cursor = Cursor { data: &data, at: 0 };
-            (cursor.u32()? == 0).then_some(())?;
-            // each entry has a hash of 16 bytes that nothing needs
-            (0..cursor.u32()?).map(|_| cursor.bytes(16).and_then(|_| Some(SharedString::new(cursor.blob()?.to_vec())))).collect::<Option<Vec<_>>>()
-        };
         let all = self.shared.get_or_init(|| {
-            let parts: Option<Vec<_>> = self.blocks.iter().filter(|block| &block.name == b"SSTR").map(read).collect();
-            Some(parts?.into_iter().flatten().collect())
+            let mut strings = Vec::new();
+            for block in self.blocks.iter().filter(|block| &block.name == b"SSTR") {
+                let data = unpack(&self.file, block)?;
+                let mut cursor = Cursor { data: &data, at: 0 };
+                (cursor.u32()? == 0).then_some(())?;
+                for _ in 0..cursor.u32()? {
+                    cursor.bytes(16)?; // hash
+                    strings.push(SharedString::new(cursor.blob()?.to_vec()));
+                }
+            }
+            Some(strings)
         });
         all.as_ref()?.get(index as usize).cloned()
     }
@@ -940,13 +1005,14 @@ impl Place {
 }
 
 /// The parent of each instance, and the instances in the order that the file gives them parents.
-fn family(blocks: &[Vec<u8>], ids: &Referents, count: usize) -> Outcome<(Vec<u32>, Vec<Id>)> {
+fn family(blocks: Vec<BlockData>, ids: &Referents, count: usize) -> Outcome<(Vec<u32>, Vec<Id>)> {
     const BROKEN: Refusal = Refusal::Broken("the list of parents is cut short");
-    let mut parents = vec![NONE; count];
-    let mut seen = vec![false; count];
+    // Valid ids are below count. NONE is a root, so it cannot mark an unseen row.
+    let unseen = count as Id;
+    let mut parents = vec![unseen; count];
     let mut order = Vec::with_capacity(count);
     for data in blocks {
-        let mut cursor = Cursor { data, at: 0 };
+        let mut cursor = Cursor { data: &data, at: 0 };
         if cursor.u8().ok_or(BROKEN)? != 0 {
             return Err(Refusal::Unusual);
         }
@@ -954,10 +1020,10 @@ fn family(blocks: &[Vec<u8>], ids: &Referents, count: usize) -> Outcome<(Vec<u32
         if rows > (data.len() - cursor.at) / 8 {
             return Err(BROKEN);
         }
-        let subjects = referents(data, cursor.at, rows);
-        for (subject, parent) in subjects.zip(referents(data, cursor.at + rows * 4, rows)) {
+        let subjects = referents(&data, cursor.at, rows);
+        for (subject, parent) in subjects.zip(referents(&data, cursor.at + rows * 4, rows)) {
             let (id, above) = (ids.id(subject), if parent == -1 { NONE } else { ids.id(parent) });
-            if id == NONE || (above == NONE && parent != -1) || std::mem::replace(&mut seen[id as usize], true) {
+            if id == NONE || (above == NONE && parent != -1) || parents[id as usize] != unseen {
                 return Err(Refusal::Unusual);
             }
             parents[id as usize] = above;
@@ -981,7 +1047,12 @@ impl Tree for Place {
     }
 
     fn name(&self, id: Id) -> &str {
-        &self.names[self.name_starts[id as usize] as usize..self.name_starts[id as usize + 1] as usize]
+        let at = id as usize;
+        let name = &self.names[self.name_starts[at] as usize..self.name_starts[at + 1] as usize];
+        if name.is_empty() && !self.classes[self.class_of[at] as usize].has_names {
+            return self.class(id);
+        }
+        name
     }
 
     fn parent(&self, id: Id) -> Option<Id> {
@@ -1012,6 +1083,20 @@ impl Tree for Place {
         })
     }
 
+    fn visit_string(&self, id: Id, stored: &str, visit: &mut dyn FnMut(&str)) -> bool {
+        let Some((class, row, sources)) = self.sources(id, stored) else { return false };
+        let source = &sources[0];
+        if source.migration.is_none() && source.kind == kind::STRING && source.wanted == VariantType::String {
+            let Some(column) = self.faulty(self.column(source, class.rows)) else { return false };
+            let Some(blob) = self.faulty(column.cursor(row, 0).blob()) else { return false };
+            visit(&String::from_utf8_lossy(blob));
+        } else {
+            let Some(Variant::String(text)) = self.value(id, stored) else { return false };
+            visit(&text);
+        }
+        true
+    }
+
     fn reference(&self, id: Id, stored: &str) -> Option<Id> {
         let (class, row, sources) = self.sources(id, stored)?;
         let source = sources.iter().find(|source| matches!(source.kind, kind::REF | kind::CONTENT))?;
@@ -1031,8 +1116,13 @@ impl Tree for Place {
     }
 
     fn may_be(&self, id: Id, stored: &str, types: &[VariantType]) -> bool {
-        self.sources(id, stored)
-            .is_some_and(|(_, _, sources)| sources.iter().any(|source| source.migration.is_some() || types.contains(&source.wanted)))
+        self.sources(id, stored).is_some_and(|(_, _, sources)| may_be(sources, types))
+    }
+
+    fn names_of_types(&self, id: Id, types: &[VariantType]) -> Vec<&str> {
+        self.classes[self.class_of[id as usize] as usize].stored.iter()
+            .filter(|(_, sources)| may_be(sources, types))
+            .map(|(name, _)| name.as_str()).collect()
     }
 
     fn fault(&self) -> Option<&str> {
@@ -1053,7 +1143,6 @@ mod tests {
         file
     }
 
-    /// Every type of the format, twice with different values so that a wrong row or plane shows.
     fn every_type() -> WeakDom {
         let target = Ref::new();
         let turned = Matrix3::new(Vector3::new(0.6, 0.0, 0.8), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-0.8, 0.0, 0.6));
@@ -1160,8 +1249,7 @@ mod tests {
                     _ => assert_eq!(value.ty(), expected.ty(), "{}", where_()),
                 }
                 assert_eq!(place.reference(id, name), target.and_then(|target| refs.get(&target).copied()), "{}", where_());
-                assert!(place.may_be(id, name, &[value.ty()]) || matches!(value, Variant::BinaryString(_) | Variant::Color3uint8(_)
-                    | Variant::Float64(_)), "{}", where_());
+                assert!(place.may_be(id, name, &[value.ty()]), "{}", where_());
             }
             assert!(place.fault().is_none(), "{what}: {}", instance.class);
         }
@@ -1180,6 +1268,147 @@ mod tests {
         assert_eq!(Place::open(empty).unwrap().len(), 0);
     }
 
+    #[test]
+    fn batches_keep_block_order_and_failed_slots() {
+        let item = |index: usize| (index % 19 != 0).then_some(index);
+        let expected: Vec<_> = (0..301).map(item).collect();
+        assert_eq!(each(301, 1 << 20, item), expected);
+        assert_eq!(each(301, 1000, item), expected);
+    }
+
+    #[test]
+    fn valid_source_borrows_the_selected_row() {
+        let script = |text: &str| InstanceBuilder::new("ModuleScript").with_property("Source", text);
+        let long = "á🪐e\u{301}\r\n".repeat(4096);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([script("first"), script(&long)]));
+        for compression in [CompressionType::None, CompressionType::Lz4, CompressionType::Zstd] {
+            let place = Place::open(saved(&dom, compression)).unwrap();
+            let id = place.roots()[1];
+            let (class, row, sources) = place.sources(id, "Source").unwrap();
+            let column = place.column(&sources[0], class.rows).unwrap();
+            let bytes = column.cursor(row, 0).blob().unwrap();
+            let mut visits = 0;
+            assert!(place.visit_string(id, "Source", &mut |text| {
+                assert_eq!(text, long.as_str());
+                assert!(std::ptr::eq(text.as_bytes(), bytes));
+                visits += 1;
+            }));
+            assert_eq!(visits, 1);
+            assert!(!place.visit_string(id, "source", &mut |_| panic!("wrong case")));
+            assert!(place.fault().is_none());
+        }
+    }
+
+    #[test]
+    fn long_property_headers_and_reference_columns() {
+        let target = Ref::new();
+        let name = "P".repeat(PREFIX + 1);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([
+            InstanceBuilder::new("Part").with_referent(target),
+            InstanceBuilder::new("Folder").with_property(name.as_str(), 17i32).with_property("Ref", target),
+        ]));
+        for compression in [CompressionType::None, CompressionType::Lz4, CompressionType::Zstd] {
+            let place = Place::open(saved(&dom, compression)).unwrap();
+            let id = place.roots()[1];
+            assert_eq!(place.names_of_types(id, &[VariantType::Int32]), [name.as_str()]);
+            assert!(place.kept.borrow().columns.iter().all(Option::is_none));
+            assert_eq!(place.value(id, &name), Some(Variant::Int32(17)));
+            let (class, _, sources) = place.sources(id, &name).unwrap();
+            let block = &place.blocks[sources[0].block];
+            if !block.packed {
+                let column = place.column(&sources[0], class.rows).unwrap();
+                assert!(std::ptr::eq(&*column.data, &place.file[block.at..block.at + block.stored]));
+                assert_eq!(column.bytes(), 0);
+                let spent = AtomicUsize::new(MAX_TREE - block.size + 1);
+                assert!(part(&place.file, block, &spent).is_none());
+            }
+            assert_eq!(place.reference(id, "Ref"), Some(place.roots()[0]));
+            let (_, _, refs) = place.sources(id, "Ref").unwrap();
+            let column = place.column(&refs[0], class.rows).unwrap();
+            assert_eq!(column.marks.len(), class.rows);
+            assert_eq!(column.bytes(), column.marks.capacity() * 4);
+        }
+    }
+
+    #[test]
+    fn missing_names_share_the_class_name_but_explicit_empty_names_survive() {
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([
+            InstanceBuilder::new("Folder").with_name("abc"),
+            InstanceBuilder::new("Folder").with_name("def"),
+            InstanceBuilder::new("Part").with_name(""),
+            InstanceBuilder::new("Part").with_name("last"),
+        ]));
+        let mut file = saved(&dom, CompressionType::None);
+        let pattern = b"Name\x01\x03\0\0\0abc";
+        let at = file.windows(pattern.len()).position(|bytes| bytes == pattern).unwrap();
+        file[at..at + 4].copy_from_slice(b"Test");
+        let place = Place::open(file).unwrap();
+        let roots = place.roots();
+        assert_eq!(place.name(roots[0]), "Folder");
+        assert!(std::ptr::eq(place.name(roots[0]), place.name(roots[1])));
+        assert_eq!(place.name(roots[2]), "");
+        assert_eq!(place.name(roots[3]), "last");
+    }
+
+    #[test]
+    fn adjacent_parents_and_leaves_keep_their_own_slices() {
+        let folder = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([
+            folder("first").with_children([folder("a"), folder("b").with_children([folder("nested")])]),
+            folder("leaf"),
+            folder("last").with_children([folder("c"), folder("d")]),
+        ]));
+        let mut file = saved(&dom, CompressionType::None);
+        let place = Place::open(file.clone()).unwrap();
+        let names = |ids: &[Id]| ids.iter().map(|id| place.name(*id)).collect::<Vec<_>>();
+        let roots = place.roots();
+        assert_eq!(names(roots), ["first", "leaf", "last"]);
+        assert_eq!(names(place.children(roots[0])), ["a", "b"]);
+        assert_eq!(names(place.children(place.children(roots[0])[1])), ["nested"]);
+        assert!(place.children(roots[1]).is_empty());
+        assert_eq!(names(place.children(roots[2])), ["c", "d"]);
+
+        // Make each child its own parent.
+        let at = blocks(&file).unwrap().iter().find(|block| &block.name == b"PRNT").unwrap().at + 5;
+        let end = at + place.len() * 4;
+        file.copy_within(at..end, end);
+        assert!(matches!(Place::open(file), Err(Refusal::Unusual)));
+    }
+
+    #[test]
+    fn a_root_repeated_in_another_parent_block_is_still_a_duplicate() {
+        let ids = Referents::new(&[0, 1]).unwrap();
+        // Version zero, one row, subject zero, parent -1.
+        let root = || BlockData::Decoded(vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(matches!(family(vec![root(), root()], &ids, 2), Err(Refusal::Unusual)));
+    }
+
+    #[test]
+    fn shared_strings_require_every_block_and_keep_file_order() {
+        let folder = InstanceBuilder::new("Folder").with_property("Shared", SharedString::new(vec![1]));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([folder]));
+        let file = saved(&dom, CompressionType::None);
+        let block = blocks(&file).unwrap().into_iter().find(|block| &block.name == b"SSTR").unwrap();
+        let end = block.at + block.stored;
+        // The writer can include an empty default and orders its strings by hash.
+        let count = u32::from_le_bytes(file[block.at + 4..block.at + 8].try_into().unwrap());
+        let mut second = b"SSTR".to_vec();
+        for word in [0u32, 29, 0, 0, 1] {
+            second.extend(word.to_le_bytes());
+        }
+        second.extend([0u8; 16]);
+        second.extend(1u32.to_le_bytes());
+        second.push(2);
+        let with = |extra: &[u8]| [&file[..end], extra, &file[end..]].concat();
+        let place = Place::open(with(&second)).unwrap();
+        assert!((0..count).any(|i| place.shared(i).unwrap().data() == [1]));
+        assert_eq!(place.shared(count).unwrap().data(), &[2]);
+        second[16] = 1; // Unknown version in the second block.
+        let broken = Place::open(with(&second)).unwrap();
+        assert!(broken.value(broken.roots()[0], "Shared").is_none());
+        assert!(broken.fault().is_some());
+    }
+
     /// Values under names that newer files replaced. The writer brings them to the new name, so the file is patched.
     #[test]
     fn an_old_name_reads_as_rbx_binary_reads_it() {
@@ -1196,6 +1425,7 @@ mod tests {
         }
         let decoded = rbx_binary::from_reader(file.as_slice()).unwrap();
         let place = Place::open(file).unwrap();
+        assert_eq!(place.names_of_types(0, &[]), ["ScreenInsets"]);
         assert_eq!(agree(&place, &decoded, "old names"), 4);
         assert_eq!((place.stored(0), place.stored(1)), (vec!["ScreenInsets"], vec!["ScreenInsets"]));
     }
@@ -1285,10 +1515,12 @@ mod tests {
         for text in [data.clone(), data[1600..].to_vec(), vec![7; 5000]] {
             let packed = lz4_flex::block::compress(&text);
             for want in [0, 1, 4, 15, 16, 200, text.len()] {
-                assert_eq!(lz4_start(&packed, want).unwrap(), text[..want], "{want}");
+                let mut start = vec![0; want];
+                lz4_start(&packed, &mut start).unwrap();
+                assert_eq!(start, text[..want], "{want}");
             }
         }
-        assert!(lz4_start(&[0x10, 65, 9, 0], 40).is_none());
+        assert!(lz4_start(&[0x10, 65, 9, 0], &mut [0; 40]).is_none());
     }
 
     #[test]

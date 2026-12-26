@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.8.5 host and native Play for these options. See [release scope](release-1.8.5.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching Python host and native Play from this revision. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). The [1.8.6 release notes](release-1.8.6.md) cover that release only. Check the loaded host and executable versions if an option is missing, especially before relying on `create_folders`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -12,9 +12,46 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 {"steps": [{"click": "Reroll", "times": 10}], "watch": {"trait": "player:GetAttribute('Trait')"}}
 ```
 
+## Validate before running
+
+Add `"validate_only":true` to a new `play_test` request or use the CLI. The host checks local file metadata, device settings, actions and capture limits offline. It checks the paths and sizes of explicitly selected scripts. A full overlay is inspected during the run. Validation uses no queue slot or task budget and never exports or downloads a place, starts Play or executes Luau.
+
+```sh
+studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --validate-only
+```
+
+Check `mode`, `devices`, `players` and `limits`. Per device, `steps` counts action objects, `repetitions` expands repeats and video durations, and `captures` counts all requested frames. Validation leaves script syntax, place contents, permissions and runtime behavior unverified. Omit `validate_only` to launch.
+
+Use `validate_only`, `worker`, `queue_wait`, `task`, `script_root`, `create_folders`, `save_report`, `baseline` and `sheet` only on new ordinary requests through the Python host. Leave them out of polls, cancellations and isolated replication.
+
+### Plan several cases
+
+Save this as `plan.json` next to a trusted local fixture. Each case overrides whole fields in `defaults`. Give 1–128 cases unique printable names of 1–96 characters without surrounding whitespace. Omit `wait`, `run_id`, `report_offset`, `cancel` and `validate_only` at the request level.
+
+```json
+{
+  "defaults": {"file":"sample.rbxl","mode":"check","seconds":3},
+  "cases": [
+    {"name":"startup"},
+    {"name":"phone startup","device":"phone portrait"}
+  ]
+}
+```
+
+```sh
+studioworkflow play-plan plan.json
+studioworkflow play-plan plan.json --run
+```
+
+Run from the workspace root or set `--root` before the command. The plan filename is relative to the current directory (`-` reads stdin). Place paths are relative to the workspace. The first command validates and groups cases with similar requirements. Inspect each case's `status` and `runnable`. Grouping never combines simulations.
+
+Put shared `steps` in `defaults` to let the planner reuse structural checks within this plan. It still checks each case against its player count, file and viewport. Group requirements longer than 512 bytes per JSON value appear as SHA-256 digests. Play receives the original selection.
+
+With `--run`, any invalid case prevents launch. Only cases with an explicit local `file` and `mode: "check"` can run. They run in input order with compact verdicts and stop at the first failure. Other cases are skipped. Success requires every case to pass.
+
 ## Check a local file
 
-Use a trusted disposable file and the matching 1.8.5 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+Use a trusted disposable file. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
 
 ```json
 {"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
@@ -28,11 +65,26 @@ studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --report ve
 - Check mode fails on reported script errors or an incomplete requested probe. Assert the intended behavior separately. A successful probe returning `false` can still be a complete probe. Read per-device evidence when relevant.
 - `report: "verdict"` asks for a compact result. Inspect `ok`, `error_count`, up to three error samples and any failed step, partial result or timeout. A large probe value can be omitted. For overlay details, warnings, assets, screenshots or full probe output, choose `short` (default) or `full` at launch. A consumed verdict cannot expand into a full report on a later poll.
 
+### Queue and task budgets
+
+Before running several checks, inspect the [Play queue and task budgets](play-control.md). CLI and MCP hosts for the same local user share the queue. A busy or paused queue refuses a new run by default. Set `queue_wait` to allow up to 600 seconds for a slot. MCP `wait` separately controls how long the call waits for a reply. When present, `queue_ms` records the time spent waiting for admission.
+
+```sh
+studioworkflow play-control --action status
+studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --task startup --queue-wait 15
+```
+
+While queued, poll the same MCP `run_id`. The one-based `queue.position` is a snapshot and can lag behind changes. Earlier eligible requests have priority. A project at capacity can be skipped. A pause leaves the deadline running, and a change of project identity invalidates the ticket.
+
+Choose a `task` label of 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit. Only a configured task budget limits that task's total runs. Waiting and polling cost no attempts. Admission consumes one attempt even if preparation fails or a worker reuses a verdict. An exhausted budget stops the request even while queued.
+
 ### Guest workers and fresh runs
 
-MCP can use native `play_test --serve` workers automatically. Jobs use separate simulations. A worker can keep a parsed place and update selected local scripts between jobs. `place_cache_hit: true` means the worker matched the file path and content. Only `reused: true` means it returned an earlier result.
+MCP and `play-plan plan.json --run` can use native `play_test --serve` workers automatically. A worker can keep a parsed place between jobs. Each simulation starts with the current script selection. Omitting a previous replacement restores the saved script. `place_cache_hit: true` means the worker matched the file path and content. Only `reused: true` means it returned an earlier result.
 
-A worker may reuse its last clean check for **less than 30 seconds** when place bytes, request and applicable script contents match. This requires a small report (up to 64 KiB), no `device`, `probe`, `watch` or `until`, no full report and either no steps or only waits. Errors, warnings, dropped output and incomplete runs prevent reuse. Set `force: true` on a new check (CLI `--force`) for fresh execution, especially when time or randomness matters. It does not flush parsed files or asset caches. Ordinary Play and captures do not reuse a previous verdict.
+Leave `worker` at `"auto"` for normal use. To investigate a process failure, repeat a trusted scenario with `"worker":"dedicated"` (CLI `--worker dedicated`). This gives the job its own process and bypasses the worker pool. Check `worker_mode` for `pooled` or `dedicated` when reported. Both use the same queue and task budgets. On Windows, a dedicated run can report `worker_peak_bytes`, the peak committed memory of its Play process tree.
+
+A worker may reuse its last clean check for **less than 30 seconds** when place bytes, request and applicable script contents match. This requires a small report (up to 64 KiB), no `device`, `probe`, `watch` or `until`, no full report and either no steps or only numeric waits. Errors, warnings, script output and incomplete runs prevent reuse. Set `force: true` on a new check (CLI `--force`) for fresh execution, especially when time or randomness matters. It does not flush parsed files or asset caches. Ordinary Play and captures do not reuse a previous verdict.
 
 The pool allows up to two guest workers per workspace and four per host process, separate from [active job limits](mcp.md#independent-plays). Workers retire after 12 jobs, 60 seconds idle or five minutes of age. A place over 256 MiB, an unavailable slot or incompatible options can use a one-shot process. Checks use a separate network policy. A run with `asset_auth` has workers of its own, each for one account, workspace and place. Profiles, seeds, HTTP, performance collection and isolated replication stay outside this pool. Independent CLI invocations do not share a resident worker. A lost reply after dispatch does not trigger automatic resubmission.
 
@@ -47,6 +99,22 @@ A Play that fails its test keeps its worker. A failed step, a script error, a ki
 | `run limit`, `age limit`, `another process waits for this place` | Normal limits. |
 | `live export used once` | Another run was playing `<place>-last.rbxl`, so this one played an export of its own. |
 | `told by play_test` | An older `play_test` binary, which ends its worker after every failed test and gives no reason. [Update it](setup.md#update). |
+
+## Where Play spends time
+
+For scripted Play use `time.phases_ms` on the run or each device in `runs`. These are elapsed milliseconds inside the scripted runner. The first three phases together measure preparation before the scenario. Export, initial worker loading, authenticated asset preparation before the runner and MCP delivery can add time outside these phases. Edit and offline check mode omit them.
+
+| Phase | What it covers |
+|---|---|
+| `load` | Waiting for the previous engine to settle and preparing the device's place copy |
+| `engine` | Launching the simulation |
+| `warmup` | Preparing the interface and running the initial frames |
+| `scenario` | Steps, observations and waits through the last sample |
+| `finish` | Final probe, diagnostics, layout audit and shutdown work before the report |
+
+On ordinary MCP Play, `worker_fallback` explains why a one-shot process was needed, for example `profile`, `perf` or `workers busy`. A worker can load a different file and report `place_cache_hit: false` while staying in the pool. `worker_retired` describes a worker that stopped after a job. Each new simulation starts with fresh game state.
+
+A synchronous read such as `{"run":"return workspace.Name","every":0}` skips the usual half second of simulated time after the action. When the next step needs an effect of the action, wait for it with `expect`. If a server call to `BindableFunction:Invoke()` stalls, check for a server handler and remember that ordinary Play shares the client tree. Use [isolated replication](#isolated-replication) to check whether the server would see that instance.
 
 ## Asset access and player identity
 
@@ -86,7 +154,7 @@ With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,3
 
 Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. Ordinary files of a workspace share content with each other under the same account, wherever each one is and whatever its name, so a new variant of a test place downloads only what it adds. They do not share with saved versions, even when a name resembles a downloaded save. A grant stays with the file that asked for it. A cache hit never grants access. Each new run must authorize saved references again. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
 
-Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. All Plays of one computer share up to 64 concurrent transfers. The jobs of a workspace also share an HTTP 429 pause, even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
+Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. Plays running under the same local user share up to 64 concurrent transfers. The jobs of a workspace also share an HTTP 429 pause, even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
 
 | Evidence | Interpretation |
 | --- | --- |
@@ -112,7 +180,9 @@ studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --asset-auth stud
 studioworkflow --root "WORKSPACE" play-test --source saved --place demo --asset-auth studio --seconds 3
 ```
 
-Choose exactly one of `--file` and `--source saved`. Supply `--place demo` when overlaying scripts on a file. Use [`--script PATH`](recording.md#overlay-selected-scripts) for individual files or `--local-scripts` for the entire mirror. `--steps` takes a JSON array as one argument. The CLI waits for a JSON result and exits nonzero on failure. Check the result for script errors even after exit zero. For asynchronous jobs, see [independent Plays](mcp.md#independent-plays). The lower-level native `play_test` reads one JSON request with `file` from standard input. It also accepts `--asset-auth studio`. Use the Python host for workspace routing and saved-place retrieval.
+Choose one of `--file`, `--source saved` and `--source live`. The last requires a connected Team Create observer. For a file with mirror edits, supply `--place demo` and either [`--script PATH`](recording.md#overlay-selected-scripts) for individual files or `--local-scripts` for the entire mirror. A [separate script tree](#use-a-separate-script-tree) takes `--script-root DIR`. Pass `--steps` a JSON array as one argument, `@FILE` or `-` for stdin.
+
+The CLI waits for a JSON result and exits nonzero on failure. Check the result for script errors even after exit zero. For asynchronous jobs, see [independent Plays](mcp.md#independent-plays). The lower-level native `play_test` reads one JSON request with `file` from standard input. It also accepts `--asset-auth studio`. Use the Python host for workspace routing, saved-place retrieval and the host options above.
 
 ## Select assets for one screen
 
@@ -161,6 +231,20 @@ Check the overlay, step results, errors, coverage and `api_diagnostics`. Add a t
 
 The Python host snapshots local scripts for each job. Keep the tree stable while it copies. The snapshot has a 50,000-entry inspection limit, a 128 MiB copy budget and a 60-second preparation budget. Links, a changing tree or an exceeded limit can stop preparation. Inspect the source and retry with a smaller disposable fixture. Never remove someone else's files to make a run fit.
 
+### Use a separate script tree
+
+Point `script_root` at an existing subdirectory of the workspace with the same layout as `studio/<place>/Files`. For example, put a test module at `fixtures/scripts/ReplicatedStorage/Shop/Prices.luau` and use a file that already contains ReplicatedStorage. A local file with this overlay needs no mirror alias. Avoid links and `..` components. Choose just one of `script_root` and `local_scripts`.
+
+```json
+{"file":"sample.rbxl","mode":"check","seconds":3,"script_root":"fixtures/scripts","create_folders":true}
+```
+
+```sh
+studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --script-root fixtures/scripts --create-folders
+```
+
+By default, a new script needs an existing parent. With either overlay, `create_folders: true` can add missing intermediate `Folder` instances such as `Shop` beneath an existing supported service in the simulation copy. The place file, mirror and live session stay unchanged. Inspect `local_scripts.created_folders`, `created`, `changed` and `skipped` in a short or full report. Missing services and ambiguous names can cause skips. A module present in the tree still needs a scenario that exercises it.
+
 ## Viewport captures
 
 Use the [recording guide](recording.md) to choose a saved input, check asset access and inspect partial recordings. Verify the host and encoder before requesting MP4.
@@ -179,9 +263,9 @@ For a Part or Model already in the file, this call frames it in Edit.
 {"file":"sample.rbxl","steps":[{"capture":{"focus":"Workspace.Map.Sign","padding":1.2}}]}
 ```
 
-- Use `file`, `source: "saved"` or `source: "live"`. All accept [selected scripts](recording.md#overlay-selected-scripts) in memory. Supply `place` for an overlay on a file. Only `live` needs `connect`. Visual runs use one simulated player and one device, local disposable stores and disabled in-game HTTP. Omit `players` entirely (even `players: 1`), profiles and seeds. Choose `user` for one simulated identity. [Asset access](#asset-access-and-player-identity) is separate from player selection.
+- Use `file`, `source: "saved"` or `source: "live"`. All accept [selected scripts](recording.md#overlay-selected-scripts) in memory. Supply `place` for `local_scripts` on a file. Only `live` needs `connect`. Visual runs use one simulated player and one device, local disposable stores and disabled in-game HTTP. Omit `players` entirely (even `players: 1`), profiles and seeds. Choose `user` for one simulated identity. [Asset access](#asset-access-and-player-identity) is separate from player selection.
 - A simple sequence of focus or free-camera captures without gameplay defaults to Edit. Enabling `perf` forces Play. `mode: "edit"` enforces that restriction. `mode: "play"` starts the game for runtime objects. A missing Edit target fails with the path. Use unique names under Workspace and slash separators for names containing dots.
-- `{"capture":true}` uses the current player camera. The object form accepts `focus`, `yaw` and `pitch` in degrees, and `padding` (1 to 10, default 1.15). It fits all oriented part corners to the viewport. It leaves the scene intact, so choose another angle if something blocks the view. For a free view supply both `from` and `at` as [x,y,z]. These camera options affect only the image.
+- `{"capture":true}` uses the current player camera. The object form accepts `focus`, `yaw` and `pitch` in degrees, and `padding` (1 to 10, default 1.15). It fits all oriented part corners to the viewport. It leaves the scene intact, so choose another angle if something blocks the view. For a free view supply `from` and `at` as two [x,y,z] points at least 0.001 studs apart. These camera options affect only the image.
 - The HUD is included during Play. Use `{"capture":{"hud":false}}`, `{"capture":{"region":[40,20,320,180]}}` or `{"capture":{"element":"ShopPanel.Buy"}}`. The element is a visible path suffix. The region gives left, top, width and height in viewport pixels before scaling. `device` sets the viewport (default 1280x720 for captures). `scale` multiplies output dimensions independently of desktop DPI (0.1 to 2, 16–4096 output pixels per axis). Use 0.5 for smaller review images.
 - `{"click":[320,180]}` uses viewport coordinates. `{"click_3d":"Workspace.Map.Switch","expect":"workspace:GetAttribute('Enabled')"}` projects the center through the actual player camera, checks the first ray hit, sends pointer input and checks the hit again at input delivery. A hollow model may need a specific Part. Offscreen, blocked or UI-consumed clicks fail. Use `expect` on the action or a separate condition before taking a screenshot. A hit alone cannot prove the handler ran.
 - Ordinary PNG capture is limited to 100 frames. Only [explicit video](recording.md#record-at-60-fps) has a larger, [separately bounded budget](recording.md#cost-and-limits). Video needs Play mode and one device. Use a separate run for `capture.compare`.
@@ -201,6 +285,26 @@ An incomplete frame can fail a capture even when the PNG exists. Inspect `missin
 
 For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the test host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. Keep images and logs private.
 
+### Review frames side by side
+
+Add `sheet: true` (CLI `--sheet`) to a request with a capture step. If `sheet.ok` is false the run fails. Read `sheet.error` for the cause. On success open `sheet.path` locally and check `sheet.omitted` for frames outside the sample. The HTML embeds the PNGs with labels, dimensions and SHA-256 hashes. Keep it private even after deleting the original PNGs.
+
+```json
+{"file":"sample.rbxl","mode":"play","sheet":true,"steps":[{"capture":{"scale":0.5},"times":2,"every":1}]}
+```
+
+For existing captures use `play-sheet` without another Play. Substitute the paths to your PNGs in display order. Paths resolve from `--root`. Choose a new HTML filename. The default is two columns. Use `--columns` for 1–8 and either omit labels or supply one per PNG.
+
+```sh
+studioworkflow play-sheet before.png after.png --label Before --label After --output review.html
+```
+
+One sheet accepts 1–100 static PNGs, up to 4096 pixels per side, 20 MiB each and 64 MiB total input. Play can sample frames from a longer sequence to fit. For an automated pixel check, use [frame comparison](#compare-a-frame).
+
+Read `quality.status` alongside the execution verdict. `issues` flags gaps such as substituted fonts or pending assets. `unknown` signals limited evidence and `not_captured` indicates a missing capture. Even `no_issues_reported` needs visual review. Check `quality.frames` and the `visible`, `background` and `unknown` samples under `quality.assets`. Look for `frames_omitted` or `assets.truncated` before drawing conclusions.
+
+If a capture ends without a complete report, a recovered result has `ok: false` and `partial: true`. Check `failure_kind`, `last_step`, `journal.steps_recovered` and any `exit_code` or `os_diagnostic`. Recovery keeps only the initial sequence of complete step records and never replays actions. Remaining PNGs alone cannot confirm a successful step.
+
 ### 3D previews
 
 With the Play HUD enabled, a visible `ViewportFrame` uses its own `CurrentCamera` and lighting to draw its descendants. Without a valid camera, only the background remains and neither counter includes the frame. The renderer considers up to 32 viewport entries across HUD and world previews, allows up to 50,000 descendants per preview and scales each preview texture to at most 1,024 pixels on its longest side.
@@ -219,7 +323,7 @@ For a positive count, `engine_gaps.not_rendered` lists the highest number skippe
 ### Timing and permissions
 
 - A capture requires a named copy: a trusted local file, an authorized saved version or `source: "live"`. With `live` the connected Team Create observer exports the place to a file and the picture is taken from that file, so unsaved edits of the place are in it. While Studio has the place there is no observer to export it and the capture is refused: use `saved`. `source: "last"` and a capture without `file` or `source` are refused too. A saved copy does not include unsaved Studio changes, transient objects or a running player's state. `mode: "play"` simulates a new run. A script overlay cannot reconstruct unsaved objects.
-- Loading the place and waiting in simulated time do not initialize the GPU. The first real capture in the child creates the renderer. If an extra frame is appropriate, make it an explicit capture in the same job. Count it against the frame limit and any comparison schedule. A separate warm-up job starts a different process.
+- A capture request can start GPU setup while the place loads. The first frame can still include setup time. If you need a warm-up frame, capture it explicitly in the same job and count it against the frame limit and any comparison schedule. A separate job may use a different worker.
 - Use the local capture log to compare `visual.captures[].ms`. `init` includes setup, `scene` includes scene preparation and some asset waits, `draw_read` covers drawing, composition and readback, and `png` covers encoding and writing the frame. Record `total` for the first frame separately from subsequent frames. Compare `game_time`, `time.played`, `time.real` and the elapsed time of the whole call. A frame rate for playback cannot guarantee that capture finishes in real time.
 - `ContentProvider:PreloadAsync` can yield beyond the step timeout. A timeout gives no specific permission diagnosis. Use a bounded wait for a visible or observable condition and inspect asset counters. Isolate preload behavior with one small fixture and an outer deadline before changing the timeout.
 - A probe that reads `Script.Source` can fail with `PluginOrOpenCloud`. Respect that capability boundary. For a source check, use an authorized local mirror or `rbxl_query` on an authorized copy. Verify runtime behavior separately with assertions. Never elevate the player, enable HTTP or move credentials into a script to read source.
@@ -331,9 +435,9 @@ Play uses local DataStores. Leave `allow_http` off. Asset fetches and host reque
 
 ## Plain and scripted runs
 
-The clock of a scripted run does not run ahead of its downloads. While a script waits for a file (an avatar, an `InsertService` model) game time almost stops, and a step that waits for a condition runs at most at real time while other assets are on their way. A download that makes no progress for 10 seconds holds nothing.
+Scripted Play can slow game time while a script awaits a file or a step waits for a condition during downloads. The runner sleeps between frames during these waits. It stops slowing the clock after 10 seconds without download progress or when the wait budget runs out. Runs with `perf` skip this automatic pacing.
 
-With `asset_auth: "studio"`, every Play of your user on this computer shares 16 downloads at a time through the lock files in `~/.studioworkflow/network`, so two games do not overload the asset servers. A server that answers with a temporary error is asked again for about 16 seconds before the asset counts as missing.
+With `asset_auth: "studio"`, concurrent jobs share [transfer limits and cooldowns](#asset-scope-and-diagnostics). Allow time for retries after temporary failures.
 
 With only `seconds` and an optional `probe`, the run plays that many seconds of game time at real speed and returns grouped errors, output and engine gaps. The time the place takes to start is not counted: `played_seconds` is the game time played and `real_seconds` what the run took. `stopped` appears when a place slow to start or to step used up the real time allowed (as long again as `seconds`, at least a minute) before playing them. In a plain run the `probe` starts with the run and its return ends it, so to look at the game later, wait inside the probe (`task.wait`).
 
@@ -348,13 +452,32 @@ Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.
 | `until` | Luau condition that ends the run after the steps. The run fails when it is not true within `seconds`. |
 | `seconds` | Cap of game time: default 300 with `steps` or `until` (10 without), at most 3600. A plain run plays that much game time: default 10, at most 300. |
 | `speed` | `"max"` (default) or game seconds per real second. `1` is real time. |
-| `real_seconds` | Wall time per scripted run, default 45 seconds or 600 for a [video request](recording.md#cost-and-limits), at most 600. Without it a run may add up to 90 seconds, spent only while its downloads advance, to open the GPU, and on a picture that waits for its assets. |
+| `real_seconds` | Wall time per scripted run, 1–600 seconds. The default is 600 for [video](recording.md#cost-and-limits). Other runs default to 45 seconds plus explicit asset waits once per capture step and can use up to 90 extra seconds for downloads, GPU setup and still captures, with a 600-second ceiling. An explicit limit includes these waits. |
 | `wait` | Seconds the call waits for the report: default 45, at most 600. A run that outlasts it goes on and the call answers `running` with a `run_id`. |
 | `run_id`, `cancel`, `report_offset` | [Read or cancel](mcp.md#reading-or-cancelling-play) an existing job in this workspace and session. Poll with the ID alone, adding catalog routing when needed. Use `cancel: true` to stop it. For a paged report start at `report_offset: 0` and follow `next_offset`. |
 | `device` | The player's screen and input (below), or a list to play the scenario once per device. |
 | `players` | How many players (`2`), or who they are with the first included (`["Builderman", 156, null]`). Each has its own client, character, PlayerGui and save. |
 | `report` | `"short"` (default), `"full"` or [compact `"verdict"`](#check-a-local-file) for ordinary scripted runs. |
 | `on` | Where Luau conditions and `run` execute: `"server"` (default) or `"client"`. |
+
+## Save a report and compare errors
+
+Set `save_report: true` on a new request to keep a compact summary across host restarts. Copy the returned `report_id` (32 lowercase hexadecimal digits) into the commands below in place of `REPORT_ID`. Run all three in the same workspace. Make the change under test before the last command.
+
+```sh
+studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --save-report
+studioworkflow play-report --id REPORT_ID
+studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --force --baseline REPORT_ID
+```
+
+`play-report` reads the saved verdict and selected counters without running the game. A failed verdict gives a nonzero exit. The host stores compact records with hashed failure groups under `.studio-workflow/play-reports` and prunes older records toward the newest 100. Raw output, probe values, error text and images stay out of this history. Keep the original report for investigation.
+
+Use the top-level `baseline` with a saved `report_id`. A missing, expired or invalid ID stops the request before Play. Keep the source, scenario, device order and report format stable. Read `comparison_errors.status` separately from `ok`.
+
+- `ok` means the reports could be compared. Inspect the `errors` and `assets` groups for `new`, `worsened` (more occurrences), `recurring` (still present with the same or fewer occurrences) and `resolved`. Samples give before and after counts.
+- `incompatible` indicates a different scenario, source or console format. `insufficient` signals missing or incomplete evidence, for example truncated error groups.
+
+A known error still fails check mode. To [poll a job](mcp.md#reading-or-cancelling-play) use `run_id`. For [performance comparisons](#diagnose-lag-and-memory-growth) use `perf.baseline` with a `perf_id`. For [pixels](#compare-a-frame) use `capture.compare` with the capture run and frame.
 
 ## Diagnose lag and memory growth
 
@@ -450,6 +573,7 @@ Assets that did not load and web calls refused because HTTP is off are counted i
 
 - `steps` keeps the steps that failed, answered a value or carry a warning. `summary` counts them all.
 - A capture keeps its path, size, frame, `run` and what it lacks, with three sample IDs for each reason. The camera, the timings and a list equal to the one of an earlier frame go.
+- Repeated lists can point back to another frame through `missing_visible_as_frame` or `missing_ui_as_frame`. The short report limits failure samples to three per reason and shows up to five new failures without an ID. Use the full log when a count or truncation flag shows missing details.
 - Advice about assets, engine warnings and `engine_gaps` are told once per session. An error, a failed step, a kick, the hints about them and why `ok` is false are always told.
 
 `play_test` with that `run_id` and `report: "full"` returns the same report whole, without another Play. It expires as an unread report does. Performance runs, video recordings and `capture.compare` are never shortened.

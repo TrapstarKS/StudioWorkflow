@@ -16,6 +16,9 @@ const MAX_INSTANCES: usize = 50_000;
 // Instances read looking for GUIs placed in the world.
 const MAX_WORLD: usize = 400_000;
 const MAX_WORLD_FRAMES: usize = 256;
+// Limit an incremental check and the work before throttling repeated video scans.
+const MAX_WORLD_CHECK: usize = 4096;
+const WORLD_WINDOW: Duration = Duration::from_millis(500);
 
 pub(super) struct Host<'a> {
     pub(super) device: &'a wgpu::Device,
@@ -69,6 +72,9 @@ pub(super) struct Frames {
 impl Frames {
     pub(super) fn append_ids(&self, missing: &mut serde_json::Value) {
         for slot in self.slots.values().filter(|slot| slot.capture == self.capture) {
+            if slot.lacking.overflow {
+                missing["tracking_limit"] = true.into();
+            }
             slot.status.append_ids(missing);
             slot.map_status.append_ids(missing);
         }
@@ -107,14 +113,15 @@ impl Frames {
         let textures_changed = settled[1] != self.settled[1];
         self.settled = settled;
         let made = [settled[0], kiu_render::layered::generation()];
-        let materials = scene::uses_2022_materials(&doc.dom);
+        let mut materials = None;
         let mut changed = false;
         let mut variants = None;
         let mut ready = false;
-        let mut sizes = Vec::new();
+        let mut sizes = [[0; 2]; MAX_FRAMES];
+        let mut used = 0;
         for (index, &(frame, size)) in listed.iter().enumerate() {
             // No CurrentCamera: Studio shows only the frame's background.
-            let Some((camera, light)) = view(doc, frame) else {
+            let Some(camera) = current_camera(doc, frame) else {
                 changed |= self.release(frame, painter, shown);
                 continue;
             };
@@ -124,7 +131,8 @@ impl Frames {
                 continue;
             }
             let size = clamp(size);
-            sizes.push(size);
+            sizes[used] = size;
+            used += 1;
             let key = (doc.serial, doc.version, size);
             if let Some(slot) = self.slots.get_mut(&frame)
                 && slot.key == key
@@ -146,6 +154,7 @@ impl Frames {
                     continue;
                 }
             }
+            let (camera, light) = view(doc, frame, camera);
             if !ready {
                 // The shared tables must hold their contents before a frame samples them.
                 main.ensure_ready(device, queue);
@@ -221,6 +230,7 @@ impl Frames {
             });
             // The maps of a material only a frame draws are asked for here. They land in the main
             // renderer, whose state then differs from the one this picture records.
+            let materials = *materials.get_or_insert_with(|| scene::uses_2022_materials(&doc.dom));
             let samples = if materials { assets::material_items(view, &items) } else { Vec::new() };
             let maps = scene::request_material_textures(textures, main, device, queue, &samples);
             main.load_studs(device, queue, &items);
@@ -250,7 +260,6 @@ impl Frames {
             shown.insert(frame, id);
             changed = true;
         }
-        // A frame the HUD stopped showing gives its texture back.
         let capture = self.capture;
         self.slots.retain(|frame, slot| {
             if slot.capture == capture {
@@ -262,7 +271,7 @@ impl Frames {
             false
         });
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.retain_targets(&sizes);
+            renderer.retain_targets(&sizes[..used]);
         }
         // The main scene's own item list must not drop the posed meshes only a frame draws.
         main.keep_skins(self.slots.values().flat_map(|slot| slot.meshes.iter().copied()));
@@ -286,24 +295,32 @@ impl Frames {
     }
 
     fn world_candidates(&mut self, doc: &Doc, video: bool) -> bool {
-        if let Some(last) = &self.world {
-            if last.serial == doc.serial && video && last.at.elapsed() < Duration::from_millis(500) {
+        let mut recent = None;
+        if let Some(last) = &mut self.world && last.serial == doc.serial {
+            let in_window = video && last.at.elapsed() < WORLD_WINDOW;
+            // Leave the log unread so the next still or expired window sees every deferred edit.
+            if in_window && (last.remaining.is_none() || last.checked >= MAX_WORLD_CHECK) {
                 return !last.frames.is_empty();
             }
             match self.tree.read(doc) {
                 TreeRead::Unchanged => return !last.frames.is_empty(),
-                // A leaf edit cannot add a world preview unless the leaf is a ViewportFrame.
-                TreeRead::Changes(edits) if last.complete && last.frames.is_empty()
-                    && edits.iter().all(|e| doc.children_of(e.r).is_empty() && !doc.is_a(e.r, "ViewportFrame")) =>
-                {
-                    return false;
+                TreeRead::Changes(edits) if last.reuse_after(doc, edits.iter().map(|edit| edit.r)) => {
+                    return !last.frames.is_empty();
                 }
                 _ => {}
+            }
+            if in_window {
+                recent = Some((last.at, last.checked));
             }
         } else {
             let _ = self.tree.read(doc);
         }
-        let next = world_frames(doc);
+        let mut next = world_frames(doc);
+        // Small scans share one window. A costly scan gets the full cooldown.
+        if let Some((at, checked)) = recent && next.remaining.is_some() && next.checked < MAX_WORLD_CHECK {
+            next.at = at;
+            next.checked += checked;
+        }
         let found = !next.frames.is_empty();
         self.world = Some(next);
         found
@@ -326,7 +343,7 @@ impl Frames {
             let point = projection.project_point3(at);
             if far || (at - camera.position).dot(camera.forward()) <= 0.1 || !point.is_finite()
                 || point.x.abs() > 1. || point.y.abs() > 1. || !displayed(doc, gui, frame)
-                || view(doc, frame).is_none() || !has_part(doc, frame)
+                || current_camera(doc, frame).is_none() || !has_part(doc, frame)
             {
                 continue;
             }
@@ -358,12 +375,12 @@ fn squared(doc: &Doc, r: Ref, name: &str, default: f32) -> [f32; 3] {
     rgb.map(|v| v * v)
 }
 
-/// The frame's camera and light, or None without a CurrentCamera.
-fn view(doc: &Doc, frame: Ref) -> Option<(Camera, GuiScene)> {
+fn current_camera(doc: &Doc, frame: Ref) -> Option<Ref> {
     let Some(Variant::Ref(camera)) = doc.get_prop(frame, "CurrentCamera") else { return None };
-    if camera.is_none() || !doc.is_a(camera, "Camera") {
-        return None;
-    }
+    (camera.is_some() && doc.is_a(camera, "Camera")).then_some(camera)
+}
+
+fn view(doc: &Doc, frame: Ref, camera: Ref) -> (Camera, GuiScene) {
     let (position, rotation) = scene::cframe_of(&doc.dom, camera, "CFrame").unwrap_or((Vec3::ZERO, glam::Mat3::IDENTITY));
     let fov = match doc.get_prop(camera, "FieldOfView") {
         Some(Variant::Float32(v)) if v.is_finite() => v,
@@ -373,14 +390,14 @@ fn view(doc: &Doc, frame: Ref) -> Option<(Camera, GuiScene)> {
         Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
         _ => Vec3::splat(-1.),
     };
-    Some((
+    (
         Camera::from_cframe(position, rotation, fov.clamp(1., 120.)),
         GuiScene {
             ambient: squared(doc, frame, "Ambient", 200. / 255.),
             light_color: squared(doc, frame, "LightColor", 140. / 255.),
             light_direction,
         },
-    ))
+    )
 }
 
 fn outside_frame(doc: &Doc, part: Ref, view: kiu_render::ViewportCull) -> bool {
@@ -389,19 +406,51 @@ fn outside_frame(doc: &Doc, part: Ref, view: kiu_render::ViewportCull) -> bool {
     size.length_squared() > 0.0 && !view.visible(at.extend(size.length() * 0.5).to_array())
 }
 
+// Keep one slice per unfinished branch. Last child first determines which instances fit the budget.
+struct Branches<'a, T> {
+    siblings: &'a [Ref],
+    parent: T,
+    pending: Vec<(&'a [Ref], T)>,
+}
+
+impl<'a, T: Copy> Branches<'a, T> {
+    fn new(siblings: &'a [Ref], parent: T) -> Self {
+        Self { siblings, parent, pending: Vec::new() }
+    }
+
+    fn pop(&mut self) -> Option<(Ref, T)> {
+        if self.siblings.is_empty() {
+            (self.siblings, self.parent) = self.pending.pop()?;
+        }
+        let (&r, rest) = self.siblings.split_last()?;
+        self.siblings = rest;
+        Some((r, self.parent))
+    }
+
+    fn descend(&mut self, children: &'a [Ref], parent: T) {
+        if !children.is_empty() {
+            if !self.siblings.is_empty() {
+                self.pending.push((self.siblings, self.parent));
+            }
+            self.siblings = children;
+            self.parent = parent;
+        }
+    }
+}
+
 /// Everything under `frame`, or None past the instance bound.
 fn build_under(
     doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut dyn scene::Assets, view: kiu_render::ViewportCull,
 ) -> Option<scene::SceneBuild> {
     let mut out = scene::SceneBuild::default();
-    let mut stack = doc.children_of(frame).to_vec();
+    let mut stack = Branches::new(doc.children_of(frame), ());
     let mut read = 0;
-    while let Some(r) = stack.pop() {
+    while let Some((r, _)) = stack.pop() {
         read += 1;
         if read > MAX_INSTANCES {
             return None;
         }
-        stack.extend_from_slice(doc.children_of(r));
+        stack.descend(doc.children_of(r), ());
         let loading = out.loading;
         scene::build_instance(&doc.dom, r, variants, assets, &mut out);
         if out.loading > loading && outside_frame(doc, r, view) {
@@ -415,33 +464,104 @@ fn build_under(
 struct WorldFrames {
     serial: u64,
     at: Instant,
-    complete: bool,
+    checked: usize,
+    roots: [Option<Ref>; 2],
+    // None for a truncated scan. Adding nodes could push a cached preview beyond MAX_WORLD.
+    remaining: Option<usize>,
     frames: Vec<(Ref, Ref)>,
 }
 
+fn world_roots(doc: &Doc) -> [Option<Ref>; 2] {
+    ["Workspace", "Players"].map(|name| doc.service(name))
+}
+
+impl WorldFrames {
+    fn reuse_after(&mut self, doc: &Doc, edits: impl Iterator<Item = Ref>) -> bool {
+        let Some(remaining) = self.remaining else { return false };
+        if self.roots != world_roots(doc) {
+            return false;
+        }
+        // A moved or newly attached branch can bring a preview anywhere in its subtree.
+        let mut read = 0;
+        let mut removed = false;
+        for root in edits {
+            let mut stack = Branches::new(std::slice::from_ref(&root), ());
+            while let Some((r, _)) = stack.pop() {
+                read += 1;
+                self.checked += 1;
+                if read > MAX_WORLD_CHECK || read > remaining {
+                    return false;
+                }
+                let Some(node) = doc.get(r) else {
+                    removed = true;
+                    continue;
+                };
+                if doc.is_a(r, "ViewportFrame") {
+                    return false;
+                }
+                stack.descend(node.children(), ());
+            }
+        }
+        // A destroyed ancestor may be the only edit logged for a removed preview.
+        if removed && self.frames.iter().any(|&(_, frame)| doc.get(frame).is_none()) {
+            return false;
+        }
+        self.remaining = Some(remaining - read);
+        true
+    }
+}
+
 fn world_frames(doc: &Doc) -> WorldFrames {
+    #[derive(Clone, Copy)]
+    enum Kind { Frame, Gui, Other }
+
     let mut found = Vec::new();
-    let mut stack: Vec<(Ref, Ref)> = ["Workspace", "Players"].iter().filter_map(|name| doc.service(name)).map(|r| (r, Ref::none())).collect();
+    let mut classes = HashMap::new();
+    let roots = world_roots(doc);
+    let services: Vec<_> = roots.into_iter().flatten().collect();
+    let mut stack = Branches::new(&services, Ref::none());
     let mut read = 0;
     while let Some((r, gui)) = stack.pop() {
         read += 1;
         if read > MAX_WORLD || found.len() >= MAX_WORLD_FRAMES {
             break;
         }
+        let Some(node) = doc.get(r) else { continue };
+        let children = node.children();
+        if gui.is_none() && children.is_empty() {
+            continue;
+        }
+        let kind = if let Some(&kind) = classes.get(&node.class) {
+            kind
+        } else {
+            let kind = if doc.is_a(r, "ViewportFrame") {
+                Kind::Frame
+            } else if doc.is_a(r, "BillboardGui") || doc.is_a(r, "SurfaceGui") {
+                Kind::Gui
+            } else {
+                Kind::Other
+            };
+            if classes.len() < 256 {
+                classes.insert(node.class, kind);
+            }
+            kind
+        };
         // A frame's own world holds no GUI of the place's.
-        if doc.is_a(r, "ViewportFrame") {
+        if matches!(kind, Kind::Frame) {
             if gui.is_some() {
                 found.push((gui, r));
             }
             continue;
         }
-        let gui = if gui.is_none() && (doc.is_a(r, "BillboardGui") || doc.is_a(r, "SurfaceGui")) { r } else { gui };
-        stack.extend(doc.children_of(r).iter().map(|&child| (child, gui)));
+        let gui = if gui.is_none() && matches!(kind, Kind::Gui) { r } else { gui };
+        stack.descend(children, gui);
     }
     WorldFrames {
         serial: doc.serial,
         at: Instant::now(),
-        complete: read <= MAX_WORLD && found.len() < MAX_WORLD_FRAMES,
+        checked: read,
+        roots,
+        remaining: if found.len() < MAX_WORLD_FRAMES { MAX_WORLD.checked_sub(read) } else { None },
         frames: found,
     }
 }
@@ -479,6 +599,8 @@ impl Placement {
         let mut mesh = egui::Mesh::with_texture(texture);
         // egui interpolates UVs in screen space. Subdivide only oblique surfaces.
         let n: u32 = if self.across.w.abs() + self.down.w.abs() > 0.001 { 8 } else { 1 };
+        mesh.vertices.reserve_exact(((n + 1) * (n + 1)) as usize);
+        mesh.indices.reserve_exact((6 * n * n) as usize);
         for y in 0..=n {
             for x in 0..=n {
                 let uv = egui::pos2(x as f32 / n as f32, y as f32 / n as f32);
@@ -636,9 +758,9 @@ fn displayed(doc: &Doc, gui: Ref, frame: Ref) -> bool {
 }
 
 fn has_part(doc: &Doc, frame: Ref) -> bool {
-    let mut stack = doc.children_of(frame).to_vec();
+    let mut stack = Branches::new(doc.children_of(frame), ());
     let mut read = 0;
-    while let Some(r) = stack.pop() {
+    while let Some((r, _)) = stack.pop() {
         read += 1;
         if read > 4096 {
             return false;
@@ -646,7 +768,7 @@ fn has_part(doc: &Doc, frame: Ref) -> bool {
         if doc.is_a(r, "BasePart") {
             return true;
         }
-        stack.extend_from_slice(doc.children_of(r));
+        stack.descend(doc.children_of(r), ());
     }
     false
 }
@@ -733,7 +855,7 @@ mod tests {
         let root = doc.root();
         let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui"), root);
         let (frame, _) = red_cube(&mut doc, gui);
-        let (camera, light) = view(&doc, frame).unwrap();
+        let (camera, light) = view(&doc, frame, current_camera(&doc, frame).unwrap());
         assert!(camera.position.distance(Vec3::new(0., 0., 8.)) < 1e-4);
         assert!(camera.forward().dot(Vec3::NEG_Z) > 0.999);
         // Studio's defaults: Ambient 200, LightColor 140, LightDirection (-1, -1, -1).
@@ -742,11 +864,11 @@ mod tests {
         assert_eq!(light.light_direction, Vec3::splat(-1.));
         doc.set_prop(frame, "Ambient", Some(Variant::Color3(rbx_types::Color3::new(0.5, 1., 0.))));
         doc.set_prop(frame, "LightDirection", Some(Variant::Vector3(rbx_types::Vector3::new(0., -1., 0.))));
-        let (_, light) = view(&doc, frame).unwrap();
+        let (_, light) = view(&doc, frame, current_camera(&doc, frame).unwrap());
         assert_eq!(light.ambient, [0.25, 1., 0.]);
         assert_eq!(light.light_direction, Vec3::NEG_Y);
         doc.set_prop(frame, "CurrentCamera", Some(Variant::Ref(Ref::none())));
-        assert!(view(&doc, frame).is_none());
+        assert!(current_camera(&doc, frame).is_none());
     }
 
     #[test]
@@ -772,7 +894,7 @@ mod tests {
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let root = doc.root();
         let (frame, part) = red_cube(&mut doc, root);
-        let (camera, _) = view(&doc, frame).unwrap();
+        let (camera, _) = view(&doc, frame, current_camera(&doc, frame).unwrap());
         let cull = kiu_render::ViewportCull::for_camera(&camera, [120, 120]);
         assert!(!outside_frame(&doc, part, cull));
         doc.set_prop(part, "CFrame", Some(cframe(1000., 0., 0.)));
@@ -789,7 +911,7 @@ mod tests {
         let nested = doc.create("Part", model);
         doc.set_prop(nested, "CFrame", Some(cframe(4., 0., 0.)));
         let variants = scene::Variants::collect(&doc.dom);
-        let (camera, _) = view(&doc, frame).unwrap();
+        let (camera, _) = view(&doc, frame, current_camera(&doc, frame).unwrap());
         let cull = kiu_render::ViewportCull::for_camera(&camera, [120, 120]);
         let build = build_under(&doc, frame, &variants, &mut NoAssets, cull).unwrap();
         assert_eq!(build.items.len(), 2);
@@ -819,15 +941,141 @@ mod tests {
         let preview = doc.create("ViewportFrame", gui);
         let mut frames = Frames::default();
         assert!(!frames.world_candidates(&doc, false));
-        let first = frames.world.as_ref().unwrap().at;
-        doc.create("Part", ws);
+        let first = frames.world.as_ref().unwrap().remaining.unwrap();
+        let part = doc.create("Part", ws);
         assert!(!frames.world_candidates(&doc, false));
-        assert_eq!(frames.world.as_ref().unwrap().at, first);
+        doc.set_parent(part, Ref::none());
+        assert!(!frames.world_candidates(&doc, false));
+        assert!(frames.world.as_ref().unwrap().remaining.unwrap() < first);
         doc.set_parent(folder, ws);
         assert!(frames.world_candidates(&doc, false));
         assert_eq!(frames.world.as_ref().unwrap().frames, [(gui, preview)]);
         doc.destroy(folder);
         assert!(!frames.world_candidates(&doc, false));
+    }
+
+    #[test]
+    fn consecutive_frames_ignore_unrelated_branches_and_follow_preview_moves() {
+        let (mut doc, gui, frame, camera) = world_cube("BillboardGui");
+        let ws = doc.service("Workspace").unwrap();
+        let host = doc.parent_of(gui);
+        let mut frames = Frames::default();
+        let size = [256, 256];
+        assert_eq!(frames.in_world(&doc, &camera, size, true), 0);
+        assert_eq!(frames.placed[0].frame, frame);
+        let first = frames.world.as_ref().unwrap().remaining.unwrap();
+        let extra = doc.create("Model", ws);
+        doc.create("Part", extra);
+        assert!(frames.world_candidates(&doc, true));
+        doc.set_parent(extra, Ref::none());
+        assert!(frames.world_candidates(&doc, true));
+        assert!(frames.world.as_ref().unwrap().remaining.unwrap() < first);
+        doc.set_parent(host, Ref::none());
+        assert_eq!(frames.in_world(&doc, &camera, size, true), 0);
+        assert!(!frames.has_world());
+        doc.set_parent(host, ws);
+        assert_eq!(frames.in_world(&doc, &camera, size, true), 0);
+        assert_eq!(frames.placed[0].frame, frame);
+        doc.destroy(host);
+        assert!(!frames.world_candidates(&doc, true));
+    }
+
+    #[test]
+    fn busy_video_scans_leave_edits_for_the_next_window_or_still() {
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let ws = doc.service("Workspace").unwrap();
+        let gui = doc.create("SurfaceGui", ws);
+        let mut frames = Frames::default();
+        assert!(!frames.world_candidates(&doc, true));
+
+        let preview = doc.create("ViewportFrame", gui);
+        let last = frames.world.as_mut().unwrap();
+        last.checked = MAX_WORLD_CHECK - 1;
+        let at = Instant::now();
+        last.at = at;
+        assert!(frames.world_candidates(&doc, true));
+        let last = frames.world.as_ref().unwrap();
+        assert_eq!(last.at, at);
+        assert!(last.checked >= MAX_WORLD_CHECK);
+        doc.destroy(preview);
+        assert!(frames.world_candidates(&doc, true));
+        frames.world.as_mut().unwrap().at = Instant::now() - WORLD_WINDOW;
+        assert!(!frames.world_candidates(&doc, true));
+
+        doc.create("ViewportFrame", gui);
+        let last = frames.world.as_mut().unwrap();
+        last.remaining = None;
+        last.at = Instant::now();
+        assert!(!frames.world_candidates(&doc, true));
+        assert!(frames.world_candidates(&doc, false));
+        frames.world.as_mut().unwrap().remaining = None;
+        let other = Doc::new(kiu_core::io::new_place(false));
+        assert!(!frames.world_candidates(&other, true));
+    }
+
+    #[test]
+    fn world_edits_rescan_when_the_previous_prefix_could_overflow() {
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let ws = doc.service("Workspace").unwrap();
+        let mut scan = world_frames(&doc);
+        let model = doc.create("Model", ws);
+        doc.create("Part", model);
+        scan.remaining = Some(1);
+        assert!(!scan.reuse_after(&doc, [model].into_iter()));
+        scan.remaining = None;
+        assert!(!scan.reuse_after(&doc, [model].into_iter()));
+    }
+
+    #[test]
+    fn a_moved_preview_keeps_the_same_order_and_gui_as_a_fresh_scan() {
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let ws = doc.service("Workspace").unwrap();
+        let first = doc.create("SurfaceGui", ws);
+        let unrelated = doc.create("Part", first);
+        let frame = doc.create("ViewportFrame", first);
+        doc.create("ViewportFrame", first);
+        let second = doc.create("BillboardGui", ws);
+        let mut frames = Frames::default();
+        assert!(frames.world_candidates(&doc, false));
+        doc.destroy(unrelated);
+        assert!(frames.world_candidates(&doc, false));
+        assert_eq!(frames.world.as_ref().unwrap().frames, world_frames(&doc).frames);
+        doc.set_parent(frame, second);
+        assert!(frames.world_candidates(&doc, false));
+        assert_eq!(frames.world.as_ref().unwrap().frames, world_frames(&doc).frames);
+        assert_eq!(frames.world.as_ref().unwrap().frames[0], (second, frame));
+    }
+
+    #[test]
+    fn world_scan_preserves_gui_scope_and_skips_a_previews_own_world() {
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let root = doc.root();
+        let ws = doc.service("Workspace").unwrap();
+        let players = doc.service("Players").unwrap_or_else(|| doc.create("Players", root));
+        let gui = doc.create("SurfaceGui", ws);
+        let first = doc.create("ViewportFrame", gui);
+        let nested = doc.create("BillboardGui", gui);
+        let second = doc.create("ViewportFrame", nested);
+        let internal = doc.create("SurfaceGui", second);
+        doc.create("ViewportFrame", internal);
+        doc.create("ViewportFrame", ws);
+        let other = doc.create("BillboardGui", players);
+        let third = doc.create("ViewportFrame", other);
+        let scan = world_frames(&doc);
+        assert!(scan.remaining.is_some());
+        assert_eq!(scan.frames, [(other, third), (gui, second), (gui, first)]);
+    }
+
+    #[test]
+    fn world_scan_caps_the_same_last_child_first_prefix() {
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let ws = doc.service("Workspace").unwrap();
+        let gui = doc.create("SurfaceGui", ws);
+        let frames: Vec<_> = (0..=MAX_WORLD_FRAMES).map(|_| doc.create("ViewportFrame", gui)).collect();
+        let scan = world_frames(&doc);
+        assert!(scan.remaining.is_none());
+        assert_eq!(scan.frames.len(), MAX_WORLD_FRAMES);
+        assert!(scan.frames.iter().copied().eq(frames[1..].iter().rev().map(|&r| (gui, r))));
     }
 
     #[test]
@@ -993,7 +1241,7 @@ mod tests {
             let view = gpu.world.render(generation.device(), generation.queue(), size, &camera, &gpu.params);
             let (_, read) = gpu.compose(doc, view, area, size, &[], &Shot::default(), until, Some(0.)).unwrap();
             let mut pixels = Vec::new();
-            gpu.read_pixels(read, &mut pixels, deadline).unwrap();
+            gpu.read_pixels(read, &mut pixels, |_| deadline).unwrap();
             pixels
         };
         let mut gpu = fresh();
@@ -1030,8 +1278,13 @@ mod tests {
         let shot = Shot { from: Some([12., 10., 12.]), at: Some([12., 10., 0.]), ..Default::default() };
         for (index, layer) in ["SurfaceGui", "BillboardGui"].into_iter().enumerate() {
             let (doc, _, _, _) = world_cube(layer);
-            session.capture(super::super::Source::Edit(&std::sync::Arc::new(doc)), &shot, 1, 0, None).unwrap();
+            session.capture(super::super::Source::Edit(&std::sync::Arc::new(doc)), &shot, 1, index as u32, None).unwrap();
             let info = session.shots.last().unwrap();
+            assert_eq!(info["complete"], super::super::complete(info));
+            let fields: Vec<_> = info.as_object().unwrap().keys().map(String::as_str)
+                .filter(|&field| matches!(field, "missing" | "ui_pending")).collect();
+            assert_eq!(fields, ["missing", "ui_pending"]);
+            assert!(info["missing"].is_object());
             assert_eq!(info["viewport_frames"], 1);
             assert_eq!(info["viewport_frames_not_rendered"], 0);
             let expected = root.0.join(format!("frame-{:03}.png", index + 1));
@@ -1055,7 +1308,6 @@ mod tests {
         }).unwrap();
     }
 
-    // Needs a GPU adapter: `cargo test -- --ignored the_red_cube_is_drawn`.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_red_cube_is_drawn_into_the_frame_s_texture() {
@@ -1096,8 +1348,12 @@ mod tests {
         assert!(draw(&mut frames, &doc, &mut shown));
         assert_eq!((frames.drawn, frames.not_rendered, frames.coming), (1, 0, 0));
         assert!(shown.contains_key(&frame));
-        // The same document draws nothing again.
         assert!(!draw(&mut frames, &doc, &mut shown));
+        frames.slots.get_mut(&frame).unwrap().lacking.overflow = true;
+        let mut missing = serde_json::json!({"meshes":0, "textures":0, "loading":0, "pending":0});
+        frames.append_ids(&mut missing);
+        assert_eq!(missing["tracking_limit"], true);
+        assert!(!super::super::compare::world_ready(&missing));
         let texture = &frames.slots[&frame].texture;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,

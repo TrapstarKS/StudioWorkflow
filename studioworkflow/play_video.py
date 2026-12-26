@@ -1,6 +1,7 @@
 """Encode selected capture steps after Play. FFmpeg only receives validated PNG bytes."""
 
 from dataclasses import dataclass
+from functools import cache
 import json
 import math
 import os
@@ -147,6 +148,14 @@ def _find(workspace, tool, sibling=None):
     return _locate(workspace, tool, sibling)[0]
 
 
+@cache
+def _windows_drive_api():
+    import ctypes
+    drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
+    drive_type.argtypes = (ctypes.c_wchar_p,)
+    return drive_type
+
+
 def _locate(workspace, tool, sibling=None):
     """(path, source, ignored). STUDIOWORKFLOW_FFMPEG, then the workspace's video.ffmpeg, then PATH. macOS apps
     start with a short PATH, so the package manager folders come after it there.
@@ -155,9 +164,7 @@ def _locate(workspace, tool, sibling=None):
     local and lie outside the workspace, so a project never selects a binary of its own."""
     name = tool + (".exe" if os.name == "nt" else "")
     if os.name == "nt":
-        import ctypes
-        drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
-        drive_type.argtypes = (ctypes.c_wchar_p,)
+        drive_type = _windows_drive_api()
     override = os.environ.get("STUDIOWORKFLOW_FFMPEG") if tool == "ffmpeg" else None
     source = "PATH" if override is None else "STUDIOWORKFLOW_FFMPEG"
     workspace = Path(workspace).absolute()
@@ -180,6 +187,9 @@ def _locate(workspace, tool, sibling=None):
         try:
             if not local(entry):
                 return None
+            if os.name != "nt":
+                # Skip the component-by-component POSIX resolve for missing PATH entries.
+                entry.lstat()
             path = entry.resolve(strict=True)
             if not local(path) or (named and path.name.lower() != name):
                 return None
@@ -202,13 +212,13 @@ def _locate(workspace, tool, sibling=None):
             if path is not None:
                 return path, "video.ffmpeg", False
             ignored = True
-    entries = [Path(entry) / name for entry in os.environ.get("PATH", "").split(os.pathsep)]
+    folders = os.environ.get("PATH", "").split(os.pathsep)
     if sys.platform == "darwin":
-        entries.extend(Path(folder) / name for folder in MAC_PACKAGE_FOLDERS)
+        folders.extend(MAC_PACKAGE_FOLDERS)
     if sibling is not None:
-        entries.insert(0, sibling.parent / name)
-    for entry in entries:
-        path = usable(entry, True)
+        folders.insert(0, sibling.parent)
+    for folder in folders:
+        path = usable(Path(folder) / name, True)
         if path is not None:
             return path, source, ignored
     return None, source, ignored
@@ -331,14 +341,15 @@ def _frames(visual, folder, video, job=None, *, metrics=None):
 
 def _blocks(files, size, directory_fd):
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", *size) + b"\x08\x06\0\0\0"
     for path, info in files:
         fd = os.open(path if directory_fd is None else path.name, flags, dir_fd=directory_fd)
         with os.fdopen(fd, "rb") as source:
             current = os.fstat(fd)
-            if not os.path.samestat(info, current) or current.st_size != info.st_size or current.st_nlink != 1:
+            if (not os.path.samestat(info, current) or current.st_size != info.st_size
+                    or current.st_mtime_ns != info.st_mtime_ns or current.st_nlink != 1):
                 raise ValueError("Frame changed")
-            header = source.read(29)
-            if header != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", *size) + b"\x08\x06\0\0\0":
+            if source.read(len(header)) != header:
                 raise ValueError("Unexpected PNG header")
             yield header
             remaining = info.st_size - len(header)
@@ -348,7 +359,9 @@ def _blocks(files, size, directory_fd):
                     raise ValueError("Incomplete PNG")
                 remaining -= len(block)
                 yield block
-            if source.read(1) or os.fstat(fd).st_mtime_ns != info.st_mtime_ns:
+            current = os.fstat(fd)
+            if (source.read(1) or current.st_size != info.st_size or current.st_nlink != 1
+                    or current.st_mtime_ns != info.st_mtime_ns):
                 raise ValueError("Frame changed")
 
 
@@ -407,7 +420,8 @@ def _probe_packets(text, size, count):
         raise ValueError("Unexpected MP4 stream")
     packets = []
     for packet in report["packets"]:
-        if not isinstance(packet["flags"], str) or set(packet["flags"]) & {"C", "D"}:
+        flags = packet["flags"]
+        if not isinstance(flags, str) or "C" in flags or "D" in flags:
             raise ValueError("Corrupt or discarded packet")
         packets.append(tuple(_uint(packet[key]) for key in ("dts", "pts", "duration", "size")))
     return stream["time_base"], packets, _uint(stream["duration_ts"])
@@ -445,9 +459,10 @@ def _inspect_packets(text, probe, video, size, file_bytes):
         raise ValueError("Invalid MP4 time base")
     from fractions import Fraction
     base = Fraction(clock)
+    frames_per_tick = base * video.fps
     end = used = 0
     for dts, pts, delta, length in packets:
-        if dts != pts or pts != end or not length or delta * base * video.fps != 1:
+        if dts != pts or pts != end or not length or delta * frames_per_tick.numerator != frames_per_tick.denominator:
             raise ValueError("MP4 packet cadence changed")
         end += delta
         used += length

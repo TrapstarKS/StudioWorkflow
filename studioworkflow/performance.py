@@ -19,6 +19,8 @@ from pathlib import Path
 
 DEFAULTS = {"top": 10, "samples": 8, "scripts": True, "memory": True, "physics": True}
 REFERENCE = re.compile(r"perf-[0-9a-f]{32}")
+METRIC_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_.-]{0,95}")
+OPAQUE = re.compile(r"[0-9a-f]{32}")
 DATABASE = "play-performance.sqlite3"
 APPLICATION_ID = 0x53575031  # SWP1
 TABLE = "CREATE TABLE refs (id TEXT PRIMARY KEY, created INTEGER, data BLOB)"
@@ -62,7 +64,9 @@ def _encode(value):
 
 
 def _key(value):
-    return hashlib.sha256(_encode(value)).hexdigest()[:32]
+    # The default JSON encoder is reusable and has the same encoding for a single string.
+    data = json.dumps(value).encode() if isinstance(value, str) else _encode(value)
+    return hashlib.sha256(data).hexdigest()[:32]
 
 
 def _stamp(info):
@@ -95,20 +99,21 @@ def _executable_digest(path, info, job):
                 return _DIGESTS[stamp]
     deadline = time.monotonic() + _HASH_SECONDS
     digest = hashlib.sha256()
-    with path.open("rb") as source:
+    with path.open("rb", buffering=0) as source:
         descriptor_stamp = _stamp(os.fstat(source.fileno()))
         if not _matches_descriptor(stamp, descriptor_stamp):
             return None
         remaining = info.st_size
+        block = memoryview(bytearray(min(remaining, 256 * 1024)))
         while remaining:
             job.raise_if_cancelled()
             if time.monotonic() >= deadline:
                 return None
-            block = source.read(min(remaining, 256 * 1024))
-            if not block:
+            size = source.readinto(block[:remaining])
+            if not size:
                 return None
-            remaining -= len(block)
-            digest.update(block)
+            remaining -= size
+            digest.update(block[:size])
         if _stamp(os.fstat(source.fileno())) != descriptor_stamp or time.monotonic() >= deadline:
             return None
     value = digest.hexdigest()
@@ -160,6 +165,11 @@ def _scenario(game, args, options):
         "local_scripts": False, "strict_apis": False, "replication": False,
     }
     scenario = {k: args[k] if args.get(k) is not None else v for k, v in defaults.items()}
+    if args.get("script_root"):
+        path = game.root / args["script_root"].replace("\\", "/")
+        scenario["script_root"] = os.path.normcase(os.path.abspath(path))
+    if args.get("create_folders"):
+        scenario["create_folders"] = True
     if "asset_auth" in args or "asset_account" in args:
         scenario["asset_auth"] = args.get("asset_auth", args.get("asset_account"))
     for name in ("seconds", "real_seconds", "speed"):
@@ -226,7 +236,7 @@ def _identifier(data):
 
 
 def _opaque(value):
-    return isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) is not None
+    return isinstance(value, str) and OPAQUE.fullmatch(value) is not None
 
 
 def _valid_pairs(items, *, scripts):
@@ -379,7 +389,7 @@ def _measurements(run, options):
             or not all(isinstance(name, str) and len(name) <= 96 for name in estimated)):
         raise RuntimeError("Invalid perf report")
     for name, number in metrics.items():
-        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,95}", name) or not _finite(number):
+        if not isinstance(name, str) or not METRIC_NAME.fullmatch(name) or not _finite(number):
             raise RuntimeError("Invalid perf metric")
     if "scripts_unavailable" in perf:
         cause = perf["scripts_unavailable"]
@@ -430,7 +440,8 @@ def _snapshot(run, options):
     if scripts is None:
         return None  # An unavailable profile cannot supply even an empty reference.
     perf = run["perf"]
-    values = {_key(name): [number, name in perf["estimated"]] for name, number in perf["metrics"].items()}
+    estimated = set(perf["estimated"])
+    values = {_key(name): [number, name in estimated] for name, number in perf["metrics"].items()}
     sites = {_key(item["site"]): [item["wall_ms"], item["calls"]] for item in scripts}
     return {"frames": perf["frames"], "metrics": values, "scripts": sites,
             "limits": _key(sorted(perf.get("not_measured", []))),
@@ -558,7 +569,7 @@ def _failure(run):
     if (run.get("ok") is not True or run.get("cancelled") or "error" in run or run.get("kicked")
             or run.get("failed_step") or run.get("steps_skipped")):
         return "run failed or incomplete"
-    if run.get("errors") or run.get("errors_more"):
+    if run.get("errors") or run.get("errors_more") or run.get("error_count") or run.get("errors_unsampled"):
         return "script errors"
     if "problems" in run:
         problems = run["problems"]
@@ -599,9 +610,12 @@ def finish(plan: Plan | None, job):
     unavailable = set()
     devices = {}
     for run in runs:
-        # A partial run must not hide a malformed report on another device.
-        item = _snapshot(run, plan.options)
         reason = reason or _failure(run) or _incomplete(plan, run)
+        if reason:
+            # Still reject malformed measurements on every device, even without a reference to save.
+            _measurements(run, plan.options)
+            continue
+        item = _snapshot(run, plan.options)
         if item is None:
             unavailable.add(run["perf"]["scripts_unavailable"])
             continue
