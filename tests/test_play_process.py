@@ -179,7 +179,9 @@ class PlayProcessTests(unittest.TestCase):
     def test_deadline_includes_startup_and_io_and_cleanup_has_its_own_limit(self):
         for background in (False, True):
             for stage in ("startup", "pipes", "wait"):
-                with self.subTest(background=background, stage=stage), mock.patch.object(play_process, "time") as clock:
+                with self.subTest(background=background, stage=stage), mock.patch.object(play_process, "time") as clock, \
+                        mock.patch.object(playtest, "time") as selection:
+                    selection.monotonic.return_value = 0
                     child = Child()
                     if stage == "startup":
                         ticks = iter([0])
