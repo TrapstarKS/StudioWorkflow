@@ -289,7 +289,7 @@ fn other_players(request: &Value, first: &Identity) -> Result<Vec<Identity>, Str
     }
     let local = |number: usize| Identity { name: format!("Player{number}"), user_id: -(number as i64), source: "default" };
     let help = format!("players is how many play (2 to {}) or who they are, the first included ([\"Builderman\", 156, null])", play::MAX_PLAYERS);
-    let others = match &request["players"] {
+    let others: Vec<Identity> = match &request["players"] {
         Value::Number(count) => match count.as_u64() {
             Some(count) if (1..=play::MAX_PLAYERS as u64).contains(&count) => (2..=count as usize).map(local).collect(),
             _ => return Err(format!("{help}, not {count}")),

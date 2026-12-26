@@ -37,7 +37,7 @@ PACKAGE_SOURCES = (
 )
 SDIST_GUIDES = (
     "CHANGELOG.md", "CONTRIBUTING.md", "docs/setup.md", "docs/prebuilt.md", "docs/workflow.md",
-    "docs/studio.md", "docs/mcp.md", "docs/play-test.md", "docs/api-diagnostics.md",
+    "docs/studio.md", "docs/mcp.md", "docs/play-test.md", "docs/play-control.md", "docs/mac.md", "docs/api-diagnostics.md",
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
     "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
     "docs/release-1.6.0.md", "docs/release-1.6.1.md", "docs/release-1.7.0.md", "docs/release-1.7.1.md", "docs/release-1.7.2.md",

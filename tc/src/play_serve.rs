@@ -1,5 +1,7 @@
 //! Separate serial protocols for guest and Studio workers. Neither can use player saves or game HTTP.
-use super::{Doc, Path, PathBuf, Value, api_diagnostics, asset_auth, engine, io, json, overlay, paths, play, simulated_id};
+use super::{Doc, Path, PathBuf, Value, api_diagnostics, asset_auth, io, json, overlay, paths, play, simulated_id};
+#[cfg(test)]
+use super::engine;
 use kiu_engine::assets::{AssetBudget, AssetKey, AssetKind, AssetRun, AssetScope, AssetSource, AssetStatus, AssetStores, Priority};
 use kiu_gui2d::measure::{FontBytes, FontError, FontSource, FontSourceGuard};
 use std::collections::{BTreeMap, HashSet};
