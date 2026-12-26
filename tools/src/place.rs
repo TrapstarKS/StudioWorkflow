@@ -1390,12 +1390,19 @@ mod tests {
         let file = saved(&dom, CompressionType::None);
         let block = blocks(&file).unwrap().into_iter().find(|block| &block.name == b"SSTR").unwrap();
         let end = block.at + block.stored;
-        let mut second = file[block.at - 16..end].to_vec();
+        // The writer can include an empty default and orders its strings by hash.
+        let count = u32::from_le_bytes(file[block.at + 4..block.at + 8].try_into().unwrap());
+        let mut second = b"SSTR".to_vec();
+        for word in [0u32, 29, 0, 0, 1] {
+            second.extend(word.to_le_bytes());
+        }
+        second.extend([0u8; 16]);
+        second.extend(1u32.to_le_bytes());
+        second.push(2);
         let with = |extra: &[u8]| [&file[..end], extra, &file[end..]].concat();
-        *second.last_mut().unwrap() = 2;
         let place = Place::open(with(&second)).unwrap();
-        assert_eq!(place.shared(0).unwrap().data(), &[1]);
-        assert_eq!(place.shared(1).unwrap().data(), &[2]);
+        assert!((0..count).any(|i| place.shared(i).unwrap().data() == [1]));
+        assert_eq!(place.shared(count).unwrap().data(), &[2]);
         second[16] = 1; // Unknown version in the second block.
         let broken = Place::open(with(&second)).unwrap();
         assert!(broken.value(broken.roots()[0], "Shared").is_none());
