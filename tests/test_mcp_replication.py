@@ -124,7 +124,7 @@ class IsolatedPlayTests(unittest.TestCase):
                 self.assertEqual(self.play(self.args), self.report)
         expected = replication.normalize(dict(original, file=str(self.file)))
         self.assertEqual(self.args, original)
-        self.assertEqual(self.start.call_args_list, [mock.call(expected)] * 2)
+        self.assertEqual(self.start.call_args_list, [mock.call(expected, workspace=self.game.root)] * 2)
         self.assertEqual(len(self.run.call_args_list), 2)
         for call in self.run.call_args_list:
             self.assertEqual(json.loads(call.args[1]), {"replication_v1": expected})
@@ -152,7 +152,7 @@ class IsolatedPlayTests(unittest.TestCase):
             started = self.play(args)
             self.assertEqual(args, dict(self.args, place="two/demo"))
             self.workspace.assert_called_once_with(other)
-            self.start.assert_called_once_with(expected)
+            self.start.assert_called_once_with(expected, workspace=other)
             run_id = started["run_id"]
             self.assertEqual(mcp.PLAYS[run_id].root, other)
             with self.assertRaisesRegex(mcp.ToolError, "project/alias"):

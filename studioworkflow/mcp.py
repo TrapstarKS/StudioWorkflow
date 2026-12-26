@@ -6039,29 +6039,20 @@ TOOLS = {
                                   "place back. read_only=true runs on the observer's scratch copy "
                                   "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
                   {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
-    "play_test": (tool_play_test, 'Headless Play without Studio. WORLD: file (local place), source="saved" (last '
-                                  'saved to Roblox, works while Studio has the place open), "last" (last live export) '
-                                  "or live (default, needs connect). Isolated: local DataStores, HTTP off unless "
-                                  "allow_http, never saves or publishes. WITHOUT STEPS it plays seconds at real "
-                                  "speed; probe (Luau) starts with it and its return ENDS the run. WITH STEPS (or "
-                                  "mode, watch, until, device, players, perf) it acts as the player, faster than real "
-                                  "time, up to the first step that fails, then runs probe. One action per step: "
-                                  '{"click": button text/name/path} {"click_3d": Workspace path} {"prompt": '
-                                  'ActionText/name} {"fire": remote, "args": [..]} {"key": "E", "hold": s} {"action": '
-                                  'bound action} {"text": "..", "into": TextBox} {"wait": s | Luau condition} {"run": '
-                                  'Luau} {"layout": true} {"capture": ..}. Options: times, every (s), expect (Luau '
-                                  "condition), timeout (default 5 s, waited in full for a missing target), on, "
-                                  "optional, as. Luau sees player, gui, character, and p1..pN with players. PICTURES: "
-                                  '{"capture":true} or {"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to '
-                                  "100 a run, with one player and no allow_http, profile or seeds. "
-                                  '{"capture":{"video":true,"fps":60,"duration":21.6}} gives an MP4, up to 1800 '
-                                  "frames and 30 s a run. Private assets need asset_auth. replication: server and "
-                                  "client worlds of a disposable local fixture, with file and steps. After wait s it "
-                                  "answers running + run_id: call again with it, or with cancel=true. ANSWER: ok "
-                                  "(false when a step failed or the game kicked a player: kicked), steps (why), "
-                                  "watch, errors, assets_failed, http_off, engine_gaps, not_covered (what still needs "
-                                  "Studio). steps_ok tells a failed step from render_incomplete. help topic=play_test "
-                                  "has the rest: video, assets, replication, report.",
+    "play_test": (tool_play_test, 'Headless Play from file, source="saved", "last" (last export) or live '
+                                  '(default, needs connect). Local DataStores, HTTP off unless allow_http, never '
+                                  'saves or publishes. validate_only checks inputs offline. A plain run ends when '
+                                  'probe returns or seconds expire. Scripted Play runs probe after steps. Use one '
+                                  'action per step, e.g. {"click":"Buy"}, {"wait":1}, {"run":"return player.Name"} '
+                                  'or {"capture":true}. Options include times, every, expect, timeout (default 5 s), '
+                                  'on and optional. Steps stop at the first required failure. Luau sees player, '
+                                  'gui, character and p1..pN with players. For MP4 use '
+                                  '{"capture":{"video":true,"fps":60,"duration":21.6}}. Limits per run include '
+                                  '100 PNG captures, 1800 frames and 30 seconds of video. Captures require '
+                                  'one player and no allow_http, profile or seeds. Private assets need asset_auth. '
+                                  'Use replication with a disposable local file and steps. If running, poll with '
+                                  'run_id or add cancel=true. Check steps_ok, render_incomplete and errors. '
+                                  'See help topic=play_test for actions, video, assets and reports.',
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
                    "validate_only": {**B, "description": "Offline structural check"},
                    "worker": {**S, "enum": ["auto", "dedicated"]},

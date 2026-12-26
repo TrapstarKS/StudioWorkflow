@@ -433,6 +433,7 @@ class BackgroundPlayToolTest(unittest.TestCase):
             started = mcp.tool_play_test(self.game, {"seconds": 3, "wait": 0})
             self.assertEqual((started["running"], list(mcp.PLAYS)), (True, [started["run_id"]]))
             self.assertIn(f'run_id="{started["run_id"]}"', started["note"])
+            self.assertTrue(held.started.wait(5), "Play never entered the worker")
             self.assertEqual(len(list(self.folder.iterdir())), 1, "the place is there while the run plays it")
             self.assertTrue(mcp.tool_play_test(self.game, {"run_id": started["run_id"], "wait": 0.05})["running"])
             held.release.set()
