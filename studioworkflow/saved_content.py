@@ -165,14 +165,17 @@ def validate_targets(targets):
     return encoded
 
 
-def _segment(token):
+def _segment(token, *, inventory=False):
+    if inventory and token == "%00":
+        return ""
     name = unquote(token, errors="strict")
     encoded = "".join(chr(b) if b in b" _-" or chr(b).isascii() and chr(b).isalnum() else f"%{b:02X}"
                       for b in name.encode())
     encoded = encoded.rstrip(" ") + "%20" * (len(encoded) - len(encoded.rstrip(" ")))
     if encoded.lower() in config.RESERVED_NAMES:
         encoded = f"%{ord(encoded[0]):02X}" + encoded[1:]
-    if not name or encoded != token or name != name.strip() or any(ord(c) < 32 or c == "." for c in name):
+    if (not name or encoded != token
+            or not inventory and (name != name.strip() or any(ord(c) < 32 or c == "." for c in name))):
         raise ValueError("Use canonical Files paths without ambiguous siblings, dotted or empty instance names")
     return name
 
@@ -298,9 +301,14 @@ def _inspect_version(file, scripts, rows, targets, results):
     binary = rbxl.query_binary()
     deadline = time.monotonic() + rbxl.REQUEST_SECONDS
     stamp = play_inputs._stamp(play_inputs._inspect(file, False, "Saved copy"))
-    with contextlib.closing(rbxl.Server(binary, rbxl.identity_of(binary), reply_limit=256 * 1024)) as reader:
+    try:
+        reader = rbxl.Server(binary, rbxl.identity_of(binary), reply_limit=256 * 1024)
+    except OSError as error:
+        raise RuntimeError(f"Could not start rbx_query --serve ({type(error).__name__}). "
+                           f"{rbxl.query_detail(binary)}") from None
+    with contextlib.closing(reader):
         if not reader.ready():
-            raise RuntimeError("Saved content verification requires rbx_query with --serve support")
+            raise RuntimeError(f"rbx_query --serve {reader.startup_error}. {rbxl.query_detail(binary)}")
         prefixes = {}
         budget = 1024
 

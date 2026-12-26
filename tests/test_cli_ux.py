@@ -57,6 +57,35 @@ def check(result, name):
 
 
 class DoctorTest(WorkspaceCase):
+    def test_ready_place_does_not_hide_a_legacy_observer(self):
+        workspace, _ = installation.configure(self.root, {"main": {"place_id": 5}, "other": {"place_id": 6}},
+                                               port=unused_port(), plugins_dir=self.base / "plugins")
+        places = {"main": {"state": "ready"}, "other": {"state": "offline"}}
+        health = {"status": places, "code": {"fingerprint": code_fingerprint()}}
+        record = workspace.state / "tc-other.json"
+        with mock.patch.object(diagnostics, "probe_health", return_value=(health, 3.0, None)):
+            self.assertFalse(any(c["name"] == "observer" for c in diagnostics.doctor(self.root)["checks"]))
+            original = b'{"alias":"other","place_id":6,"state":"stopped","pid":17}'
+            record.write_bytes(original)
+            result = diagnostics.doctor(self.root)
+        self.assertTrue(check(result, "studio")["ok"])
+        self.assertFalse(result["ok"])
+        invalid = check(result, "observer")
+        self.assertEqual((invalid["place"], invalid["code"]), ("other", "observer_record_invalid"))
+        self.assertIn("recover-observer --place other", invalid["fix"])
+        self.assertEqual(record.read_bytes(), original)
+
+    def test_doctor_reports_the_stale_reader_selected_by_this_python(self):
+        self.configure()
+        row = {"available": True, "stale": True, "source": "cargo", "reason": "older_release",
+               "path": "tc/target/release/rbx_query", "python": sys.executable, "action": "Use the venv"}
+        with mock.patch("studioworkflow.binaries.query_status", return_value=row):
+            result = diagnostics.doctor(self.root)
+        reader = check(result, "rbx_query")
+        self.assertFalse(reader["ok"])
+        self.assertEqual(reader["binary"], row)
+        self.assertEqual(reader["fix"], row["action"])
+
     def test_missing_workspace_says_how_to_create_it(self):
         result = diagnostics.doctor(self.base)
         configuration = check(result, "configuration")

@@ -91,6 +91,26 @@ struct Directory {
 
 enum Mode { Read, Marker, Lock, Create }
 
+impl Directory {
+    fn open(&self, path: &Path, mode: Mode) -> Checked<File> {
+        self.open_sized(path, mode).map(|(file, _)| file)
+    }
+
+    fn slot(&self, tier: usize, number: usize) -> PathBuf {
+        self.path.join(format!("{tier}-{number:04x}.bin"))
+    }
+}
+
+fn slot_id(name: &std::ffi::OsStr) -> Option<(usize, usize)> {
+    let (tier, number) = name.to_str()?.strip_suffix(".bin")?.split_once('-')?;
+    if tier.len() != 1 || number.len() != 4 || !number.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let tier = tier.parse::<usize>().ok()?;
+    let number = usize::from_str_radix(number, 16).ok()?;
+    (number < TIERS.get(tier)?.1).then_some((tier, number))
+}
+
 #[cfg(windows)]
 impl Directory {
     fn pin(path: PathBuf) -> Checked<Self> {
@@ -112,7 +132,7 @@ impl Directory {
         Ok(Self { path, _handles: handles })
     }
 
-    fn open(&self, path: &Path, mode: Mode) -> Checked<File> {
+    fn open_sized(&self, path: &Path, mode: Mode) -> Checked<(File, u64)> {
         use std::os::windows::fs::OpenOptionsExt;
         let mut options = File::options();
         match mode {
@@ -126,7 +146,7 @@ impl Directory {
         if redirected(&meta) || !meta.is_file() {
             return Err(UNSAFE);
         }
-        Ok(file)
+        Ok((file, meta.len()))
     }
 
     fn remove(&self, path: &Path) -> std::io::Result<()> { fs::remove_file(path) }
@@ -161,7 +181,7 @@ impl Directory {
         Ok(std::ffi::CString::new(path.file_name().ok_or(ErrorKind::InvalidInput)?.as_bytes())?)
     }
 
-    fn open(&self, path: &Path, mode: Mode) -> Checked<File> {
+    fn open_sized(&self, path: &Path, mode: Mode) -> Checked<(File, u64)> {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::MetadataExt;
         let name = Self::name(path).map_err(|_| UNSAFE)?;
@@ -181,7 +201,7 @@ impl Directory {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(UNSAFE);
         }
-        Ok(file)
+        Ok((file, meta.len()))
     }
 
     fn remove(&self, path: &Path) -> std::io::Result<()> {
@@ -367,31 +387,25 @@ impl Cache {
         let mut stored = Vec::new();
         let mut total = 0u64;
         for entry in entries.take(65_536).flatten() {
-            let path = entry.path();
-            let Some(slot) = path.file_stem().and_then(|name| name.to_str()).and_then(|name| name.split_once('-')) else { continue };
-            let Ok(tier) = slot.0.parse::<usize>() else { continue };
-            let Ok(number) = usize::from_str_radix(slot.1, 16) else { continue };
-            if !TIERS.get(tier).is_some_and(|&(_, count)| number < count)
-                || entry.file_name().as_os_str() != std::ffi::OsStr::new(&format!("{tier}-{number:04x}.bin"))
-            {
-                continue;
-            }
+            let Some((tier, number)) = slot_id(&entry.file_name()) else { continue };
             let Ok(meta) = entry.metadata() else { continue };
             if !meta.is_file() || redirected(&meta) {
                 continue;
             }
             total = total.saturating_add(meta.len());
-            stored.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), number, path));
+            // For equal slot numbers the single-digit tier gives the same order as the full path.
+            stored.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), number, tier));
         }
         if total <= self.limit {
             return 0;
         }
-        stored.sort();
+        stored.sort_unstable();
         let mut removed = 0;
-        for (modified, size, number, path) in stored {
+        for (modified, size, number, tier) in stored {
             if total <= self.limit {
                 break;
             }
+            let path = dir.slot(tier, number);
             // The lock of the slot's key, as `content` takes it.
             let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", number % LOCKS)), Instant::now(), Duration::ZERO);
             if matches!(guard, Ok(Some(_))) && regular(&path) == Ok(true)
@@ -427,7 +441,7 @@ impl Cache {
         let key = self.key(id, kind, content);
         let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
         let mut slots = [None; TIERS.len()];
-        let slot = |dir: &Directory, tier: usize, number: usize| dir.path.join(format!("{tier}-{number:04x}.bin"));
+        let mut previous = Vec::new();
         // The low eight bits select the same lock for every colliding slot in all tiers.
         let guard = if let Some(dir) = &self.dir {
             if !direct_directory(&dir.path) {
@@ -438,8 +452,8 @@ impl Cache {
             if guard.is_some() {
                 let hint = held(&self.known).get(key.as_bytes()).copied();
                 if let Some((tier, number)) = hint {
-                    let path = slot(dir, tier, number);
-                    if regular(&path)? && let Entry::Hit(bytes) = read(dir, &path, key, TIERS[tier].0)?
+                    let path = dir.slot(tier, number);
+                    if regular(&path)? && let Entry::Hit(bytes) = read(dir, &path, key, TIERS[tier].0, Policy::Use)?
                         && kind.accepts(&bytes)
                     {
                         return Ok((bytes, true));
@@ -453,18 +467,19 @@ impl Cache {
                             continue;
                         }
                         let number = (index + offset * LOCKS) % count;
-                        let path = slot(dir, tier, number);
+                        let path = dir.slot(tier, number);
                         if !regular(&path)? {
                             slots[tier].get_or_insert(number);
                             continue;
                         }
-                        match read(dir, &path, key, limit)? {
-                            Entry::Hit(bytes) if self.policy != Policy::Refresh && kind.accepts(&bytes) => {
+                        match read(dir, &path, key, limit, self.policy)? {
+                            Entry::Hit(bytes) if kind.accepts(&bytes) => {
                                 self.remember(key, tier, number);
                                 return Ok((bytes, true));
                             }
+                            Entry::MatchingHeader => previous.push((tier, number)),
                             Entry::Other => continue,
-                            _ => slots[tier] = Some(number),
+                            Entry::Replace | Entry::Hit(_) => slots[tier] = Some(number),
                         }
                     }
                 }
@@ -494,9 +509,20 @@ impl Cache {
         }
         if guard.is_some() && let Some(dir) = &self.dir {
             let tier = TIERS.iter().position(|&(limit, _)| bytes.len() <= limit).ok_or(INVALID)?;
-            let number = slots[tier].unwrap_or(index % TIERS[tier].1);
-            publish(dir, &slot(dir, tier, number), key, &bytes)?;
+            let number = previous.iter().find_map(|&(old, n)| (old == tier).then_some(n))
+                .or(slots[tier]).unwrap_or(index % TIERS[tier].1);
+            publish(dir, &dir.slot(tier, number), key, &bytes)?;
             self.wrote.store(true, Ordering::Relaxed);
+            // A refresh can change size tiers. Retire old copies under the same lock, only after publication.
+            for (old, n) in previous {
+                if (old, n) == (tier, number) {
+                    continue;
+                }
+                let path = dir.slot(old, n);
+                if regular(&path)? && matches!(read(dir, &path, key, TIERS[old].0, Policy::Refresh)?, Entry::MatchingHeader) {
+                    dir.remove(&path).map_err(|_| IO)?;
+                }
+            }
             self.remember(key, tier, number);
         }
         Ok((bytes, false))
@@ -571,23 +597,34 @@ fn denial(dir: &Directory, path: &Path) -> bool {
 
 enum Entry {
     Other,
-    Damaged,
+    Replace,
+    MatchingHeader,
     Hit(Vec<u8>),
 }
 
-fn read(dir: &Directory, path: &Path, key: blake3::Hash, limit: usize) -> Checked<Entry> {
-    let mut file = dir.open(path, Mode::Read)?;
+fn read(dir: &Directory, path: &Path, key: blake3::Hash, limit: usize, policy: Policy) -> Checked<Entry> {
+    let (file, size) = dir.open_sized(path, Mode::Read)?;
+    read_entry(file, size, key, limit, policy)
+}
+
+fn read_entry(mut file: impl Read, size: u64, key: blake3::Hash, limit: usize, policy: Policy) -> Checked<Entry> {
     let mut header = [0u8; 64];
     if file.read_exact(&mut header).is_err() {
-        return Ok(Entry::Damaged);
+        return Ok(Entry::Replace);
     }
     if header[..32] != key.as_bytes()[..] {
         return Ok(Entry::Other);
     }
-    let mut bytes = Vec::new();
+    // Refresh needs the old key to distinguish a collision, but discards the old payload.
+    if policy == Policy::Refresh {
+        return Ok(Entry::MatchingHeader);
+    }
+    // The size from the checked handle only guides allocation. Always probe for excess bytes.
+    let expected = size.saturating_sub(header.len() as u64).min(limit as u64) as usize;
+    let mut bytes = Vec::with_capacity(expected + 1);
     file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| IO)?;
     if bytes.len() > limit || header[32..] != blake3::hash(&bytes).as_bytes()[..] {
-        return Ok(Entry::Damaged);
+        return Ok(Entry::Replace);
     }
     Ok(Entry::Hit(bytes))
 }
@@ -602,9 +639,10 @@ fn publish(dir: &Directory, path: &Path, key: blake3::Hash, bytes: &[u8]) -> Che
         dir.remove(&tmp).map_err(|_| IO)?;
     }
     let mut file = dir.open(&tmp, Mode::Create)?;
-    let written = file.write_all(key.as_bytes())
-        .and_then(|_| file.write_all(blake3::hash(bytes).as_bytes()))
-        .and_then(|_| file.write_all(bytes));
+    let mut header = [0u8; 64];
+    header[..32].copy_from_slice(key.as_bytes());
+    header[32..].copy_from_slice(blake3::hash(bytes).as_bytes());
+    let written = file.write_all(&header).and_then(|_| file.write_all(bytes));
     drop(file);
     if written.and_then(|_| dir.replace(&tmp, path)).is_err() {
         let _ = dir.remove(&tmp);
@@ -627,6 +665,37 @@ mod tests {
         fs::create_dir(root.join(".studio-workflow")).unwrap();
         let cache = Cache::new(&root.join("local.rbxl"), 11, None).unwrap();
         (root, cache)
+    }
+
+    fn entry_bytes(key: blake3::Hash) -> Vec<u8> {
+        [key.as_bytes().as_slice(), blake3::hash(DATA).as_bytes().as_slice(), DATA].concat()
+    }
+
+    #[test]
+    fn refresh_probes_only_the_header_and_respects_collisions() {
+        let key = blake3::hash(b"first");
+        let entry = entry_bytes(key);
+        for candidate in [key, blake3::hash(b"other")] {
+            let mut reader = entry.as_slice();
+            let result = read_entry(&mut reader, entry.len() as u64, candidate, DATA.len(), Policy::Refresh).unwrap();
+            assert!(matches!((candidate == key, result), (true, Entry::MatchingHeader) | (false, Entry::Other)));
+            assert_eq!(reader, DATA);
+        }
+    }
+
+    #[test]
+    fn a_changed_size_never_hides_bytes_or_relaxes_the_read_limit() {
+        let key = blake3::hash(b"asset");
+        let mut entry = entry_bytes(key);
+        for size in [0, u64::MAX] {
+            let result = read_entry(entry.as_slice(), size, key, DATA.len(), Policy::Use).unwrap();
+            assert!(matches!(result, Entry::Hit(bytes) if bytes == DATA));
+        }
+        let size = entry.len() as u64;
+        entry.extend_from_slice(b"extra");
+        let mut reader = entry.as_slice();
+        assert!(matches!(read_entry(&mut reader, size, key, DATA.len(), Policy::Use), Ok(Entry::Replace)));
+        assert_eq!(reader, b"xtra");
     }
 
     #[test]
@@ -939,6 +1008,21 @@ mod tests {
     }
 
     #[test]
+    fn trimming_accepts_only_exact_slot_names_within_their_tier() {
+        use std::ffi::OsStr;
+        for (tier, &(_, count)) in TIERS.iter().enumerate() {
+            for number in [0, count - 1, count] {
+                let name = format!("{tier}-{number:04x}.bin");
+                assert_eq!(slot_id(OsStr::new(&name)), (number < count).then_some((tier, number)));
+            }
+        }
+        for name in ["0-000A.bin", "00-000a.bin", "0-00a.bin", "0-+00a.bin", "0-000a.tmp", "0-000a.bin.bin",
+                     "6-0000.bin", "0-0000.BIN", "0-0000.bin ", "http.pause", "01.lock"] {
+            assert_eq!(slot_id(OsStr::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
     fn only_recorded_http_401_and_403_refusals_are_forgotten() {
         let root = crate::scratch().unwrap();
         #[cfg(unix)]
@@ -993,6 +1077,60 @@ mod tests {
         assert_eq!(fetched(&off, DATA), (DATA.to_vec(), false));
         drop(off);
         assert_eq!(fetched(&Cache::new(&file, 11, None).unwrap(), DATA), (OTHER.to_vec(), true));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refresh_across_size_tiers_updates_new_readers_and_existing_hints() {
+        let (root, reader) = fixture();
+        let file = root.join("local.rbxl");
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut large = DATA.to_vec();
+        large.resize(TIERS[0].0 + 1, 0);
+        assert!(!reader.content(1, Kind::Sound, "a", until, || Ok(DATA.to_vec())).unwrap().1);
+        for bytes in [large.as_slice(), DATA] {
+            let fresh = Cache::new(&file, 11, None).unwrap().with(Policy::Refresh);
+            assert_eq!(fresh.content(1, Kind::Sound, "a", until, || Ok(bytes.to_vec())), Ok((bytes.to_vec(), false)));
+            let other = Cache::new(&file, 11, None).unwrap();
+            for cache in [&reader, &other, &fresh] {
+                assert_eq!(cache.content(1, Kind::Sound, "a", until, || unreachable!()), Ok((bytes.to_vec(), true)));
+            }
+        }
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refresh_only_retires_matching_copies_after_a_successful_publication() {
+        let (root, cache) = fixture();
+        let fresh = cache.with(Policy::Refresh);
+        let dir = fresh.dir.as_ref().unwrap();
+        let key = fresh.key(1, Kind::Sound, "a");
+        let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
+        let slot = |n: usize| dir.slot(0, (index + n * LOCKS) % TIERS[0].1);
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut large = DATA.to_vec();
+        large.resize(TIERS[0].0 + 1, 0);
+        for n in 0..3 {
+            publish(dir, &slot(n), key, DATA).unwrap();
+        }
+        fs::write(slot(3), b"short").unwrap();
+        let tmp = dir.slot(1, index % TIERS[1].1).with_extension("tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert_eq!(fresh.content(1, Kind::Sound, "a", until, || Ok(large.clone())), Err(UNSAFE));
+        for n in 0..3 {
+            assert_eq!(fs::read(slot(n)).unwrap(), entry_bytes(key));
+        }
+        fs::remove_dir(tmp).unwrap();
+        let other = fresh.key(2, Kind::Sound, "a");
+        assert_eq!(fresh.content(1, Kind::Sound, "a", until, || {
+            publish(dir, &slot(2), other, DATA)?;
+            Ok(large.clone())
+        }), Ok((large, false)));
+        assert!(!slot(0).exists() && !slot(1).exists());
+        assert_eq!(fs::read(slot(2)).unwrap(), entry_bytes(other));
+        assert_eq!(fs::read(slot(3)).unwrap(), b"short");
+        drop(fresh);
         fs::remove_dir_all(root).unwrap();
     }
 

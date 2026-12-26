@@ -36,7 +36,7 @@ For several games, the experimental [shared Rust service](docs/setup.md#shared-b
 
 Both setup scripts look for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Require verified SHA-256 pins for the ZIP and all four executables. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. See [installation and repair](docs/setup.md#native-tools).
 
-[1.8.5](docs/release-1.8.5.md) has native tools for Windows x64 and Linux x64, and experimental ones for Apple Silicon. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
+[1.8.6](docs/release-1.8.6.md) has native tools for Windows x64 and Linux x64, and experimental ones for Apple Silicon. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Coordinate any MCP reload after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
@@ -192,6 +192,12 @@ Only consider a direct project edit if Studio explicitly offers Edit and the too
 
 ### Local Play first
 
+Use `validate_only: true` to check the request structure before starting a Play. To group several cases offline, use `studioworkflow play-plan PLAN.json`. Only eligible local checks run with `--run`. For a busy machine, [limit concurrent Plays](docs/play-control.md) across CLI and MCP and set `queue_wait` in seconds on requests that can wait.
+
+Capture reports include `quality`. Add `sheet: true` for an HTML contact sheet. Use `save_report: true` to retain a summary, then pass its `report_id` as `baseline` for the same scenario. Recurring errors still count toward the verdict.
+
+For a short example use MCP `help` with `{"topic":"play_test","compact":true}`. Scripted Play reports [phase timings and process reuse](docs/play-test.md#where-play-spends-time). Use `every: 0` on a synchronous read when the next step needs no game time to pass.
+
 For a [render-free check](docs/play-test.md#check-a-local-file), run `studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --report verdict`. In MCP use `{"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}`. Check `reused` and add `force: true` when a fresh execution matters.
 
 Start with a small trusted fixture in the game folder. Call the `play_test` MCP tool with `{"file":"sample.rbxl","seconds":3}`. No observer, GPU or persistent save is needed. For local edits, hold the files before editing. On a shared mirror, [select only your scripts](docs/recording.md#overlay-selected-scripts), for example `"place":"lobby","local_scripts":["ReplicatedStorage/Inventory.luau"]`. Check which scripts actually overlaid. Omitting both `file` and `source` selects live Team Create.
@@ -218,6 +224,8 @@ If a device reports [`scripts_unavailable`](docs/performance.md#script-data-that
 
 [Visual steps](docs/play-test.md#viewport-captures) reuse the same `play_test` process throughout a run. Only a capture initializes the GPU. No window or desktop input is involved.
 
+To ask several questions about one local file, use [`studioworkflow rbxl-batch --file sample.rbxl plan.json`](docs/mcp.md#read-one-file-several-times). Up to 64 read requests share a reader, including read-only Luau scripts. This works outside a game folder.
+
 In Play, the HUD can draw a [3D preview](docs/play-test.md#3d-previews) inside a `ViewportFrame` with a valid `CurrentCamera`. Simple `AlwaysOnTop` previews in `BillboardGui` and `SurfaceGui` can also draw within [these limits](docs/play-test.md#3d-previews). Even with `visual.first_frame_complete: true`, check `viewport_frames` and `viewport_frames_not_rendered` for each capture. The first-frame flag measures asset readiness.
 
 For a saved copy with restricted content, [inspect the stored references](docs/mcp.md#inspect-an-asset-reference) offline. Both MCP `rbxl_query` and CLI `rbxl` can [page text and decode attributes](docs/mcp.md#read-long-text-and-attributes) with `get`. With authorization, use `seed_assets` with `{"file":"sample.rbxl","asset_auth":"studio"}` to prepare supported assets without running scripts. `asset_account` is an alias of `asset_auth`. Use one spelling. Check the [preparation report](docs/recording.md#investigate-missing-content) for partial access and request permission explicitly again on the recording. PNG capture needs no video encoder.
@@ -240,7 +248,7 @@ Inspect the full report at `log` for each `visual.captures[].path`. A large shor
 
 For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.5 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.6 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 
@@ -262,6 +270,8 @@ Logs are in `GAME_FOLDER/.studio-workflow/` (`serve.log`, `supervisor.log`, `lau
 
 ### Team Create observer errors
 
+`doctor` checks each place for broken observer records and identifies the saved-place reader selected by this Python. For a stopped observer from an older installation, preview [legacy recovery](docs/setup.md#recover-a-stopped-legacy-observer) with `studioworkflow recover-observer --place ALIAS`. Keep the original status file in place.
+
 The observer connects directly to the local bridge on `127.0.0.1`, bypassing proxy settings.
 
 The [Team Create observer](docs/mcp.md#team-create-observer) reports `bridge_error`, its last failed exchange with the bridge. The Studio plugin has no such field. The MCP tools `status` and `connect` show it under `observer`, and the observer records it in `.studio-workflow/tc-ALIAS.json`. CLI `status` omits `bridge_error`. The next successful exchange clears it.
@@ -274,6 +284,8 @@ With `bridge_error`, a verified live observer advertising `offline_reads: true` 
 If the observer has an invalid session lease, resolve it with the other sessions before reconnecting. After a `bridge_error`, wait for a fresh, complete Edit inventory: `wait-ready --place ALIAS` on the CLI, or `ready` in MCP `status`. Then check the operation, the observed source and the instance identity (CLI `operation ID`, MCP `history` with `operation`) before any `apply`. A write that expired as `not_delivered` may already have a new operation from automatic sync, listed in the file's `history`: inspect that one instead of applying again. Never resend an `uncertain` write, force it or remove history. See [observer transport](docs/workflow.md#team-create-observer-transport).
 
 ## Update
+
+`studioworkflow update --binaries` previews native repair. Applying the repair requires `--confirm`.
 
 Review [duplicate names](docs/workflow.md#review-duplicate-names) in `verify_sync` by category and distinguish unresolved scripts from those identified by the observer. For an [offline observer](docs/workflow.md#recover-an-expired-heartbeat) check `last_error` and `exit_reason` when present. A missing reason leaves the cause unknown.
 

@@ -36,8 +36,35 @@ _ACTIONS = {
     "prior_save_uncertain": _TELL,
     "file_held": "Nothing was sent: a hold keeps a file of this place. status without mode lists it in held.",
     "sync_paused": "Nothing was sent: the sync of this place is paused, and status says why. " + RESUME,
-    "sync_pending": "Inspect status, changes and verify_sync. Resolve pending, blocked or unconfirmed writes before saving.",
+    "sync_pending": "Inspect status and verify_sync. Even with no changes, the observer can still be waiting for sync.",
     "previous_save_unconfirmed": _UNKNOWN,
+}
+_OBSERVER_SYNC = {
+    "heartbeat_not_ready": "Wait for the observer to complete a clean heartbeat.",
+    "bridge_pending": "The bridge still has pending writes. Check status and wait_synced.",
+    "bridge_operations": "The bridge has operations in progress. Check status and verify_sync.",
+    "sync_issues": "Inspect sync_issues in status and resolve blocked changes.",
+    "package_exports": "Wait for pending package exports to finish.",
+    "unscanned_version": "Wait for the observer to scan the latest document version.",
+    "bridge_events": "Wait for the observer to process queued bridge events.",
+    "unsynced": "Team Create still has unsynced changes. Check status and verify_sync.",
+    "degraded": "The Team Create session is degraded. Inspect status mode=health.",
+    "lacking": "The Team Create session still lacks data. Inspect status mode=health.",
+    "unconfirmed": "A Team Create edit awaits confirmation. Do not resend the edit.",
+    "draft_unsubmitted": "Review unsubmitted Team Create drafts.",
+    "client_events": "Wait for the Team Create client to process queued events.",
+    "draft_conflict": "Review the conflicting Team Create drafts with the session owner.",
+    "draft_awaiting_echo": "Wait for Team Create to acknowledge a draft. Do not resend it.",
+}
+_SYNC = {
+    **_OBSERVER_SYNC,
+    "operation_queued": "A bridge write is queued. Check status and wait_synced.",
+    "operation_unconfirmed": "A bridge write still needs confirmation. Check history and verify_sync. Do not resend it.",
+    "inventory_pending": "Wait for a complete, current inventory in status.",
+    "mirror_unbound": "The mirror lacks a script base or identity. Inspect status and changes.",
+    "mirror_invalid": "Check the mirror for links, invalid files or a script count that differs from status.",
+    "mirror_changes": "Inspect changes and verify_sync. Local files differ from the place.",
+    "mirror_changed": "The mirror changed during save checks. Inspect changes and verify_sync.",
 }
 _RETRYABLE = ("too_soon", "sync_pending", "observer_busy")
 _LATER = "Ask again after Team Create saved the place once more by itself, which follows an edit."
@@ -77,17 +104,47 @@ def headers(key):
     return {"X-Studio-Workflow-Key": key, "Content-Type": "application/json"}
 
 
-def _answer(place, state, code=None, version=None, held=()):
+def _answer(place, state, code=None, version=None, held=(), sync=None):
     saved = state == "saved"
     result = dict(place=place, via=VIA, state=state, ok=saved, receipt_confirmed=saved,
                   retryable=False, safe_to_close=False, instance_edits_verified=False)
     if saved:
-        result.update(version=version, next="Use studio action=saved with this version and paths or targets to check content.")
+        result.update(version=version, next=(
+            "Use studio action=saved with this version and paths or targets to check content. "
+            "With permission to use the Studio account, compare all scripts with "
+            f"studio-saved --all-scripts --studio-auth --place {place} --version {version}."))
     else:
         result.update(code=code, action=_UNKNOWN if state == "unconfirmed" else _ACTIONS.get(code, _INSPECT))
-        if held:
+        if sync:
+            hint = _SYNC[sync["reason"]]
+            if state == "blocked":
+                hint = "No save was sent to Team Create. " + hint
+            else:
+                hint = ("The save was sent to Team Create. " if sync["dispatch"] == "sent"
+                        else "Save dispatch is unknown. ") + _UNKNOWN + " " + hint
+            result.update(action=hint, sync=sync)
+        elif state == "blocked" and code == "sync_pending":
+            result["action"] = "No save was sent to Team Create. " + result["action"]
+        elif held:
             result.update(action=_release(place, held), held=held)
     return result
+
+
+def _valid_sync(data, reasons):
+    sync = data.get("sync")
+    if (data.get("code") != "sync_pending" or not isinstance(sync, dict)
+            or sync.keys() not in ({"reason", "dispatch"}, {"reason", "dispatch", "count"})
+            or not isinstance(sync["reason"], str) or sync["reason"] not in reasons
+            or "count" in sync and (type(sync["count"]) is not int or not 0 < sync["count"] < 2**64)):
+        return False
+    return (data.get("state") == "blocked" and sync["dispatch"] == "not_sent"
+            or data.get("state") == "unconfirmed" and sync["dispatch"] in ("sent", "unknown"))
+
+
+def sync_fields(receipt):
+    if receipt.get("via") == VIA and _valid_sync(receipt, _SYNC):
+        return {"sync": receipt["sync"]}
+    return {}
 
 
 def holds(db, place, limit=HELD_SHOWN):
@@ -134,18 +191,21 @@ def confirmed(result, place):
             and result.get("receipt_confirmed") is True and result.get("ok") is True
             and result.get("retryable") is False and result.get("safe_to_close") is False
             and type(result.get("version")) is int and 0 < result["version"] < 2**64
-            and not result.keys() & {"proof", "code", "error"})
+            and not result.keys() & {"proof", "code", "error", "sync"})
 
 
 def answer(place, result):
     if confirmed(result, place):
         return _answer(place, "saved", version=result["version"])
-    if (result.get("state") in ("failed", "blocked", "unconfirmed") and result.get("place") == place
+    if (isinstance(result, dict) and result.get("via") == VIA and result.get("place") == place
+            and result.get("state") in ("failed", "blocked", "unconfirmed")
             and result.get("receipt_confirmed") is False and result.get("ok") is False
             and result.get("retryable") is False and result.get("safe_to_close") is False
             and "version" not in result and isinstance(result.get("code"), str)
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", result["code"])):
-        return _answer(place, result["state"], result["code"], held=_listed(result.get("held")))
+        if "sync" in result and (not _valid_sync(result, _SYNC) or "held" in result):
+            return _answer(place, "unconfirmed", "invalid_save_receipt")
+        return _answer(place, result["state"], result["code"], held=_listed(result.get("held")), sync=result.get("sync"))
     return _answer(place, "unconfirmed", "invalid_save_receipt")
 
 
@@ -156,7 +216,7 @@ def _unique(pairs):
     return row
 
 
-def _receipt(place, response, expected):
+def _receipt(place, response, expected, *, sync_details=False):
     if (response.status != 200 or response.getheader("Transfer-Encoding") is not None
             or response.getheader("Content-Encoding") is not None
             or response.getheader("Content-Type", "").split(";")[0].strip().lower() != "application/json"
@@ -176,17 +236,22 @@ def _receipt(place, response, expected):
     if (state == "saved" and data.keys() == common | {"version"} and data["receipt_confirmed"] is True
             and type(data["version"]) is int and 0 < data["version"] < 2**64):
         return _answer(place, state, version=data["version"])
+    if "sync" in data:
+        if not sync_details or not _valid_sync(data, _OBSERVER_SYNC):
+            raise ValueError
+        common.add("sync")
     if (state in ("blocked", "failed", "unconfirmed") and data.keys() == common | {"code"}
             and data["receipt_confirmed"] is False and isinstance(data["code"], str)
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", data["code"])):
-        return _answer(place, state, data["code"])
+        return _answer(place, state, data["code"], sync=data.get("sync"))
     raise ValueError
 
 
 class _Blocked(ValueError):
-    def __init__(self, code, held=()):
+    def __init__(self, code, held=(), *, reason=None):
         super().__init__(code)
         self.held = held
+        self.sync = {"reason": reason, "dispatch": "not_sent"} if reason else None
 
 
 def _held(path):
@@ -281,16 +346,20 @@ def _inspect(ws, place, record, process_started):
             raise _Blocked("sync_paused")
         if held := holds(db, place):
             raise _Blocked("file_held", held)
-        if ws._sync_issues(db, place, limit=1) or db.execute("""
-            SELECT 1 FROM operations WHERE place=?1 AND
+        if ws._sync_issues(db, place, limit=1):
+            raise _Blocked("sync_pending", reason="sync_issues")
+        pending = db.execute("""
+            SELECT CASE WHEN state='queued' THEN 'operation_queued' ELSE 'operation_unconfirmed' END
+            FROM operations WHERE place=?1 AND
                 (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed IS NOT 1))
-            UNION ALL SELECT 1 FROM autosync WHERE place=?1 AND state<>'synced'
-            UNION ALL SELECT 1 FROM staging WHERE place=?1
-            UNION ALL SELECT 1 FROM scripts s WHERE s.place=?1 AND (
+            UNION ALL SELECT 'bridge_pending' FROM autosync WHERE place=?1 AND state<>'synced'
+            UNION ALL SELECT 'inventory_pending' FROM staging WHERE place=?1
+            UNION ALL SELECT 'mirror_unbound' FROM scripts s WHERE s.place=?1 AND (
                 NOT EXISTS (SELECT 1 FROM file_bases b WHERE b.place=s.place AND b.path=s.path)
                 OR NOT EXISTS (SELECT 1 FROM file_identities i WHERE i.place=s.place AND i.path=s.path))
-            UNION ALL SELECT 1 FROM chunks WHERE place=?1 LIMIT 1""", (place,)).fetchone():
-            raise _Blocked("sync_pending")
+            UNION ALL SELECT 'inventory_pending' FROM chunks WHERE place=?1 LIMIT 1""", (place,)).fetchone()
+        if pending:
+            raise _Blocked("sync_pending", reason=pending[0])
         ops = db.execute("SELECT max(rowid),max(completed_at) FROM operations WHERE place=?", (place,)).fetchone()
         return _Identity(record["pid"], record["started"], created, port, current["session"], current["epoch"],
                          current["snapshot_id"], current["last_snapshot"], tuple(ops), generation)
@@ -301,12 +370,12 @@ def _mirror_stamp(ws, place, count, calls, queue_deadline=None):
     root = ws.root / "studio" / place / "Files"
     for folder in (root.parent.parent, root.parent, root):
         if bridge.is_link(folder):
-            raise _Blocked("sync_pending")
+            raise _Blocked("sync_pending", reason="mirror_invalid")
     try:
         root.lstat()
     except FileNotFoundError:
         if count:
-            raise _Blocked("sync_pending") from None
+            raise _Blocked("sync_pending", reason="mirror_invalid") from None
         return {}
     stamps = {}
     folders = [root]
@@ -319,20 +388,20 @@ def _mirror_stamp(ws, place, count, calls, queue_deadline=None):
                     raise _Blocked("queue_expired")
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                    raise _Blocked("sync_pending")
+                    raise _Blocked("sync_pending", reason="mirror_invalid")
                 if stat.S_ISDIR(info.st_mode):
                     folders.append(entry.path)
                 elif entry.name.casefold().endswith(".luau"):
                     if (len(stamps) >= count or not entry.name.endswith(".luau") or not stat.S_ISREG(info.st_mode)
                             or info.st_size > bridge.MAX_RECORD_BYTES):
-                        raise _Blocked("sync_pending")
+                        raise _Blocked("sync_pending", reason="mirror_invalid")
                     stamps[entry.path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     if len(stamps) != count:
-        raise _Blocked("sync_pending")
+        raise _Blocked("sync_pending", reason="mirror_invalid")
     return stamps
 
 
-def _bridge_ready(ws, place):
+def _bridge_ready(ws, place, *, before_save=False):
     health, _ = installation.probe_bridge(ws, 2, connect_timeout=0.3)
     info = ((health or {}).get("status") or {}).get(place) or {}
     age = info.get("heartbeat_age_seconds")
@@ -340,7 +409,12 @@ def _bridge_ready(ws, place):
             or type(age) not in (float, int) or not 0 <= age < _FRESH_SECONDS or info.get("protocol_version") != 3
             or type(info.get("scripts")) is not int or info["scripts"] < 0
             or info.get("outbound_paused") is not False or info.get("restart_required") is not False
-            or info.get("sync_issues") != [] or type(info.get("sync_pending")) is not int or info["sync_pending"]):
+            or not isinstance(info.get("sync_issues"), list) or type(info.get("sync_pending")) is not int
+            or info["sync_pending"] < 0):
+        raise _Blocked("bridge_not_ready")
+    if info["sync_issues"] or info["sync_pending"]:
+        if before_save:
+            raise _Blocked("sync_pending", reason="sync_issues" if info["sync_issues"] else "bridge_pending")
         raise _Blocked("bridge_not_ready")
     return info["scripts"]
 
@@ -392,14 +466,16 @@ def try_save(ws, place, notes, progress, process_started, calls):
             identity = _inspect(ws, place, record, process_started)
             if identity.generation != operation.edit_generation:
                 raise _Blocked("session_changed")
-            count = _bridge_ready(ws, place)
+            count = _bridge_ready(ws, place, before_save=True)
             if calls and calls.gave_up():
                 raise _Blocked("cancelled")
             mirror = _mirror_stamp(ws, place, count, calls)
             with ws.path_batch():
                 changes = ws.changes(place)
-            if changes["inventory"]["state"] != "current" or changes["changes"]:
-                raise _Blocked("sync_pending")
+            if changes["inventory"]["state"] != "current":
+                raise _Blocked("sync_pending", reason="inventory_pending")
+            if changes["changes"]:
+                raise _Blocked("sync_pending", reason="mirror_changes")
             with ws.connect() as db:
                 scripts = _digest(_scripts(db, place))
 
@@ -415,7 +491,8 @@ def try_save(ws, place, notes, progress, process_started, calls):
 
             expected = dict(place_id=ws.config["places"][place]["place_id"], session=identity.session,
                             epoch=identity.epoch, request_id=uuid.uuid4().hex)
-            body = json.dumps({"op": "save_version", **expected}).encode()
+            details = record.get("sync_details") is True
+            body = json.dumps({"op": "save_version", **expected, **({"sync_details": True} if details else {})}).encode()
             operation.update("saving", via=VIA, scripts=scripts)
             progress.update("saving", via=VIA)
             with closing(http.client.HTTPConnection("127.0.0.1", identity.port, timeout=0.5)) as connection:
@@ -431,7 +508,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
                 try:
                     auth = headers(bridge_ports.health_key(ws.state))
                     if _mirror_stamp(ws, place, count, calls, queue_deadline) != mirror:
-                        raise _Blocked("sync_pending")
+                        raise _Blocked("sync_pending", reason="mirror_changed")
                     del mirror
                     verify()
                     connection.response_class = lambda s, **kw: installation._health_response(s, deadline, **kw)
@@ -445,7 +522,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
                     connection.request("POST", "/", body, auth)
                     sock.settimeout(installation._remaining(deadline))
                     with closing(connection.getresponse()) as response:
-                        result = _receipt(place, response, expected)
+                        result = _receipt(place, response, expected, sync_details=details)
                     installation._remaining(deadline)
                 finally:
                     if calls:
@@ -464,7 +541,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
                 time.sleep(0.25)
     except _Blocked as error:
         if not attempted:
-            return _answer(place, "blocked", str(error), held=error.held)
+            return _answer(place, "blocked", str(error), held=error.held, sync=error.sync)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError, http.client.HTTPException,
             sqlite3.Error):
         if not attempted:
@@ -480,10 +557,12 @@ def _ask_versions(ws, place, *options):
     if not run.stdout.strip():
         raise _Blocked("observer_update_required")  # An older binary does not know the option.
     data = json.loads(run.stdout.decode("utf-8"), object_pairs_hook=_unique)
+    if not isinstance(data, dict):
+        raise ValueError
     if run.returncode or "error" in data:
         code = data.get("error")
         raise _Blocked(code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,63}", code) else "saved_version_unreadable")
-    if data["place_id"] != ws.config["places"][place]["place_id"]:
+    if type(data.get("place_id")) is not int or data["place_id"] != ws.config["places"][place]["place_id"]:
         raise ValueError
     return data
 
@@ -520,7 +599,7 @@ def _saved_versions(ws, place, since):
 def _scripts_of(ws, place, version):
     data = _ask_versions(ws, place, "--version", str(version))
     scripts = data["scripts"]
-    if (data["version"] != version or not isinstance(scripts, dict)
+    if (type(data.get("version")) is not int or data["version"] != version or not isinstance(scripts, dict)
             or not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha) for sha in scripts.values())):
         raise ValueError
     return scripts

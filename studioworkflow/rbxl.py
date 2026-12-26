@@ -1,19 +1,19 @@
 """Offline queries of .rbxl/.rbxm/.rbxlx/.rbxmx files through the rbx_query binary.
 
-Long-lived callers (the MCP server) set KEEP_OPEN so the binary stays up with the last file open."""
+The MCP server sets KEEP_OPEN. A batch can opt in per query with keep_open=True."""
 
 from __future__ import annotations
 
 import atexit
 import json
-import os
 import queue
+import re
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from .binaries import build_hint, cargo_binary, on_path
+from .binaries import _resolve, build_hint, cargo_binary, on_path, query_detail
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -29,6 +29,7 @@ KEEP_OPEN = False
 IDLE_SECONDS = 300
 # A binary without --serve reads stdin to the end and never reports ready.
 READY_SECONDS = 3
+_REQUEST = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 
 def query_binary():
@@ -98,8 +99,8 @@ def _get_options(request):
     if (request.get("decode_attributes") or not running and ("offset" in request or "max_chars" in request)) \
             and request.get("action") != "get":
         raise ValueError("offset, max_chars and decode_attributes require action=get")
-    if request.get("properties") is not None and (not isinstance(request["properties"], list)
-                                                 or not all(isinstance(name, str) for name in request["properties"])):
+    names = request.get("properties")
+    if names is not None and (not isinstance(names, list) or not all(isinstance(name, str) and name for name in names)):
         raise ValueError("properties must be an array of names")
 
 
@@ -111,13 +112,41 @@ def _run_options(request):
         return
     if ("code" in given) == ("script" in given):
         raise ValueError("run needs code (Luau text) or script (a .luau file), one of them")
-    if not isinstance(request.get("args") or [], list) or not all(isinstance(a, str) for a in request.get("args") or []):
+    key = "code" if "code" in given else "script"
+    if not isinstance(request[key], str) or not request[key]:
+        raise ValueError(f"{key} must be non-empty text")
+    args = request.get("args")
+    if args is not None and (not isinstance(args, list) or not all(isinstance(a, str) for a in args)):
         raise ValueError("args must be a list of texts")
     if "timeout" in given and (type(request["timeout"]) is not int or not 1 <= request["timeout"] <= MAX_RUN_SECONDS):
         raise ValueError(f"timeout must be an integer between 1 and {MAX_RUN_SECONDS}")
 
 
-def rbxl_query(request: dict) -> dict:
+def _request_text(request):
+    text = _REQUEST.encode(request)
+    # Unpaired surrogates cannot be encoded as UTF-8.
+    if not text.isascii() and re.search(r"[\ud800-\udfff]", text):
+        return json.dumps(request)
+    return text
+
+
+def _one_off(binary, request):
+    completed = subprocess.run([str(binary)], input=_request_text(request), capture_output=True, text=True,
+                               encoding="utf-8", timeout=REQUEST_SECONDS, creationflags=NO_WINDOW)
+    try:
+        result = json.loads(completed.stdout)
+    except (ValueError, RecursionError):
+        result = None
+    if completed.returncode != 0 and not (isinstance(result, dict) and "error" in result):
+        result = None
+    if not isinstance(result, dict):
+        if request.get("action") == "get":
+            raise RuntimeError(f"rbx_query get failed to return JSON (exit {completed.returncode})")
+        raise RuntimeError(f"rbx_query failed: {(completed.stderr or completed.stdout).strip()[-500:]}")
+    return result
+
+
+def rbxl_query(request: dict, *, keep_open=None) -> dict:
     """Request fields are documented in tools/src/bin/rbx_query.rs."""
     if not request.get("file"):
         raise ValueError("file is required")
@@ -127,28 +156,18 @@ def rbxl_query(request: dict) -> dict:
     _get_options(request)
     _run_options(request)
     request = {key: value for key, value in request.items() if value is not None}
-    binary = query_binary()
-    result = served(binary, request) if KEEP_OPEN else None
+    if keep_open is None:
+        keep_open = KEEP_OPEN
+    binary, result = _persistent_query(request) if keep_open else (query_binary(), None)
     if result is None:
-        completed = subprocess.run([str(binary)], input=json.dumps(request), capture_output=True, text=True,
-                                   encoding="utf-8", timeout=REQUEST_SECONDS, creationflags=NO_WINDOW)
-        try:
-            result = json.loads(completed.stdout) if completed.stdout.strip() else None
-        except ValueError:
-            result = None
-        if completed.returncode != 0 and not (isinstance(result, dict) and "error" in result):
-            result = None
-        if not isinstance(result, dict):
-            if action == "get":
-                raise RuntimeError(f"rbx_query get failed to return JSON (exit {completed.returncode})")
-            raise RuntimeError(f"rbx_query failed: {(completed.stderr or completed.stdout).strip()[-500:]}")
+        result = _one_off(binary, request)
     if "error" in result:
         if action == "scan" and str(result["error"]).startswith("unknown action"):
-            raise RuntimeError("This rbx_query is too old to scan. Update the binary.")
+            raise RuntimeError(f"This rbx_query is too old to scan. Update the binary. {query_detail(binary)}")
         if action == "run" and str(result["error"]).startswith("unknown action"):
-            raise RuntimeError("This rbx_query is too old to run a script. Update the binary.")
+            raise RuntimeError(f"This rbx_query is too old to run a script. Update the binary. {query_detail(binary)}")
         error = ValueError(result["error"])
-        if result.get("output"):  # what the script printed before it stopped
+        if result.get("output"):
             error.details = {key: result[key] for key in ("output", "output_chars", "next_offset") if key in result}
         raise error
     if action == "get":
@@ -175,26 +194,53 @@ class Server:
     def __init__(self, binary, identity, *, reply_limit=None):
         self.identity = identity
         self.reply_limit = reply_limit
+        self.requests = queue.SimpleQueue()
+        self.lines = queue.Queue(maxsize=2)
+        self.closed = False
+        self.eof = False
+        self.timer = None
+        self.worker = threading.Thread(target=self._exchange, name="rbx_query", daemon=True)
         self.process = subprocess.Popen([str(binary), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                                         creationflags=NO_WINDOW)
-        self.lines = queue.Queue(maxsize=2)
-        self.timer = None
-        threading.Thread(target=self.read, name="rbx_query", daemon=True).start()
+        try:
+            self.worker.start()
+        except BaseException:
+            self.close()
+            raise
 
-    def read(self):
+    def _exchange(self):
+        # Both protocols send ready first. Callers serialize requests and discard the server on timeout.
         try:
             limit = self.reply_limit
-            while line := self.process.stdout.readline(limit + 1 if limit else -1):
+            while not self.closed and (line := self.process.stdout.readline(limit + 1 if limit else -1)):
                 if limit and (len(line) > limit or not line.endswith("\n")):
                     break
                 self.lines.put_nowait(line)
+                del line
+                text = self.requests.get()
+                if text is None or self.closed:
+                    break
+                self.process.stdin.write(text)
+                del text
+                self.process.stdin.write("\n")
+                self.process.stdin.flush()
         except (OSError, ValueError, queue.Full):
             pass
-        try:
-            self.lines.put_nowait(None)
-        except queue.Full:
-            pass
+        finally:
+            try:
+                self.lines.put_nowait(None)
+            except queue.Full:
+                pass
+            self._close_pipes()
+
+    def _close_pipes(self):
+        # Closing a pipe from another thread can block behind a stalled write or read.
+        for stream in (self.process.stdin, self.process.stdout):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
     def line(self, seconds):
         """None when the process ended or wrote something that is not a JSON object. Raises TimeoutError."""
@@ -202,6 +248,7 @@ class Server:
             text = self.lines.get(timeout=seconds)
         except queue.Empty:
             raise TimeoutError from None
+        self.eof = text is None
         try:
             value = json.loads(text) if text else None
         except (ValueError, RecursionError):
@@ -210,44 +257,63 @@ class Server:
 
     def ready(self):
         try:
-            return (self.line(READY_SECONDS) or {}).get("ready") == "rbx_query"
+            hello = self.line(READY_SECONDS)
         except TimeoutError:
+            self.startup_error = f"timed out waiting for ready after {READY_SECONDS} s"
             return False
+        if hello and hello.get("ready") == "rbx_query":
+            return True
+        if self.eof:
+            code = self.process.poll()
+            self.startup_error = (f"exited before ready (exit {code})" if code is not None
+                                  else "closed its output before ready")
+        else:
+            self.startup_error = "sent an incompatible ready message"
+        return False
 
     def ask(self, request, *, timeout=None):
-        self.rest(None)
+        if self.closed or self.eof:
+            return None
+        deadline = time.monotonic() + (REQUEST_SECONDS if timeout is None else timeout)
         try:
-            self.process.stdin.write(json.dumps(request) + "\n")
-            self.process.stdin.flush()
+            text = _request_text(request)
         except (OSError, ValueError):
             return None
-        answer = self.line(REQUEST_SECONDS if timeout is None else timeout)
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        self.requests.put(text)
+        del text
+        answer = self.line(max(0, deadline - time.monotonic()))
         if answer is not None and timeout is None:
-            self.rest(IDLE_SECONDS)
+            self.idle_until = time.monotonic() + IDLE_SECONDS
+            if self.timer is None:
+                self._schedule(IDLE_SECONDS)
         return answer
 
-    def rest(self, seconds):
+    def _schedule(self, seconds):
+        self.timer = threading.Timer(seconds, expire, (self, True))
+        self.timer.daemon = True
+        self.timer.start()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.requests.put(None)
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
-        if seconds is not None:
-            self.timer = threading.Timer(seconds, expire, (self,))
-            self.timer.daemon = True
-            self.timer.start()
-
-    def close(self):
-        self.rest(None)
+        deadline = time.monotonic() + 2
         if self.process.poll() is None:
             try:
                 self.process.kill()
                 self.process.wait(timeout=2)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        for stream in (self.process.stdin, self.process.stdout):
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
+        if self.worker.is_alive():
+            self.worker.join(timeout=max(0, deadline - time.monotonic()))
+        elif self.worker.ident is None:
+            self._close_pipes()  # start failed before the worker took ownership
 
 
 SERVER_LOCK = threading.RLock()
@@ -256,7 +322,8 @@ SERVER = {"running": None, "without": None}  # without: identity of a binary tha
 
 def identity_of(binary):
     try:
-        return str(binary), Path(binary).stat().st_mtime
+        info = Path(binary).stat()
+        return str(binary), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     except OSError:
         return str(binary), None
 
@@ -268,14 +335,56 @@ def close_server():
         server.close()
 
 
-def expire(server):
+def expire(server, idle=False):
     with SERVER_LOCK:
-        if SERVER["running"] is server:
-            SERVER["running"] = None
+        if SERVER["running"] is not server:
+            return
+        if idle:
+            # A request may have finished while this timer waited for SERVER_LOCK.
+            remaining = server.idle_until - time.monotonic()
+            if remaining > 0:
+                server._schedule(remaining)
+                return
+        SERVER["running"] = None
     server.close()
 
 
 atexit.register(close_server)
+
+
+def _persistent_query(request):
+    with SERVER_LOCK:
+        server = SERVER["running"]
+        if server is not None and server.process.poll() is None:
+            # A cached checksum can qualify an existing process only. Never launch the probe result.
+            candidate, _ = _resolve("rbx_query", REPOSITORY, on_path, fresh=False)
+            if candidate is not None and server.identity == identity_of(candidate):
+                result = _ask(server, request)
+                if result is not None:
+                    return candidate, result
+                return query_binary(), None
+        binary = query_binary()
+        if SERVER["without"] is not None and SERVER["without"] == identity_of(binary):
+            return binary, None
+        result = served(binary, request)
+        if result is None:
+            # A failed startup or first request may have outlived the verified executable.
+            binary = query_binary()
+        return binary, result
+
+
+def _ask(server, request):
+    try:
+        answer = server.ask(request)
+    except TimeoutError:
+        close_server()
+        raise RuntimeError(f"rbx_query did not answer within {REQUEST_SECONDS} s") from None
+    except BaseException:
+        close_server()  # an interrupted exchange can still leave a reply in the queue
+        raise
+    if answer is None:
+        close_server()
+    return answer
 
 
 def served(binary, request):
@@ -287,23 +396,19 @@ def served(binary, request):
             return None
         server = SERVER["running"]
         if server is not None and (server.identity != identity or server.process.poll() is not None):
-            close_server()  # binary was rebuilt, or the process died
+            close_server()
             server = None
         if server is None:
             try:
                 server = Server(binary, identity)
             except OSError:
                 return None
-            if not server.ready():
-                server.close()
-                SERVER["without"] = identity
-                return None
-            SERVER["running"] = server
-        try:
-            answer = server.ask(request)
-        except TimeoutError:
-            close_server()
-            raise RuntimeError(f"rbx_query did not answer within {REQUEST_SECONDS} s") from None
-        if answer is None:
-            close_server()
-        return answer
+            try:
+                if not server.ready():
+                    SERVER["without"] = identity
+                    return None
+                SERVER["running"] = server
+            finally:
+                if SERVER["running"] is not server:
+                    server.close()
+        return _ask(server, request)

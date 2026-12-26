@@ -291,6 +291,18 @@ class SeedAssetsTests(SeedCase):
 
 
 class HintTests(unittest.TestCase):
+    def test_server_invoke_hint_is_specific_to_a_timeout_in_the_matching_step(self):
+        steps = [{"run": "return f:Invoke()"}, {"run": "return f:InvokeServer()"},
+                 {"run": "return f:Invoke()", "on": "client"}, {"run": "return f : Invoke ()", "on": "server"}]
+        invokes = mcp._server_invokes(steps, "server")
+        self.assertEqual(invokes, (1, 4))
+        self.assertEqual(mcp._server_invokes(steps, "client"), (4,))
+        for i, why, expected in ((1, "it was still running after 5 s", True), (1, "unknown global", False),
+                                 (2, "it was still running after 5 s", False)):
+            report = {"failed_step": i, "steps": [{"i": i, "ok": False, "why": why}]}
+            mcp.play_hints(report, invoke_steps=invokes)
+            self.assertEqual("OnInvoke" in str(report.get("hints")), expected)
+
     def hints(self, report, preload=()):
         mcp.play_hints(report, preload)
         return report.get("hints", [])

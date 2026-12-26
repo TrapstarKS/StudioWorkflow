@@ -2,10 +2,12 @@
 
 import atexit
 import contextlib
+from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import re
 import shutil
 import subprocess
@@ -43,6 +45,7 @@ _support = {}
 _unsupported_studio = {}
 _closed = False
 _swept = threading.Event()
+_QUEUE_TIMEOUT = object()
 
 
 class _Key(NamedTuple):
@@ -55,38 +58,50 @@ class _Key(NamedTuple):
     place_id: int | None
 
 
-def _identity(path):
+def _identity(path, *, binary=False):
     path = Path(path).resolve(strict=True)
     info = path.stat()
-    return os.path.normcase(str(path)), info.st_dev, info.st_ino
+    identity = os.path.normcase(str(path)), info.st_dev, info.st_ino
+    return (identity, info.st_size, info.st_mtime_ns, info.st_ctime_ns) if binary else identity
 
 
-def _key(workspace, binary, request, env):
+def _fallback(job, reason):
+    if job is not None:
+        job.worker_fallback = reason
+
+
+def _key(workspace, binary, request, env, *, job=None):
     if (not workspace or "TMPDIR" not in env or not request.get("file")
             or not Path(binary).is_absolute() or not Path(request["file"]).is_absolute()):
-        return None
+        return _fallback(job, "worker inputs unavailable")
     studio = request.get("asset_auth") == "studio"
     offline = request.get("mode") == "check"
-    if ("asset_auth" in request and (not studio or offline)
-            or request.keys() & {"asset_account", "profile", "profile_dir", "seed", "perf",
-                          "seed_from_real", "replication", "replication_v1"}
-            or request.get("allow_http", False) is not False or request.get("reset_profile", False) is not False):
-        return None
+    if "asset_account" in request or "asset_auth" in request and (not studio or offline):
+        return _fallback(job, "asset mode")
+    if "profile" in request or "profile_dir" in request or request.get("reset_profile", False) is not False:
+        return _fallback(job, "profile")
+    if "seed" in request or "seed_from_real" in request:
+        return _fallback(job, "seed")
+    if "perf" in request:
+        return _fallback(job, "perf")
+    if "replication" in request or "replication_v1" in request:
+        return _fallback(job, "replication")
+    if request.get("allow_http", False) is not False:
+        return _fallback(job, "game HTTP")
     try:
         if Path(request["file"]).stat().st_size > MAX_PLACE:
-            return None
+            return _fallback(job, "place size limit")
         root = _identity(workspace)
         place = os.path.normcase(str(Path(request["file"]).resolve(strict=True)))
-        info = Path(binary).stat()
-        exe = _identity(binary), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        exe = _identity(binary, binary=True)
     except (OSError, ValueError):
-        return None
+        return _fallback(job, "worker inputs unavailable")
     settings = tuple(sorted((k, v) for k, v in env.items() if v != env["TMPDIR"]))
     return _Key(root, exe, offline, settings, studio, place, request.get("asset_place_id"))
 
 
-def _windows_slot(root):
-    """A named object exists only while a host owns this workspace slot, even after a crash."""
+@cache
+def _windows_slot_api():
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -94,6 +109,14 @@ def _windows_slot(root):
     kernel.CreateMutexW.argtypes = (w.LPVOID, w.BOOL, w.LPCWSTR)
     kernel.CreateMutexW.restype = w.HANDLE
     kernel.CloseHandle.argtypes = (w.HANDLE,)
+    return kernel
+
+
+def _windows_slot(root):
+    """A named object exists only while a host owns this workspace slot, even after a crash."""
+    import ctypes as c
+
+    kernel = _windows_slot_api()
     name = hashlib.sha256(os.fsencode(root)).hexdigest()
     for slot in range(MAX_WORKSPACE):
         c.set_last_error(0)
@@ -144,15 +167,33 @@ def guest_support(key, environment):
     try:
         yield dict(environment, SW_PLAY_GUEST_SUPPORT=cache.directory.name)
     finally:
+        discard = False
         with _lock:
             cache.users -= 1
             if not cache.users and not _closed:
                 delay = max(0, min(MAX_SECONDS, cache.deadline - time.monotonic()))
                 cache.timer = threading.Timer(delay, _discard_support, (key, cache))
                 cache.timer.daemon = True
-                cache.timer.start()
-        if _closed:
+                try:
+                    cache.timer.start()
+                except RuntimeError:
+                    discard = True
+        if discard or _closed:
             _discard_support(key, cache)
+
+
+@cache
+def _windows_memory_api():
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Counters(c.Structure):
+        _fields_ = [("size", w.DWORD), ("faults", w.DWORD), ("peak", c.c_size_t),
+                    ("resident", c.c_size_t), ("other", c.c_size_t * 6)]
+
+    query = c.WinDLL("psapi").GetProcessMemoryInfo
+    query.argtypes = (w.HANDLE, c.POINTER(Counters), w.DWORD)
+    return query, Counters
 
 
 def _resident(process):
@@ -172,14 +213,8 @@ def _resident(process):
                 return None
         return 0
     import ctypes as c
-    from ctypes import wintypes as w
 
-    class Counters(c.Structure):
-        _fields_ = [("size", w.DWORD), ("faults", w.DWORD), ("peak", c.c_size_t),
-                    ("resident", c.c_size_t), ("other", c.c_size_t * 6)]
-
-    query = c.WinDLL("psapi").GetProcessMemoryInfo
-    query.argtypes = (w.HANDLE, c.POINTER(Counters), w.DWORD)
+    query, Counters = _windows_memory_api()
     info = Counters()
     info.size = c.sizeof(info)
     return info.resident if query(int(process._handle), c.byref(info), c.sizeof(info)) else None
@@ -202,11 +237,18 @@ def _line(process, limit):
         part = process.stdout.read(min(play_process.BLOCK, limit + 1 - len(data)))
         if not part:
             break
-        data.extend(part)
-        if b"\n" in part:
-            if not part.endswith(b"\n") or b"\n" in part[:-1] or len(data) > limit:
-                break
-            return json.loads(data.decode("utf-8"))
+        end = part.find(b"\n")
+        if end < 0:
+            data.extend(part)
+            continue
+        if end != len(part) - 1 or len(data) + len(part) > limit:
+            break
+        if data:
+            data.extend(part)
+            part = data
+        text = part.decode("utf-8")
+        del data, part
+        return json.loads(text)
     raise ValueError("incomplete or oversized Play response")
 
 
@@ -220,6 +262,7 @@ class _Worker:
         self.timer = self.process = self.close_tree = self.scratch = self.io = self.slot = None
         self.killed = self.settling = False
         self.stop = threading.Event()
+        self.inbox = SimpleQueue()
         self.leases = contextlib.ExitStack()
 
     def stale(self, now):
@@ -236,9 +279,10 @@ class _Worker:
         """RuntimeError when the process has not ended yet, OSError when only its folder is still held. Call again."""
         if self.timer:
             self.timer.cancel()
+        self._stop_io()
         try:
             if self.process is not None:
-                workers = {"stdout": self.io} if self.io else {}
+                workers = {"stdin": self.io, "stdout": self.io} if self.io else {}
                 self.kill()
                 # Popen.kill takes a process that is still ending for one that ended, with its folder still in use.
                 play_process._cleanup(self.process, workers, self.stop, None, self.kill if self.killed else None)
@@ -252,19 +296,40 @@ class _Worker:
             self.scratch.cleanup()
             self.scratch = None
 
-    def exchange(self, job, payload, deadline):
-        output = []
+    def _stop_io(self):
+        if not self.stop.is_set():
+            self.stop.set()
+            self.inbox.put(None)
 
-        def pump():
+    def _pump(self):
+        # One owner and one outstanding exchange per worker, including Studio's separate start authorization.
+        while (item := self.inbox.get()) is not None:
+            job, payload, output, deadline = item
+            del item
             try:
+                with job.lock:
+                    if self.stop.is_set() or getattr(job, "cancelled", False):
+                        return
+                    if deadline <= time.monotonic():
+                        output.append(_QUEUE_TIMEOUT)
+                        return
+                limit = play_process.MAX_STDOUT if payload else 128
                 if payload is not None:
                     play_process._transfer(self.process.stdin, "stdin", payload, None, self.stop, None)
-                output.append(_line(self.process, play_process.MAX_STDOUT if payload else 128))
+                    if self.stop.is_set():
+                        return
+                del payload
+                output.append(_line(self.process, limit))
             except (ValueError, OSError, RecursionError):
-                pass
+                return
             finally:
-                job._io_ready.set()
+                with job.lock:
+                    if not self.stop.is_set():
+                        job._io_ready.set()
+                del job, output
 
+    def exchange(self, job, payload, deadline):
+        output = []
         with job.lock:
             job.raise_if_cancelled()
             job._io_ready.clear()
@@ -273,17 +338,21 @@ class _Worker:
         try:
             if deadline <= time.monotonic():
                 raise subprocess.TimeoutExpired("play_test", 0)
-            self.io = threading.Thread(target=pump, daemon=True, name="play_test worker I/O")
-            self.io.start()
+            if self.io is None:
+                self.io = threading.Thread(target=self._pump, daemon=True, name="play_test worker I/O")
+                self.io.start()
+            self.inbox.put((job, payload, output, deadline))
+            del payload
             done = job._io_ready.wait(max(0, deadline - time.monotonic()))
             job.raise_if_cancelled()
-            if not done:
+            if not done or time.monotonic() >= deadline or (output and output[0] is _QUEUE_TIMEOUT):
                 raise subprocess.TimeoutExpired("play_test", 0)
-            self.io.join(timeout=max(0, deadline - time.monotonic()))
-            if self.io.is_alive() or not output or not isinstance(output[0], dict):
+            if not output or not isinstance(output[0], dict):
                 raise play_process.MissingReport("Invalid play_test worker response.", self.process.poll())
-            self.io = None
             return output[0]
+        except BaseException:
+            self._stop_io()
+            raise
         finally:
             with job.lock:
                 job.process = None
@@ -294,6 +363,7 @@ class _Worker:
         if os.name == "nt":
             self.slot = _windows_slot(self.key.workspace[0])
             if self.slot is None:
+                _fallback(job, "workspace slots busy")
                 return False
         self.scratch = tempfile.TemporaryDirectory(prefix="sw-play-worker-")
         folder = self.scratch.name
@@ -307,6 +377,9 @@ class _Worker:
             env = dict(self.leases.enter_context(guest_support(self.key, environment)))
             env.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"), folder))
         env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), folder))
+        job.raise_if_cancelled()
+        if deadline <= time.monotonic():
+            raise subprocess.TimeoutExpired("play_test", 0)
         self.process = subprocess.Popen(
             [*command, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             bufsize=0, cwd=folder, env=env, start_new_session=os.name != "nt",
@@ -322,6 +395,7 @@ class _Worker:
         except subprocess.TimeoutExpired:
             if not studio or deadline < handshake:
                 raise
+            _fallback(job, "worker handshake timeout")
             reply = {}
         if type(reply.get("serve")) is int and reply == expected:
             if studio:
@@ -338,41 +412,50 @@ class _Worker:
 
 
 def _rest(worker, seconds, *stage):
-    """Under _lock. Ends the process if no Play takes it for this long, or measures it when stage says so."""
+    """Under _lock. A worker without an expiry timer must retire immediately."""
     worker.timer = threading.Timer(seconds, _expire, (worker, worker.used, *stage))
     worker.timer.daemon = True
-    worker.timer.start()
+    try:
+        worker.timer.start()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _expire(worker, stamp, weigh=False):
-    large = weigh and _large(worker.process)
+    if weigh:
+        with _lock:
+            if worker not in _workers or worker.busy or worker.used != stamp:
+                return
+            process = worker.process
+        large = _large(process)
     with _lock:
         if worker not in _workers or worker.busy or worker.used != stamp:
             return
         left = min(stamp + IDLE_SECONDS, worker.born + MAX_SECONDS) - time.monotonic()
         if weigh and not large and left > 0:
             worker.settling = False
-            return _rest(worker, left)
+            if _rest(worker, left):
+                return
         _workers.remove(worker)
     _finish(worker.close)
 
 
-def _take(key):
+def _take(key, *, job=None):
     _sweep()
     discard = []
     with _lock:
         if _closed:
-            return None
+            return _fallback(job, "server closing")
         now = time.monotonic()
         if key.studio and key.binary in _unsupported_studio:
             until = _unsupported_studio[key.binary]
             if until is not None and now >= until:
                 del _unsupported_studio[key.binary]
             elif not any(w.key == key and not w.busy and not w.stale(now) for w in _workers):
-                return None
+                return _fallback(job, "studio worker unsupported" if until is None else "studio handshake backoff")
         for worker in list(_workers):
-            if not worker.busy and (worker.stale(now) or worker.settling and worker.key == key
-                                    and now - worker.used >= SETTLED_SECONDS and _large(worker.process)):
+            if not worker.busy and worker.stale(now):
                 _workers.remove(worker)
                 discard.append(worker)
         candidates = [w for w in _workers if w.key.workspace == key.workspace]
@@ -392,8 +475,19 @@ def _take(key):
             if len(_workers) < MAX_TOTAL and sum(w.key.workspace == key.workspace for w in _workers) < MAX_WORKSPACE:
                 worker = _Worker(key)
                 _workers.append(worker)
-    # The process that leaves belongs to another run. Being slow to end says nothing about this one.
-    _finish(*(old.close for old in discard))
+            else:
+                _fallback(job, "workers busy")
+    # Keep the reservation while measuring. Other places can dispatch meanwhile.
+    if worker and worker.settling and now - worker.used >= SETTLED_SECONDS and _large(worker.process):
+        with _lock:
+            _workers.remove(worker)
+            discard.append(worker)
+            if _closed:
+                worker = _fallback(job, "server closing")
+            else:
+                worker = _Worker(key)
+                _workers.append(worker)
+    _close_all(discard)
     return worker
 
 
@@ -428,7 +522,10 @@ def _sweep():
     """Once per process, removes the folders of a host that was killed before it could."""
     if _swept.is_set():
         return
-    _swept.set()
+    with _lock:
+        if _swept.is_set():
+            return
+        _swept.set()
 
     def sweep():
         with contextlib.suppress(OSError), os.scandir(tempfile.gettempdir()) as entries:
@@ -438,7 +535,8 @@ def _sweep():
                             and time.time() - entry.stat(follow_symlinks=False).st_mtime > LEFTOVER_SECONDS):
                         shutil.rmtree(entry.path, ignore_errors=True)
 
-    threading.Thread(target=sweep, daemon=True, name="play_test leftovers").start()
+    with contextlib.suppress(RuntimeError):
+        threading.Thread(target=sweep, daemon=True, name="play_test leftovers").start()
 
 
 def _release(worker, keep, reported=False, settling=False):
@@ -457,11 +555,10 @@ def _release(worker, keep, reported=False, settling=False):
             else:
                 worker.busy = False
                 left = min(IDLE_SECONDS, MAX_SECONDS - (now - worker.born))
-                if settling:
-                    _rest(worker, min(SETTLE_SECONDS, left), True)
-                else:
-                    _rest(worker, left)
-                return None
+                scheduled = _rest(worker, min(SETTLE_SECONDS, left), True) if settling else _rest(worker, left)
+                if scheduled:
+                    return None
+                ended = "timer unavailable"
         _workers.remove(worker)
     failure = _finish(worker.close)
     # A whole report stays valid when its process ends slowly on a busy computer.
@@ -491,6 +588,10 @@ def close_idle(workspace=None):
         idle = [w for w in _workers if not w.busy and (root is None or root == w.key.workspace)]
         for worker in idle:
             _workers.remove(worker)
+    _close_all(idle)
+
+
+def _close_all(idle):
     for worker in idle:
         with contextlib.suppress(OSError):
             worker.kill()
@@ -526,23 +627,34 @@ def _can_retry(request):
         return False
 
 
+def _studio_envelope(job, workspace, request, text):
+    # Only _invoke's own compact serialization can go straight into a line.
+    wire = getattr(job, "_wire", None)
+    if isinstance(wire, tuple) and len(wire) == 2 and wire[0] is text and wire[1] is request:
+        return f'{{"workspace":{json.dumps(workspace)},"play":{text}}}'
+    return json.dumps({"workspace": workspace, "play": request}, separators=(",", ":"))
+
+
 def run(job, command, request, text, deadline, environment):
     """None is ineligible. False asks the host for one isolated attempt within the original deadline."""
+    job.worker_fallback = None
     studio = request.get("asset_auth") == "studio"
     if (not command or list(command[1:]) != (["--asset-auth", "studio"] if studio else [])
             or "file" not in request or "TMPDIR" not in environment
-            or not getattr(job, "workspace", None) or len(text) >= MAX_LINE):
+            or not getattr(job, "workspace", None)):
         return None
-    key = _key(job.workspace, command[0], request, environment)
+    if len(text) >= MAX_LINE:
+        return _fallback(job, "request size limit")
+    key = _key(job.workspace, command[0], request, environment, job=job)
     if key is None:
         return None
     if studio:
-        text = json.dumps({"workspace": key.workspace[0], "play": request}, separators=(",", ":"))
+        text = _studio_envelope(job, key.workspace[0], request, text)
         if len(text) >= MAX_LINE:
-            return None
+            return _fallback(job, "request size limit")
     if request.get("reset_failed_assets") is True:
         close_idle(job.workspace)
-    worker = _take(key)
+    worker = _take(key, job=job)
     if worker is None:
         return None
     keep = reported = settling = False
@@ -552,11 +664,16 @@ def run(job, command, request, text, deadline, environment):
         if worker.process is None:
             try:
                 if not worker.start(job, command, environment, deadline):
+                    if not job.worker_fallback:
+                        _fallback(job, "worker handshake failed")
                     return False
-            except (OSError, subprocess.TimeoutExpired, play_process.MissingReport):
+            except (OSError, subprocess.TimeoutExpired, play_process.MissingReport) as error:
                 job.raise_if_cancelled()
+                _fallback(job, "worker handshake timeout" if isinstance(error, subprocess.TimeoutExpired)
+                          else "worker startup failed")
                 return False
         if worker.process.poll() is not None:
+            _fallback(job, "worker exited")
             return False
         worker.count += 1
         attempt = deadline
@@ -572,10 +689,12 @@ def run(job, command, request, text, deadline, environment):
             _release(failed, False)
             job.raise_if_cancelled()
             if time.monotonic() < deadline and _can_retry(request):
+                _fallback(job, "studio preparation failed")
                 return False
             raise
         if (studio and type(frame.get("seq")) is int and frame["seq"] == worker.count
                 and frame.get("retire") is True and frame.get("retry_fresh") is True and "result" not in frame):
+            _fallback(job, "studio requested fresh process")
             return False
         if studio and "prepared" in frame:
             if (frame.get("prepared") is not True or type(frame.get("seq")) is not int

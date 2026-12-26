@@ -3,7 +3,9 @@
 import json
 import math
 import os
+import signal
 import stat
+import time
 
 
 MAX_LINE = 16_384
@@ -11,6 +13,14 @@ MAX_STEPS = 200
 NAME = "report.jsonl"
 ACTIONS = {"capture", "click", "click_3d", "prompt", "fire", "key", "action", "text", "wait", "run", "layout"}
 KEYS = {"schema", "run", "partial", "i", "action", "step_ok", "frames", "simulation_tick"}
+WINDOWS_STATUS = {
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC0000017: "STATUS_NO_MEMORY",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC000012D: "STATUS_COMMITMENT_LIMIT",
+    0xC0000374: "STATUS_HEAP_CORRUPTION",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
+}
 
 
 def require_new(folder):
@@ -96,34 +106,73 @@ def _prefix(area, actions, captures, job):
     return prefix, {"path": str(path), "truncated": truncated}
 
 
-def recover(area, actions, captures, job, exit_code, *, full, video, asset_error=None):
+def _os_diagnostic(code):
+    if os.name == "nt":
+        return WINDOWS_STATUS.get(code & 0xffffffff)
+    if code < 0:
+        try:
+            return signal.Signals(-code).name
+        except ValueError:
+            return None
+
+
+def recover(area, actions, captures, job, exit_code, *, full, video, asset_error=None,
+            timed_out=False, started=None, timeout=None):
+    elapsed = time.monotonic() - started if started is not None else None
     try:
         entries, journal = _prefix(area, actions, captures, job)
     except FileNotFoundError:
         entries, journal = [], {"reason": "missing"}
     except (OSError, ValueError):
         entries, journal = [], {"reason": "unsafe_or_unreadable"}
-    timed_out = exit_code is None
-    stopped = "time cap" if timed_out else "incomplete report" if exit_code == 0 else "abnormal exit"
     last = entries[-1] if entries else None
-    if asset_error and (not last or not last["frames"]):
-        raise ValueError(asset_error)
+    if asset_error:
+        if not last or not last["frames"]:
+            raise ValueError(asset_error)
+        failure, stopped = "asset_authorization", "asset authorization failed"
+        summary = "Studio access could not be confirmed. PNGs kept."
+    elif timed_out:
+        failure, stopped = "timeout", "time cap"
+        summary = "The Play host deadline expired before a complete report arrived."
+    elif exit_code not in (None, 0):
+        failure, stopped = "abnormal_exit", "abnormal exit"
+        summary = "Play exited abnormally without a complete report. Cause unknown."
+    else:
+        # A worker can return a bad frame while poll() still has no exit status.
+        failure, stopped = "missing_report", "incomplete report"
+        summary = "Missing or invalid Play report. Cause unknown."
     report = {
-        "ok": False, "partial": True, "crashed": exit_code not in (None, 0), "exit_code": exit_code,
-        "stopped": stopped, "timed_out": timed_out, "last_step": last["i"] if last else None,
-        "summary": "Play ended without a complete report. Only complete step records are shown. No actions retried.",
+        "ok": False, "partial": True, "crashed": failure == "abnormal_exit", "exit_code": exit_code,
+        "failure_kind": failure,
+        "stopped": stopped, "timed_out": failure == "timeout", "last_step": last["i"] if last else None,
+        "summary": f"{summary} Only complete step records are shown. No actions retried.",
         "log_incomplete": True, "journal": {**journal, "steps_recovered": len(entries)}, "steps": entries,
         "visual": {"directory": str(area.run), "png_pattern": "frame-%03d.png",
                    "frames_at_last_step": last["frames"] if last else None},
     }
+    if elapsed is not None:
+        report["elapsed_ms"] = round(elapsed * 1000)
+    if timeout is not None:
+        report["timeout_ms"] = round(timeout * 1000)
+    if (mode := getattr(job, "worker_mode", None)) in ("dedicated", "pooled"):
+        report["worker_mode"] = mode
+    if isinstance(reason := getattr(job, "worker_fallback", None), str):
+        report["worker_fallback"] = reason
+    if type(peak := getattr(job, "worker_peak_bytes", None)) is int and peak > 0:
+        report["worker_peak_bytes"] = peak
     if exit_code is not None:
         report["exit_code_hex"] = f"0x{exit_code & 0xffffffff:08X}"
+        if failure == "abnormal_exit" and (diagnostic := _os_diagnostic(exit_code)):
+            report["os_diagnostic"] = diagnostic
     if asset_error:
-        report.update(crashed=False, stopped="asset authorization failed", error=asset_error)
-        report["summary"] = "Studio access could not be confirmed. PNGs kept. No actions retried."
+        report["error"] = asset_error
     if video:
         report["video"] = {"ok": False, "requested_fps": video.rate, "requested_frames": len(video.frames),
                            "error": "Incomplete Play report. No video created. Check the remaining PNGs."}
+    from . import play_quality
+    report["quality"] = play_quality.describe(report)
+    if getattr(job, "options", {}).get("sheet"):
+        report["sheet"] = {"ok": False, "error": "Incomplete Play report. No sheet created. Check the remaining PNGs."}
     log = area.run / "report.json"
     area.publish(log, json.dumps(report, ensure_ascii=True, indent=2).encode(), job)
     report["log"] = str(log)

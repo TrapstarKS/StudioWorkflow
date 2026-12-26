@@ -20,7 +20,7 @@ use kiu_net::live::{JoinStage, LiveSession, Mode};
 use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -183,7 +183,7 @@ impl Status {
         let value = json!({
             "alias": alias, "place_id": place, "pid": std::process::id(), "started": now(),
             "lifetime_lock": true, "version": OBSERVER_VERSION, "offline_reads": true,
-            "save_version": true,
+            "save_version": true, "sync_details": true,
             // with pid and started, lets the MCP server spot a reused PID
             "exe": std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
             "mode": if read_only { "read-only" } else { "edit" }, "state": "starting",
@@ -586,6 +586,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn source(&self, r: Ref) -> Option<String> {
         self.source_text(r).map(Cow::into_owned)
     }
@@ -596,17 +597,7 @@ impl Session {
 
     // borrowed when possible; a scan compares every script's text after each change
     fn source_text(&self, r: Ref) -> Option<Cow<'_, str>> {
-        if let Some(text) = self.server_text(r) {
-            return Some(Cow::Borrowed(text));
-        }
-        match self.doc.get_raw(r, "Source") {
-            Some(Variant::String(text)) => Some(Cow::Borrowed(text.as_str())),
-            Some(_) => None,
-            None => match self.doc.get_prop(r, "Source") {
-                Some(Variant::String(text)) => Some(Cow::Owned(text)),
-                _ => None,
-            },
-        }
+        self.server_text(r).map(Cow::Borrowed).or_else(|| document_source(&self.doc, r))
     }
 
     fn collaborators(&self) -> Value {
@@ -621,6 +612,17 @@ impl Session {
             })
             .collect();
         Value::Array(list)
+    }
+}
+
+fn document_source(doc: &Doc, r: Ref) -> Option<Cow<'_, str>> {
+    match doc.get_raw(r, "Source") {
+        Some(Variant::String(text)) => Some(Cow::Borrowed(text.as_str())),
+        Some(_) => None,
+        None => match doc.get_prop(r, "Source") {
+            Some(Variant::String(text)) => Some(Cow::Owned(text)),
+            _ => None,
+        },
     }
 }
 
@@ -688,29 +690,53 @@ fn record<'a>(layout: &'a paths::Layout, path: &'a str, script: &'a Script<'_>) 
 }
 
 impl Observer {
-    fn identity(&mut self, r: Ref) -> String {
-        if let Some(id) = self.identities.get(&r) {
-            return id.clone();
-        }
-        self.next_identity += 1;
-        let id = format!("{}-{:06x}", self.session_tag, self.next_identity);
-        self.identities.insert(r, id.clone());
-        self.by_identity.insert(id.clone(), r);
-        id
+    fn scan<'s>(&mut self, session: &'s Session) -> Result<BTreeMap<String, Script<'s>>, Failure> {
+        self.collect_scripts(session, false).map(|(_, scripts)| scripts)
     }
 
-    // tree facts are cached in `layout` until the tree changes; properties and text are read fresh
-    fn scan<'s>(&mut self, session: &'s Session) -> BTreeMap<String, Script<'s>> {
+    fn changes<'s>(&mut self, session: &'s Session) -> Result<(Vec<String>, BTreeMap<String, Script<'s>>), Failure> {
+        self.collect_scripts(session, true)
+    }
+
+    // Include unchanged paths when detecting removals from the acknowledged snapshot.
+    fn collect_scripts<'s>(&mut self, session: &'s Session, delta: bool) -> Result<(Vec<String>, BTreeMap<String, Script<'s>>), Failure> {
         self.layout.refresh(&session.doc);
-        let mut scripts = BTreeMap::new();
-        for placed in 0..self.layout.scripts.len() {
-            let r = self.layout.scripts[placed].r;
-            let Some(source) = session.source_text(r) else { continue };
-            let identity = self.identity(r);
-            let (path, metadata) = self.layout.scripts[placed].record(&session.doc, &identity);
-            scripts.insert(path, Script { placed, metadata, source });
+        let collision = || Failure::Protocol("script_path_collision".into());
+        if self.layout.has_collision(&session.doc) {
+            return Err(collision());
         }
-        scripts
+        let mut seen = HashSet::with_capacity(if delta { self.sent.len() } else { 0 });
+        let mut scripts = BTreeMap::new();
+        let mut path = String::new();
+        for (placed, item) in self.layout.scripts.iter().enumerate() {
+            let r = item.r;
+            let Some(source) = session.source_text(r) else { continue };
+            let identity = self.identities.entry(r).or_insert_with(|| {
+                self.next_identity += 1;
+                let id = format!("{}-{:06x}", self.session_tag, self.next_identity);
+                self.by_identity.insert(id.clone(), r);
+                id
+            });
+            item.file_into(&session.doc, &mut path);
+            let held = if delta && let Some((key, (text, metadata))) = self.sent.get_key_value(&path) {
+                if !seen.insert(key.as_str()) {
+                    return Err(collision());
+                }
+                (*text == source).then_some(metadata)
+            } else {
+                None
+            };
+            let Cow::Owned(metadata) = item.metadata(&session.doc, identity, held) else { continue };
+            if scripts.insert(std::mem::take(&mut path), Script { placed, metadata, source }).is_some() {
+                return Err(collision());
+            }
+        }
+        let deleted = if delta && seen.len() < self.sent.len() {
+            self.sent.keys().filter(|p| !seen.contains(p.as_str())).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        Ok((deleted, scripts))
     }
 
     // only for what the bridge has taken; a text it already holds keeps its allocation
@@ -728,22 +754,13 @@ impl Observer {
         }
     }
 
-    // (paths the bridge holds that are gone, scripts whose text or metadata it does not hold)
-    fn changes<'s>(&mut self, session: &'s Session) -> (Vec<String>, BTreeMap<String, Script<'s>>) {
-        let mut scan = self.scan(session);
-        let deleted = self.sent.keys().filter(|p| !scan.contains_key(*p)).cloned().collect();
-        let sent = &self.sent;
-        scan.retain(|path, script| !sent.get(path).is_some_and(|(source, metadata)| *source == script.source && *metadata == script.metadata));
-        (deleted, scan)
-    }
-
     #[cfg(test)]
     fn snapshot(&mut self, session: &Session) -> Result<usize, Failure> {
         self.send_snapshot(session, None)
     }
 
     fn send_snapshot(&mut self, session: &Session, reads: api::Reads<'_>) -> Result<usize, Failure> {
-        let scan = self.scan(session);
+        let scan = self.scan(session)?;
         let count = scan.len();
         {
             let layout = &self.layout;
@@ -758,7 +775,6 @@ impl Observer {
                 bridge.post("/snapshot/finish", json!({}))
             })?;
         }
-        // the bridge now holds this scan and nothing else
         self.sent.retain(|path, _| scan.contains_key(path));
         for (path, script) in scan {
             self.acknowledge(path, script);
@@ -777,7 +793,7 @@ impl Observer {
         if !force && self.scanned_version == Some(session.doc.version) {
             return Ok(0);
         }
-        let (deleted, changed) = self.changes(session);
+        let (deleted, changed) = self.changes(session)?;
         let count = changed.len() + deleted.len();
         let fits = {
             let layout = &self.layout;
@@ -839,7 +855,7 @@ impl Observer {
         self.save_ready = self.api_writable && if whole { save::clean_heartbeat(&response, bridge.epoch()) } else { self.save_ready };
         if !self.api_writable || whole && !self.save_ready {
             // The bridge already delivered this batch. End the save before handling it normally.
-            saves.interrupt("sync_pending");
+            saves.interrupt_sync(&response);
         }
         if let Some(issues) = response.get("sync_issues").and_then(Value::as_array) {
             status.set("sync_issues", Value::Array(issues.clone()));
@@ -847,7 +863,7 @@ impl Observer {
         if !self.api_writable {
             return Ok(None);
         }
-        for operation in response.get("operations").and_then(Value::as_array).cloned().unwrap_or_default() {
+        for operation in response["operations"].as_array().into_iter().flatten() {
             if let Some(end) = self.apply(session, operation, status, stop, reads)? {
                 return Ok(Some(end));
             }
@@ -856,12 +872,12 @@ impl Observer {
         Ok(None)
     }
 
-    fn apply(&mut self, session: &mut Session, mut operation: Value, status: &mut Status, stop: &Path,
+    fn apply(&mut self, session: &mut Session, operation: &Value, status: &mut Status, stop: &Path,
              reads: api::Reads<'_>) -> Result<Option<Ended>, Failure> {
-        let id = operation["id"].as_str().ok_or(Failure::Protocol("operation without id".into()))?.to_string();
-        let instance_id = operation["instance_id"].as_str().unwrap_or_default().to_string();
-        let path = operation["path"].as_str().unwrap_or_default().to_string();
-        if let Some(chunks) = operation.get("chunks").and_then(Value::as_u64) {
+        let id = operation["id"].as_str().ok_or(Failure::Protocol("operation without id".into()))?;
+        let instance_id = operation["instance_id"].as_str().unwrap_or_default();
+        let path = operation["path"].as_str().unwrap_or_default();
+        let chunked = if let Some(chunks) = operation.get("chunks").and_then(Value::as_u64) {
             let mut text = String::new();
             let bridge = &mut self.bridge;
             api::exchange(reads, session, || {
@@ -871,11 +887,12 @@ impl Observer {
                 }
                 Ok::<(), Failure>(())
             })?;
-            let content: Value = serde_json::from_str(&text).map_err(|e| Failure::Protocol(format!("invalid operation content: {e}")))?;
-            operation["baseline"] = content["baseline"].clone();
-            operation["source"] = content["source"].clone();
-        }
-        let (Some(baseline), Some(source)) = (operation["baseline"].as_str().map(str::to_string), operation["source"].as_str().map(str::to_string)) else {
+            Some(serde_json::from_str::<Value>(&text).map_err(|e| Failure::Protocol(format!("invalid operation content: {e}")))?)
+        } else {
+            None
+        };
+        let content = chunked.as_ref().unwrap_or(operation);
+        let (Some(baseline), Some(source)) = (content["baseline"].as_str(), content["source"].as_str()) else {
             return Err(Failure::Protocol("operation without source".into()));
         };
 
@@ -887,23 +904,23 @@ impl Observer {
         if let Some(end) = session.pump(Duration::from_millis(20)) {
             return Ok(Some(end));
         }
-        let (outcome, message) = match self.by_identity.get(&instance_id).copied() {
+        let (outcome, message) = match self.by_identity.get(instance_id).copied() {
             _ if self.read_only => ("rejected", "This Team Create observer is read-only".to_string()),
             _ if self.last_heartbeat.elapsed() >= Duration::from_secs(17)
                 || operation.get("session").is_some_and(|v| v.as_str() != Some(self.bridge.session()))
                 || operation.get("epoch").is_some_and(|v| v.as_u64() != Some(self.bridge.epoch())) =>
                 ("rejected", "Expired heartbeat or changed observer session".to_string()),
-            Some(r) if session.doc.exists(r) && paths::file_path(&session.doc, r) == (path.clone(), false)
-                && (!path.contains('~') || (self.api_writable && session.client.model.server_id(r).is_some()
+            Some(r) if session.client.model.server_id(r).is_some() && write_target(&session.doc, r, path)
+                && (!path.contains('~') || (self.api_writable
                     && operation["session"].as_str() == Some(self.bridge.session())
                     && operation["epoch"].as_u64() == Some(self.bridge.epoch())
-                    && self.sent.get(&path).is_some_and(|(_, meta)| meta["instance_id"] == instance_id
+                    && self.sent.get(path).is_some_and(|(_, meta)| meta["instance_id"] == instance_id
                         && meta["script_guid"].is_string() && meta["script_guid"] == operation["script_guid"]))) => {
-                if session.source(r).as_deref() != Some(baseline.as_str()) {
+                if session.source_text(r).as_deref() != Some(baseline) {
                     ("rejected", "Team Create source changed after the local edit began".to_string())
                 } else {
                     write_attempted = true;
-                    let (outcome, message, end) = commit(session, r, &source, &path, stop);
+                    let (outcome, message, end) = commit(session, r, source, path, stop);
                     ended_during = end;
                     (outcome, message)
                 }
@@ -928,6 +945,34 @@ impl Observer {
     }
 }
 
+fn write_target(doc: &Doc, r: Ref, path: &str) -> bool {
+    if !doc.exists(r) || !paths::is_script(paths::class(doc, r)) {
+        return false;
+    }
+    let (file, ambiguous) = paths::file_path(doc, r);
+    if ambiguous || file != path {
+        return false;
+    }
+    // Empty names and NUL both encode to %00. Case variants can also share a mirror file.
+    let mut check_owners = path.contains("%00");
+    let mut current = r;
+    while current != doc.root() {
+        let parent = doc.parent_of(current);
+        let name = paths::name(doc, current);
+        if parent.is_none() || (parent == doc.root() && (current == r || !paths::watched_root(name))) {
+            return false;
+        }
+        check_owners |= doc.children_of(parent).iter().any(|&sibling| {
+            sibling != current && paths::name(doc, sibling).eq_ignore_ascii_case(name)
+        });
+        current = parent;
+    }
+    if check_owners && !path.contains("~g") {
+        return !paths::script_files(doc).into_iter().any(|(owner, file, _)| owner != r && file.eq_ignore_ascii_case(path));
+    }
+    true
+}
+
 fn commit(session: &mut Session, r: Ref, source: &str, path: &str, stop: &Path) -> (&'static str, String, Option<Ended>) {
     let target = session.client.model.server_id(r);
     // script writes are LiveScripting commits, not undoable DataModel edits
@@ -938,9 +983,8 @@ fn commit(session: &mut Session, r: Ref, source: &str, path: &str, stop: &Path) 
     if let Some(end) = session.pump(Duration::from_millis(30)) {
         return ("rejected", "Team Create session ended before the write".into(), Some(end));
     }
-    if path.contains('~') && (target.is_none() || target != session.client.model.server_id(r)
-        || !session.doc.exists(r) || paths::file_path(&session.doc, r) != (path.to_string(), false))
-    {
+    // A RunContext change can move the file without changing the tree version.
+    if target.is_none() || target != session.client.model.server_id(r) || !write_target(&session.doc, r, path) {
         if session.doc.exists(r) && target == session.client.model.server_id(r) {
             session.client.discard_draft(&mut session.doc, r);
         }
@@ -1080,6 +1124,7 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
                     }
                     let message = match error {
                         Failure::Transport(_) => "bridge_unreachable",
+                        Failure::Protocol(ref detail) if detail == "script_path_collision" => "script_path_collision",
                         Failure::Protocol(ref detail) if detail.contains("16 MB bridge limit") => "record_too_large",
                         _ => "bridge_protocol_error",
                     };
@@ -1390,6 +1435,136 @@ mod identity_tests {
         assert!(paths::file_path(&doc, script).1);
         doc.set_prop(script, "ScriptGuid", Some(Variant::String("00000000-0000-0000-0000-000000000000".into())));
         assert!(paths::file_path(&doc, script).1);
+    }
+
+    #[test]
+    fn write_target_rechecks_colliding_files_under_distinct_names() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+        let script = dom.insert(service, InstanceBuilder::new("ModuleScript").with_name(""));
+        let folder = dom.insert(service, InstanceBuilder::new("Folder").with_name("\0"));
+        let child = dom.insert(folder, InstanceBuilder::new("ModuleScript").with_name("Main"));
+        let mut doc = Doc::new(dom);
+        let path = "ReplicatedStorage/%00.luau";
+        let nested = "ReplicatedStorage/%00/Main.luau";
+        assert!(write_target(&doc, script, path));
+        assert!(write_target(&doc, child, nested));
+        assert!(!write_target(&doc, child, path));
+
+        let other = doc.insert_builder(InstanceBuilder::new("ModuleScript").with_name("Main"), script);
+        assert_eq!(paths::file_path(&doc, other), paths::file_path(&doc, child));
+        assert!(!write_target(&doc, child, nested));
+        assert!(!write_target(&doc, other, nested));
+        assert!(write_target(&doc, script, path));
+        doc.set_name(folder, "Other");
+        assert!(write_target(&doc, other, nested));
+        let twin = doc.insert_builder(InstanceBuilder::new("ModuleScript").with_name("\0"), service);
+        assert!(!write_target(&doc, script, path));
+        assert!(!write_target(&doc, twin, path));
+    }
+
+    #[test]
+    fn run_context_can_create_a_case_collision_without_a_tree_change() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let first = dom.insert(service, InstanceBuilder::new("Folder").with_name("Shared"));
+        let second = dom.insert(service, InstanceBuilder::new("Folder").with_name("shared"));
+        let a = dom.insert(first, InstanceBuilder::new("Script").with_name("Main"));
+        let b = dom.insert(second, InstanceBuilder::new("Script").with_name("Main"));
+        let mut doc = Doc::new(dom);
+        let mut layout = paths::Layout::default();
+        let path = "ServerScriptService/Shared/Main.legacy.luau";
+        doc.set_prop(b, "RunContext", Some(Variant::Enum(rbx_types::Enum::from_u32(1))));
+        layout.refresh(&doc);
+        assert!(!layout.has_collision(&doc));
+        assert!(write_target(&doc, a, path));
+        let old = paths::file_path(&doc, b).0;
+        doc.set_prop(b, "RunContext", Some(Variant::Enum(rbx_types::Enum::from_u32(0))));
+        assert!(!layout.refresh(&doc));
+        assert!(layout.has_collision(&doc));
+        assert!(!write_target(&doc, a, path));
+        assert!(!write_target(&doc, b, &old));
+    }
+
+    #[test]
+    fn file_inventory_matches_the_observer_and_write_guard() {
+        let (mut doc, script, _) = twins(false);
+        let mut layout = paths::Layout::default();
+        let mut check = |doc: &Doc| {
+            layout.refresh(doc);
+            let files = paths::script_files(doc);
+            assert_eq!(files.iter().map(|f| f.0).collect::<Vec<_>>(), paths::scripts(doc));
+            assert_eq!(files.len(), layout.scripts.len());
+            for ((r, file, ambiguous), placed) in files.into_iter().zip(&layout.scripts) {
+                assert_eq!(r, placed.r);
+                assert_eq!(write_target(doc, r, &file), !ambiguous);
+                assert_eq!((file, ambiguous), placed.file(doc));
+                assert_eq!(placed.file(doc), paths::file_path(doc, r));
+                assert_eq!(placed.full_name, paths::full_name(doc, r));
+            }
+        };
+        let holder = doc.parent_of(script);
+        let service = doc.parent_of(holder);
+        let third = doc.insert_builder(InstanceBuilder::new("Folder").with_name("Shared"), service);
+        let child = doc.insert_builder(InstanceBuilder::new("ModuleScript").with_name("Child"), third);
+        let other = doc.insert_builder(InstanceBuilder::new("Script").with_name("A.β "), service);
+        doc.set_prop(other, "RunContext", Some(Variant::Enum(rbx_types::Enum::from_u32(3))));
+        let guid = "00000000-0000-0000-0000-00000000000A";
+        doc.set_prop(script, "ScriptGuid", Some(Variant::String(guid.into())));
+        check(&doc);
+        assert_eq!(paths::file_path(&doc, child), ("ReplicatedStorage/Shared~3/Child.luau".into(), true));
+        assert!(paths::file_path(&doc, script).0.ends_with("~g0000000000000000000000000000000a.luau"));
+        assert!(paths::file_path(&doc, other).0.ends_with("A%2E%CE%B2%20.plugin.luau"));
+        // An unambiguous script without an explicit Source still participates in uniqueness.
+        doc.set_prop(other, "ScriptGuid", Some(Variant::String(format!("{{{guid}}}"))));
+        check(&doc);
+        assert!(paths::file_path(&doc, script).1);
+        doc.set_prop(other, "ScriptGuid", Some(Variant::String("00000000-0000-0000-0000-00000000000Z".into())));
+        check(&doc);
+        assert!(!paths::file_path(&doc, script).1);
+        doc.insert_builder(InstanceBuilder::new("PackageLink"), holder);
+        check(&doc);
+        assert!(paths::file_path(&doc, script).1);
+    }
+
+    #[test]
+    fn only_matching_acknowledged_metadata_is_borrowed() {
+        use rbx_types::{Attributes, ContentId, Enum, Tags};
+
+        let (mut doc, parent, _) = twins(false);
+        let script = doc.insert_builder(InstanceBuilder::new("Script").with_name("Nested"), parent);
+        let link = doc.insert_builder(InstanceBuilder::new("PackageLink"), parent);
+        doc.insert_builder(InstanceBuilder::new("Configuration").with_name("Settings"), script);
+        let mut layout = paths::Layout::default();
+        layout.refresh(&doc);
+        let placed = layout.scripts.iter().find(|s| s.r == script).unwrap();
+        let mut held = placed.record(&doc, "id").1;
+        assert!(matches!(placed.metadata(&doc, "id", Some(&held)), Cow::Borrowed(value) if std::ptr::eq(value, &held)));
+        assert!(matches!(placed.metadata(&doc, "other", Some(&held)), Cow::Owned(_)));
+        for (r, property, value) in [
+            (script, "RunContext", Variant::Enum(Enum::from_u32(2))),
+            (script, "Attributes", Variant::Attributes(Attributes::new().with("Count", 2.0f64))),
+            (script, "Tags", Variant::Tags(Tags::from(vec!["one".to_string(), "two".to_string()]))),
+            (link, "PackageId", Variant::ContentId(ContentId::from("rbxassetid://42"))),
+        ] {
+            doc.set_prop(r, property, Some(value));
+            let Cow::Owned(updated) = placed.metadata(&doc, "id", Some(&held)) else { panic!("missed {property}") };
+            assert_eq!(updated, placed.record(&doc, "id").1);
+            assert!(matches!(placed.metadata(&doc, "id", Some(&held)), Cow::Owned(_)), "unacknowledged {property}");
+            held = updated;
+        }
+        assert_eq!(held["run_context"], "Client");
+        assert_eq!(held["attributes"]["Count"], json!({"kind":"number", "value":"2"}));
+        assert_eq!(held["tags"], json!(["one", "two"]));
+        assert_eq!(held["package"]["id"], "42");
+        assert_eq!(held["non_script_children"], json!([{"name":"Settings", "class":"Configuration"}]));
+        for key in ["class", "enabled", "ambiguous", "non_script_children", "script_guid"] {
+            let mut different = held.clone();
+            different[key] = json!("different");
+            assert!(matches!(placed.metadata(&doc, "id", Some(&different)), Cow::Owned(_)), "missed {key}");
+        }
     }
 
     fn fixture(name: &str) -> PathBuf {

@@ -2,7 +2,7 @@
 use super::{Doc, Path, PathBuf, Value, api_diagnostics, asset_auth, engine, io, json, overlay, paths, play, simulated_id};
 use kiu_engine::assets::{AssetBudget, AssetKey, AssetKind, AssetRun, AssetScope, AssetSource, AssetStatus, AssetStores, Priority};
 use kiu_gui2d::measure::{FontBytes, FontError, FontSource, FontSourceGuard};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Read, Seek, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -98,7 +98,7 @@ pub(super) unsafe fn guest_support() -> Result<(), String> {
         let dir = PathBuf::from(value);
         let bad = "invalid private guest cache";
         let info = fs::symlink_metadata(&dir).map_err(|_| bad)?;
-        if !dir.is_absolute() || !info.is_dir() || !plain(&info) {
+        if !dir.is_absolute() || !info.is_dir() || !overlay::plain(&info) {
             return Err(bad.into());
         }
         unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", dir) };
@@ -153,6 +153,9 @@ pub(super) fn display(request: &Value, report: Value) -> Value {
         return report;
     }
     let mut result = json!({"ok":report["ok"]});
+    if let Some(phases) = report["time"].get("phases_ms") {
+        result["time"] = json!({"phases_ms": phases});
+    }
     for key in ["mode", "failed_step", "steps_ok", "render_incomplete", "assets_failed", "asset_auth", "error",
                 "reused", "place_cache_hit", "partial"] {
         if let Some(value) = report.get(key) {
@@ -185,7 +188,7 @@ pub(super) fn display(request: &Value, report: Value) -> Value {
 }
 
 pub(super) fn run(
-    request: &Value, temp: &Path, cached: Option<&Doc>, resources: &mut Resources,
+    request: &Value, temp: &Path, cached: Option<&Place>, resources: &mut Resources,
 ) -> Result<Value, String> {
     let mut result = if request["report"] == "verdict" {
         let mut native = request.clone();
@@ -209,45 +212,38 @@ pub(super) fn run(
     Ok(result)
 }
 
-struct Source {
+struct Edit {
     id: kiu_core::Ref,
-    saved: Option<blake3::Hash>,
-    current: Option<blake3::Hash>,
+    script: kiu_core::Instance,
+    digest: Option<blake3::Hash>,
 }
 
+#[derive(Default)]
 struct Scripts {
-    doc: Doc,
-    files: BTreeMap<String, Source>,
-    selected: BTreeSet<String>,
+    /// None for ambiguous paths, which stay ambiguous until the saved place changes.
+    files: Option<BTreeMap<String, kiu_core::Ref>>,
+    edits: BTreeMap<String, Edit>,
 }
 
-fn plain(info: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if info.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    !info.is_symlink()
-}
-
-fn manifest(root: &Path) -> Result<BTreeSet<String>, String> {
-    let mut paths = BTreeSet::new();
+fn manifest(root: &Path) -> Result<BTreeMap<String, usize>, String> {
+    let mut paths = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     let mut entries = 0;
     let mut bytes = 0u64;
+    let marker = root.join(overlay::FOLDER_MARKER);
     let bad = "invalid or oversized local_scripts snapshot";
     while let Some(dir) = pending.pop() {
         let info = fs::symlink_metadata(&dir).map_err(|_| bad)?;
-        if !plain(&info) || !info.is_dir() {
+        if !overlay::plain(&info) || !info.is_dir() {
             return Err(bad.into());
         }
         for entry in fs::read_dir(dir).map_err(|_| bad)? {
             let path = entry.map_err(|_| bad)?.path();
             let info = fs::symlink_metadata(&path).map_err(|_| bad)?;
-            entries += 1;
-            if entries > 50_000 || !plain(&info) {
+            if path != marker || !info.is_file() {
+                entries += 1;
+            }
+            if entries > 50_000 || !overlay::plain(&info) {
                 return Err(bad.into());
             }
             if info.is_dir() {
@@ -258,7 +254,7 @@ fn manifest(root: &Path) -> Result<BTreeSet<String>, String> {
                     return Err(bad.into());
                 }
                 let name = path.strip_prefix(root).map_err(|_| bad)?.to_str().ok_or(bad)?;
-                paths.insert(name.replace(std::path::MAIN_SEPARATOR, "/"));
+                paths.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), info.len() as usize);
             }
         }
     }
@@ -266,71 +262,126 @@ fn manifest(root: &Path) -> Result<BTreeSet<String>, String> {
 }
 
 impl Scripts {
-    fn new(base: &Doc) -> Option<Self> {
-        let doc = engine::scratch_copy(base);
-        let mut layout = paths::Layout::default();
-        layout.refresh(&doc);
+    fn new(doc: &Doc) -> Self {
         let mut files = BTreeMap::new();
-        let mut folded = BTreeSet::new();
-        for item in layout.scripts {
-            let (name, ambiguous) = item.file(&doc);
-            if ambiguous || !folded.insert(name.to_lowercase()) {
-                return None;
+        let scripts = paths::script_files(doc);
+        let mut folded = HashSet::with_capacity(scripts.len());
+        for (id, name, ambiguous) in scripts {
+            if ambiguous || !folded.insert(name.to_ascii_lowercase()) {
+                return Self::default();
             }
-            let saved = match doc.get_raw(item.r, "Source") {
-                Some(kiu_core::Variant::String(value)) => Some(blake3::hash(value.as_bytes())),
-                None => Some(blake3::hash(b"")),
-                _ => None,
-            };
-            files.insert(name, Source { id: item.r, saved, current: saved });
+            files.insert(name, id);
         }
-        Some(Self { doc, files, selected: BTreeSet::new() })
+        Self { files: Some(files), edits: BTreeMap::new() }
     }
 
     // Structural changes, path aliases and ambiguous names retain overlay::apply semantics.
-    fn update(&mut self, root: &Path, selected: BTreeSet<String>) -> Result<Option<(Value, blake3::Hash)>, String> {
-        if !self.selected.is_subset(&selected) || !selected.iter().all(|name| self.files.contains_key(name)) {
-            return Ok(None);
-        }
-        let mut report = overlay::Overlay::default();
-        let mut hash = blake3::Hasher::new();
-        let mut remaining = 128u64 << 20;
-        for (name, source) in &mut self.files {
-            if !selected.contains(name) {
-                report.only_in_place.push(name.clone());
-                continue;
+    fn update(
+        &mut self, base: &Doc, root: &Path, selected: BTreeMap<String, usize>, mut key: Option<&mut blake3::Hasher>,
+    ) -> Result<Option<Value>, String> {
+        let Some(files) = &self.files else { return Ok(None) };
+        let Some(missing) = files.len().checked_sub(selected.len()) else { return Ok(None) };
+        let ids = if missing == 0 {
+            if files.keys().ne(selected.keys()) {
+                return Ok(None);
             }
-            let mut text = String::new();
-            let size = match fs::File::open(root.join(name))
-                .and_then(|file| file.take(remaining + 1).read_to_string(&mut text))
+            files.values().copied().collect()
+        } else {
+            let Some(ids) = selected.keys().map(|name| files.get(name).copied()).collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
+            self.edits.retain(|name, _| selected.contains_key(name));
+            ids
+        };
+        let mut report = overlay::Overlay { create_folders: overlay::create_folders(root)?, ..Default::default() };
+        if let Some(hash) = &mut key {
+            hash.update(b"overlay").update(&[u8::from(report.create_folders)]).update(&(selected.len() as u64).to_le_bytes());
+        }
+        let only_in_place = (missing > 0).then(|| {
+            overlay::listed_paths(files.keys().filter(|name| !selected.contains_key(*name)), missing)
+        });
+        let source = kiu_core::ustr("Source");
+        let mut bytes = Vec::new();
+        let mut remaining = 128u64 << 20;
+        for ((name, expected), id) in selected.into_iter().zip(ids) {
+            bytes.clear();
+            bytes.reserve_exact(expected.min(remaining as usize) + 1);
+            let size = match fs::File::open(root.join(&name))
+                .and_then(|file| file.take(expected as u64 + 1).read_to_end(&mut bytes))
             {
                 Ok(size) => size as u64,
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
                 Err(_) => return Err("cannot read local script".into()),
             };
-            remaining = remaining.checked_sub(size).ok_or("local_scripts exceeds 128 MiB")?;
-            let digest = blake3::hash(text.as_bytes());
-            hash.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes()).update(digest.as_bytes());
-            if source.current != Some(digest) {
-                self.doc.set_prop(source.id, "Source", Some(kiu_core::Variant::String(text)));
-                source.current = Some(digest);
+            if size != expected as u64 {
+                return Err("local script changed during Play preparation".into());
             }
-            if source.current == source.saved {
+            remaining = remaining.checked_sub(size).ok_or("local_scripts exceeds 128 MiB")?;
+            let previous = self.edits.get_mut(&name).filter(|edit| {
+                matches!(edit.script.properties.get(&source), Some(kiu_core::Variant::String(text)) if text.as_bytes() == bytes.as_slice())
+            });
+            let retained = previous.is_some();
+            let same = !retained && match base.get_raw(id, "Source") {
+                Some(kiu_core::Variant::String(text)) => text.as_bytes() == bytes.as_slice(),
+                None => bytes.is_empty(),
+                _ => false,
+            };
+            // The place digest covers saved sources. Reuse an edit digest only after comparing every byte.
+            let mut digest = None;
+            if let Some(hash) = &mut key {
+                hash.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes()).update(&[u8::from(same)]);
+                if !same {
+                    let slot = previous.map_or(&mut digest, |edit| &mut edit.digest);
+                    hash.update(slot.get_or_insert_with(|| blake3::hash(&bytes)).as_bytes());
+                }
+            }
+            if same {
+                self.edits.remove(&name);
                 report.same += 1;
             } else {
-                report.changed.push(name.clone());
+                if !retained {
+                    let Ok(text) = overlay::take_text(&mut bytes) else { return Ok(None) };
+                    let mut script = base.get(id).ok_or("missing saved script")?.clone();
+                    script.properties.insert(source, kiu_core::Variant::String(text));
+                    self.edits.insert(name.clone(), Edit { id, script, digest });
+                }
+                report.changed.push(name);
             }
         }
-        self.selected = selected;
-        Ok(Some((report.report(), hash.finalize())))
+        Ok(Some(report.report_with_missing(only_in_place)))
     }
 }
 
-struct Place {
+pub(super) struct Place {
     path: PathBuf,
+    size: u64,
     digest: blake3::Hash,
     base: Doc,
     scripts: Option<Scripts>,
+}
+
+impl Place {
+    pub(super) fn saved(&self) -> &Doc {
+        &self.base
+    }
+
+    pub(super) fn apply_scripts(&self, copy: &mut Doc) -> Result<(), String> {
+        if let Some(scripts) = &self.scripts {
+            for edit in scripts.edits.values() {
+                let instance = copy.dom.get_by_ref_mut_keeping_id(edit.id).ok_or("missing script in Play copy")?;
+                let saved = self.base.get(edit.id).ok_or("missing saved script")?;
+                if instance.properties.shares_storage_with(&saved.properties) {
+                    instance.properties = edit.script.properties.clone();
+                } else {
+                    // clone_dom can detach the map to repair a duplicate UniqueId from XML.
+                    let source = kiu_core::ustr("Source");
+                    let text = edit.script.properties.get(&source).ok_or("missing edited source")?;
+                    instance.properties.insert(source, text.clone());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Recent {
@@ -436,7 +487,6 @@ impl Resources {
         frame
     }
 
-    /// After the report left.
     fn rest(&self) {
         play::settle();
         let pool = self.pool.as_ref().map(|(_, pool)| pool.clone());
@@ -590,9 +640,10 @@ impl Worker {
         if !info.is_file() || info.len() > MAX_PLACE {
             return Err(error.into());
         }
-        if let Some(place) = &self.place && place.path == path {
+        let size = info.len();
+        if let Some(place) = &self.place && place.path == path && place.size == size {
             // Validate the content without allocating a second place-sized buffer.
-            let mut reader = (&mut input).take(info.len() + 1);
+            let mut reader = (&mut input).take(size + 1);
             let mut hash = blake3::Hasher::new();
             hash.update_reader(&mut reader).map_err(|_| error)?;
             if reader.limit() != 1 {
@@ -605,16 +656,17 @@ impl Worker {
         }
         self.place = None;
         self.recent = None;
-        let mut bytes = Vec::with_capacity(info.len() as usize);
-        input.take(MAX_PLACE + 1).read_to_end(&mut bytes).map_err(|_| error)?;
-        if bytes.len() as u64 != info.len() {
+        let mut bytes = Vec::with_capacity(size as usize + 1);
+        input.take(size + 1).read_to_end(&mut bytes).map_err(|_| error)?;
+        if bytes.len() as u64 != size {
             return Err(error.into());
         }
         let digest = blake3::hash(&bytes);
         let mut dom = io::read_dom(&bytes).map_err(|_| error)?;
+        drop(bytes);
         io::ensure_services(&mut dom);
         let base = Doc::new(dom);
-        self.place = Some(Place { path: path.to_owned(), digest, base, scripts: None });
+        self.place = Some(Place { path: path.to_owned(), size, digest, base, scripts: None });
         Ok(false)
     }
 
@@ -625,34 +677,35 @@ impl Worker {
         }
         let hit = self.load(file)?;
         let place = self.place.as_mut().unwrap();
-        let mut reuse = reusable(&request);
+        let mut key = reusable(&request).then(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(env!("CARGO_PKG_VERSION").as_bytes()).update(place.digest.as_bytes());
+            hash
+        });
         let forced = request["force"] == true;
         request.as_object_mut().unwrap().remove("force");
-        let mut hash = blake3::Hasher::new();
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes()).update(place.digest.as_bytes());
         let mut overlay = None;
         if let Some(path) = request["local_scripts"].as_str() {
             let root = Path::new(path);
             let selected = manifest(root)?;
-            if place.scripts.as_ref().is_none_or(|s| !s.selected.is_subset(&selected)) {
-                place.scripts = Scripts::new(&place.base);
-            }
-            if let Some(scripts) = &mut place.scripts
-                && let Some((report, digest)) = scripts.update(root, selected)?
-            {
+            let scripts = place.scripts.get_or_insert_with(|| Scripts::new(&place.base));
+            if let Some(report) = scripts.update(&place.base, root, selected, key.as_mut())? {
                 overlay = Some(report);
-                hash.update(b"overlay").update(digest.as_bytes());
                 request.as_object_mut().unwrap().remove("local_scripts");
             } else {
-                reuse = false;
-                place.scripts = None;
+                key = None;
             }
-        } else {
-            place.scripts = None;
         }
-        hash.update(b"request").update(&serde_json::to_vec(&request).map_err(|_| "invalid request")?);
-        let key = hash.finalize();
-        if reuse && !forced && let Some(recent) = &self.recent
+        if overlay.is_none() && let Some(scripts) = &mut place.scripts {
+            scripts.edits.clear();
+        }
+        let key = if let Some(mut hash) = key {
+            hash.update(b"request").update(&serde_json::to_vec(&request).map_err(|_| "invalid request")?);
+            Some(hash.finalize())
+        } else {
+            None
+        };
+        if let Some(key) = key && !forced && let Some(recent) = &self.recent
             && recent.key == key && recent.at.elapsed() < Duration::from_secs(30)
         {
             let mut result = recent.report.clone();
@@ -661,13 +714,12 @@ impl Worker {
             return Ok(display(&request, result));
         }
         self.recent = None;
-        let doc = place.scripts.as_ref().map_or(&place.base, |s| &s.doc);
-        let mut result = run(&request, temp, Some(doc), &mut self.resources)?;
+        let mut result = run(&request, temp, Some(place), &mut self.resources)?;
         if let Some(report) = overlay {
             result["local_scripts"] = report;
         }
         result["place_cache_hit"] = json!(hit);
-        if reuse && clean(&result) && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 64 << 10) {
+        if let Some(key) = key && clean(&result) && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 64 << 10) {
             self.recent = Some(Recent { key, at: Instant::now(), report: result.clone() });
         }
         Ok(display(&request, result))
@@ -843,6 +895,136 @@ mod tests {
         changed[0] = 0;
         fs::write(&file, changed).unwrap();
         assert!(worker.load(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resident_overlays_share_only_clean_script_properties_and_forget_removed_files() {
+        use kiu_core::Variant;
+        let dir = super::super::scratch().unwrap();
+        let mut base = Doc::new(io::new_place(false));
+        let workspace = base.service("Workspace").unwrap();
+        let id = base.create("ModuleScript", workspace);
+        base.set_name(id, "Data");
+        let saved = Variant::String("saved".into());
+        base.set_prop(id, "Source", Some(saved.clone()));
+        let scripts = Some(Scripts::new(&base));
+        let mut place = Place { path: dir.join("unused.rbxl"), size: 0, digest: blake3::hash(b""), base, scripts };
+        let file = "Workspace/Data.luau";
+        fs::create_dir(dir.join("Workspace")).unwrap();
+        let refresh = |place: &mut Place| {
+            let names = manifest(&dir).unwrap();
+            let mut key = blake3::Hasher::new();
+            let report = place.scripts.as_mut().unwrap().update(&place.base, &dir, names, Some(&mut key)).unwrap()?;
+            Some((report, key.finalize()))
+        };
+        let play_copy = |place: &Place| {
+            let mut copy = engine::scratch_copy(place.saved());
+            assert_eq!(copy.get_raw(id, "Source"), Some(&saved));
+            place.apply_scripts(&mut copy).unwrap();
+            copy
+        };
+        fs::write(dir.join(file), "edited").unwrap();
+        let (report, digest) = refresh(&mut place).unwrap();
+        assert_eq!(report["changed"], json!([file]));
+        let mut first = play_copy(&place);
+        assert_eq!(first.get_raw(id, "Source"), Some(&Variant::String("edited".into())));
+        assert_eq!(refresh(&mut place).unwrap().1, digest);
+        let second = play_copy(&place);
+        assert!(first.get(id).unwrap().properties.shares_storage_with(&second.get(id).unwrap().properties));
+        first.set_prop(id, "Source", None);
+        assert_eq!(second.get_raw(id, "Source"), Some(&Variant::String("edited".into())));
+        assert_eq!(place.base.get_raw(id, "Source"), Some(&saved));
+
+        fs::write(dir.join(file), "second").unwrap();
+        assert_ne!(refresh(&mut place).unwrap().1, digest);
+        assert_eq!(play_copy(&place).get_raw(id, "Source"), Some(&Variant::String("second".into())));
+        fs::remove_file(dir.join(file)).unwrap();
+        assert_eq!(refresh(&mut place).unwrap().0["only_in_place"], json!([file]));
+        assert_eq!(play_copy(&place).get_raw(id, "Source"), Some(&saved));
+        fs::write(dir.join(file), "edited").unwrap();
+        assert_eq!(refresh(&mut place).unwrap().1, digest);
+        fs::write(dir.join(file), "saved").unwrap();
+        assert_eq!(refresh(&mut place).unwrap().0["same"], 1);
+        assert_eq!(play_copy(&place).get_raw(id, "Source"), Some(&saved));
+        fs::write(dir.join("Workspace/New.luau"), "new").unwrap();
+        assert!(refresh(&mut place).is_none());
+        fs::remove_file(dir.join(file)).unwrap();
+        assert!(refresh(&mut place).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resident_overlay_preserves_unique_ids_repaired_by_the_play_copy() {
+        use kiu_core::Variant;
+        let mut base = Doc::new(io::new_place(false));
+        let workspace = base.service("Workspace").unwrap();
+        let id = base.create("ModuleScript", workspace);
+        let duplicate = rbx_types::UniqueId::nil();
+        base.set_prop(workspace, "UniqueId", Some(Variant::UniqueId(duplicate)));
+        base.set_prop(id, "UniqueId", Some(Variant::UniqueId(duplicate)));
+        let mut script = base.get(id).unwrap().clone();
+        let edited = Variant::String("edited".into());
+        script.properties.insert(kiu_core::ustr("Source"), edited.clone());
+        let mut scripts = Scripts::new(&base);
+        scripts.edits.insert("Workspace/ModuleScript.luau".into(), Edit { id, script, digest: None });
+        let place = Place { path: PathBuf::new(), size: 0, digest: blake3::hash(b""), base, scripts: Some(scripts) };
+        let mut copy = engine::scratch_copy(place.saved());
+        let repaired = copy.dom.get_unique_id(id).unwrap();
+        assert_ne!(repaired, duplicate);
+        place.apply_scripts(&mut copy).unwrap();
+        assert_eq!(copy.dom.get_unique_id(id), Some(repaired));
+        assert_eq!(copy.get_raw(id, "Source"), Some(&edited));
+        assert_eq!(place.saved().dom.get_unique_id(id), Some(duplicate));
+    }
+
+    #[test]
+    fn sparse_overlays_match_full_reports_and_key_even_unchanged_selections() {
+        let dir = super::super::scratch().unwrap();
+        let mut base = Doc::new(io::new_place(false));
+        let workspace = base.service("Workspace").unwrap();
+        fs::create_dir(dir.join("Workspace")).unwrap();
+        for index in 0..32 {
+            let id = base.create("ModuleScript", workspace);
+            base.set_name(id, &format!("Item{index:02}"));
+            base.set_prop(id, "Source", Some(kiu_core::Variant::String("saved".into())));
+        }
+        let mut scripts = Scripts::new(&base);
+        let update = |scripts: &mut Scripts| {
+            let mut key = blake3::Hasher::new();
+            let names = manifest(&dir).unwrap();
+            let actual = scripts.update(&base, &dir, names, Some(&mut key)).unwrap().unwrap();
+            let expected = overlay::apply(&mut engine::scratch_copy(&base), &dir).unwrap().report();
+            assert_eq!(actual.to_string(), expected.to_string());
+            key.finalize()
+        };
+        let first = dir.join("Workspace/Item01.luau");
+        let last = dir.join("Workspace/Item31.luau");
+        fs::write(&first, "saved").unwrap();
+        let initial = update(&mut scripts);
+        fs::rename(&first, &last).unwrap();
+        let renamed = update(&mut scripts);
+        assert_ne!(renamed, initial);
+        fs::write(&first, "edit1").unwrap();
+        let preview = scripts.update(&base, &dir, manifest(&dir).unwrap(), None).unwrap().unwrap();
+        assert_eq!(preview["same"], 1);
+        assert!(scripts.edits.values().next().unwrap().digest.is_none());
+        let edited = update(&mut scripts);
+        assert_eq!(scripts.edits.len(), 1);
+        assert!(scripts.edits.values().next().unwrap().digest.is_some());
+        assert_eq!(update(&mut scripts), edited);
+        fs::write(&first, "edit2").unwrap();
+        let replaced = update(&mut scripts);
+        assert_ne!(replaced, edited);
+        fs::write(dir.join(".sw-create-folders"), b"1\n").unwrap();
+        assert_ne!(update(&mut scripts), replaced);
+        fs::remove_file(&first).unwrap();
+        update(&mut scripts);
+        assert!(scripts.edits.is_empty());
+        let stale = manifest(&dir).unwrap();
+        fs::write(&last, [0xff]).unwrap();
+        assert!(scripts.update(&base, &dir, stale, None).is_err());
+        assert!(scripts.update(&base, &dir, manifest(&dir).unwrap(), None).unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

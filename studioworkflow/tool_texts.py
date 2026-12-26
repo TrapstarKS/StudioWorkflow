@@ -252,6 +252,15 @@ ASSETS = {
 }
 FIELDS = {
     "play_test": {**ASSETS,
+        "validate_only": "Check request structure and local paths offline. No Play, bridge, export or task charge.",
+        "worker": "Use auto by default or dedicated for a separate process without requiring perf.",
+        "task": "Label for a configured Play budget. Admission uses an attempt even if preparation fails.",
+        "queue_wait": "Seconds to wait for a Play slot (default 0). The separate wait controls how long MCP waits.",
+        "save_report": "Keep a compact summary in this workspace and return report_id for later comparison.",
+        "baseline": "Compare errors with a report_id from the same scenario in this workspace. Failures still count.",
+        "sheet": "Make an HTML contact sheet from capture steps.",
+        "script_root": "Use a workspace script directory in place of local_scripts.",
+        "create_folders": "Create missing parent folders in the Play copy for script_root or local_scripts.",
         "replication": "Start with file, replication and steps. Only a catalog accepts place for workspace routing. "
                        "Use a trusted disposable local .rbxl or .rbxlx without links or .. components. No source, "
                        "profile, perf, players, HTTP or top-level wait. latency_frames applies each way at 60 Hz. "

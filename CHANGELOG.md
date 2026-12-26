@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8.6 · Windows x64, Linux x64 and experimental macOS arm64
+
+See [what 1.8.6 changes](docs/release-1.8.6.md).
+
+- Play sessions share a configurable queue. Check scenarios before startup and track attempts per task.
+- Compare Play reports, distinguish step failures from incomplete renders and review captures on a contact sheet.
+- Run up to 64 read-only place queries in one batch. Reuse the reader across queries and limit memory used by property lookups.
+- Inspect selected binaries, recover stopped legacy observer records and compare scripts with a saved version.
+- Guard the target place by ID and report a busy publish without automatically sending it again.
+
 ## 1.8.5 · Windows x64 and Linux x64
 
 See [what 1.8.5 changes](docs/release-1.8.5.md).

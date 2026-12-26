@@ -3,7 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-__version__ = "1.8.5"
+__version__ = "1.8.6"
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 

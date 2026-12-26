@@ -32,9 +32,11 @@ use rbx_dom_weak::types::{Content, ContentType, Matrix3, Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::fs::{File, Metadata};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -93,6 +95,9 @@ impl GetOptions {
     }
 
     fn page(self, text: &str) -> (Value, Option<Value>) {
+        if !self.paged && text.len() <= self.max_chars {
+            return (Value::String(text.into()), None);
+        }
         let total = text.chars().count();
         let count = total.saturating_sub(self.offset).min(self.max_chars);
         let end = self.offset + count;
@@ -101,13 +106,34 @@ impl GetOptions {
             "offset": self.offset, "returned_chars": count, "total_chars": total,
             "truncated": more, "next_offset": more.then_some(end),
         }));
-        let value = if count == 0 {
-            String::new()
-        } else {
-            text.chars().skip(self.offset).take(count).collect()
-        };
-        (Value::String(value), page)
+        let slice = char_slice(text, total, self.offset, self.max_chars);
+        (Value::String(slice.into()), page)
     }
+}
+
+/// Scalar offsets, with total already counted for the response.
+fn char_slice(text: &str, total: usize, offset: usize, limit: usize) -> &str {
+    let count = total.saturating_sub(offset).min(limit);
+    if count == 0 {
+        return "";
+    }
+    if count == total {
+        return text;
+    }
+    let end = offset + count;
+    if total == text.len() {
+        return &text[offset..end];
+    }
+    // Include the final boundary so either end can be reached from the nearer edge.
+    let mut boundaries = text.char_indices().map(|(at, _)| at).chain(std::iter::once(text.len()));
+    let bytes = if offset <= total - end {
+        let start = boundaries.nth(offset).unwrap();
+        start..boundaries.nth(count - 1).unwrap()
+    } else {
+        let stop = boundaries.nth_back(total - end).unwrap();
+        boundaries.nth_back(count - 1).unwrap()..stop
+    };
+    &text[bytes]
 }
 
 // computed property -> the one files store
@@ -120,61 +146,94 @@ enum Format {
 }
 
 fn format_of(path: &str) -> Result<Format, String> {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match extension.as_str() {
-        "rbxl" | "rbxm" => Ok(Format::Binary),
-        "rbxlx" | "rbxmx" => Ok(Format::Xml),
-        _ => Err(format!("unsupported file extension for {path}: use .rbxl, .rbxm, .rbxlx or .rbxmx")),
+    let extension = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if extension.eq_ignore_ascii_case("rbxl") || extension.eq_ignore_ascii_case("rbxm") {
+        Ok(Format::Binary)
+    } else if extension.eq_ignore_ascii_case("rbxlx") || extension.eq_ignore_ascii_case("rbxmx") {
+        Ok(Format::Xml)
+    } else {
+        Err(format!("unsupported file extension for {path}: use .rbxl, .rbxm, .rbxlx or .rbxmx"))
     }
 }
 
-fn load(path: &str) -> Result<Box<dyn Tree>, String> {
-    let format = format_of(path)?;
-    let mut file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+fn load(path: &str, format: Format, mut file: File, size: u64) -> Result<Box<dyn Tree>, String> {
+    if size > place::MAX_FILE as u64 {
+        let kind = if format == Format::Xml { "XML" } else { "binary" };
+        return Err(format!("cannot decode {kind} place or model: the file is larger than any place"));
+    }
     if format == Format::Xml {
-        let dom = rbx_xml::from_reader_default(BufReader::new(file)).map_err(|_| "cannot decode XML place or model")?;
+        let dom = rbx_xml::from_reader_default(BufReader::new(file.take(size))).map_err(|_| "cannot decode XML place or model")?;
         return Ok(Box::new(Dom::new(dom)));
     }
-    if file.metadata().is_ok_and(|metadata| metadata.len() > place::MAX_FILE as u64) {
-        return Err("cannot decode binary place or model: the file is larger than any place".into());
+    // The file can grow between metadata and EOF.
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    (&mut file).take(size + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() as u64 != size {
+        return Err(format!("cannot read {path}: file changed while reading"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
     match Place::open(bytes) {
         Ok(place) => Ok(Box::new(place)),
         Err(Refusal::Broken(why)) => Err(format!("cannot decode binary place or model: {why}")),
         Err(Refusal::Unusual) => {
-            let file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-            // it panics on some malformed files
-            let read = std::panic::catch_unwind(|| rbx_binary::from_reader(BufReader::new(file)));
+            file.rewind().map_err(|e| format!("cannot read {path}: {e}"))?;
+            // rbx_binary panics on some malformed files.
+            let read = std::panic::catch_unwind(|| rbx_binary::from_reader(BufReader::new(file.take(size))));
             let dom = read.ok().and_then(Result::ok).ok_or("cannot decode binary place or model")?;
             Ok(Box::new(Dom::new(dom)))
         }
     }
 }
 
-// mtime and size
-type Stamp = (Option<SystemTime>, u64);
+#[derive(PartialEq)]
+struct Stamp {
+    modified: SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    // A rewrite preserving size, write time and creation time can still go unnoticed on Windows.
+    #[cfg(not(unix))]
+    created: SystemTime,
+}
+
+fn stamp(metadata: &Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(Stamp {
+        modified: metadata.modified().ok()?,
+        size: metadata.len(),
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        #[cfg(not(unix))]
+        created: metadata.created().ok()?,
+    })
+}
 
 #[derive(Default)]
 struct Cache {
-    entry: Option<(String, Stamp, Box<dyn Tree>)>,
+    entry: Option<(String, Option<Stamp>, Box<dyn Tree>)>,
     loads: usize,
 }
 
 impl Cache {
     fn tree(&mut self, path: &str) -> Result<&dyn Tree, String> {
-        format_of(path)?;
-        let metadata = std::fs::metadata(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-        let stamp = (metadata.modified().ok(), metadata.len());
-        if !self.entry.as_ref().is_some_and(|(file, seen, _)| file == path && *seen == stamp) {
+        let format = format_of(path)?;
+        let error = |e| format!("cannot open {path}: {e}");
+        let current = || std::fs::metadata(path).map(|metadata| stamp(&metadata)).map_err(error);
+        let cached = match &self.entry {
+            Some((file, Some(seen), _)) if file == path => current()?.as_ref() == Some(seen),
+            _ => false,
+        };
+        if !cached {
+            let file = File::open(path).map_err(error)?;
+            let metadata = file.metadata().map_err(error)?;
+            let opened = stamp(&metadata);
             // drop the old one first; a decoded XML place is many times its file size
             self.entry = None;
-            self.entry = Some((path.to_string(), stamp, load(path)?));
+            let tree = load(path, format, file, metadata.len())?;
+            if current()? != opened {
+                return Err(format!("cannot read {path}: file changed while reading"));
+            }
+            self.entry = Some((path.to_string(), opened, tree));
             self.loads += 1;
         }
         Ok(self.entry.as_ref().expect("the file was just read").2.as_ref())
@@ -186,32 +245,50 @@ fn descriptor(class: &str, property: &str) -> Option<&'static PropertyDescriptor
     database.superclasses_iter(database.classes.get(class)?).find_map(|class| class.properties.get(property))
 }
 
+fn enum_name(name: &str, value: u32) -> Option<&'static str> {
+    type Items = HashMap<u32, &'static str>;
+    thread_local! {
+        static BY_NUMBER: RefCell<HashMap<&'static str, Items>> = RefCell::new(HashMap::new());
+    }
+    BY_NUMBER.with_borrow_mut(|known| {
+        if let Some(items) = known.get(name) {
+            return items.get(&value).copied();
+        }
+        // Only the bundled database supplies keys. Aliases share the lexically first name.
+        let enumeration = rbx_reflection_database::get_bundled().enums.get(name)?;
+        let mut items = Items::with_capacity(enumeration.items.len());
+        for (&item, &number) in &enumeration.items {
+            items.entry(number).and_modify(|old| *old = (*old).min(item)).or_insert(item);
+        }
+        let item = items.get(&value).copied();
+        known.insert(enumeration.name, items);
+        item
+    })
+}
+
 // "Enum.Technology.Future", or the bare number when this build does not know the item
 fn enum_item(name: Option<&str>, value: u32) -> Value {
     let item = name.and_then(|name| {
-        let items = &rbx_reflection_database::get_bundled().enums.get(name)?.items;
-        // old and new item names can share a value; min keeps the pick stable across runs
-        let item = items.iter().filter(|(_, number)| **number == value).map(|(item, _)| *item).min()?;
+        let item = enum_name(name, value)?;
         Some(format!("Enum.{name}.{item}"))
     });
     item.map(Value::String).unwrap_or_else(|| json!(value))
 }
 
-fn stored_name(tree: &dyn Tree, id: Id, property: &str) -> Option<&'static str> {
-    let stored = |name: &str| tree.value(id, name).is_some();
-    if property == "AttributesSerialize" && stored("Attributes") {
-        return Some("Attributes");
+fn stored_name<'a>(tree: &'a dyn Tree, id: Id, property: &str) -> Option<(&'static str, Cow<'a, Variant>)> {
+    let stored = |name: &'static str| tree.read(id, name).map(|value| (name, value));
+    if property == "AttributesSerialize" && let Some(found) = stored("Attributes") {
+        return Some(found);
     }
     let known = descriptor(tree.class(id), property).and_then(|descriptor| match &descriptor.kind {
-        PropertyKind::Alias { alias_for } => Some(*alias_for),
-        PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(name) } => Some(*name),
+        PropertyKind::Alias { alias_for } => stored(alias_for),
+        PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(name) } => stored(name),
         PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } => {
-            migration.new_property_names().iter().copied().find(|name| stored(name))
+            migration.new_property_names().iter().copied().find_map(stored)
         }
         _ => None,
     });
-    let computed = || COMPUTED.iter().find(|(name, _)| *name == property).map(|(_, from)| *from);
-    known.filter(|name| stored(name)).or_else(computed).filter(|name| stored(name))
+    known.or_else(|| COMPUTED.iter().find(|(name, _)| *name == property).and_then(|(_, from)| stored(from)))
 }
 
 // None is the root of the file, which no reader numbers
@@ -224,11 +301,15 @@ fn class_of(tree: &dyn Tree, id: Option<Id>) -> &str {
 }
 
 /// These and all that is below them, level by level.
-fn below<'a>(tree: &'a dyn Tree, ids: &[Id]) -> impl Iterator<Item = Id> + use<'a> {
-    let mut queue: VecDeque<Id> = ids.iter().copied().collect();
+fn below<'a>(tree: &'a dyn Tree, ids: &'a [Id]) -> impl Iterator<Item = Id> + use<'a> {
+    let mut first = ids.iter().copied();
+    let mut queue = VecDeque::new();
     std::iter::from_fn(move || {
-        let id = queue.pop_front()?;
-        queue.extend(tree.children(id));
+        let id = first.next().or_else(|| queue.pop_front())?;
+        let children = tree.children(id);
+        if !children.is_empty() {
+            queue.extend(children);
+        }
         Some(id)
     })
 }
@@ -255,12 +336,15 @@ fn resolve(tree: &dyn Tree, path: &str) -> Result<(Option<Id>, bool), String> {
 fn follow(tree: &dyn Tree, path: &str) -> Result<(Option<Id>, bool), String> {
     let mut found = None;
     let mut furthest = (None, path);
-    // an instance, what is left of the path below it, and whether it has a namesake
     let mut open = vec![(None, Some(path), false)];
+    let mut next: Vec<(Id, usize)> = Vec::new();
     while let Some((id, rest, twins)) = open.pop() {
         let Some(rest) = rest else {
             if let Some((first, _)) = found {
                 return Ok((first, true));
+            }
+            if twins {
+                return Ok((id, true));
             }
             found = Some((id, twins));
             continue;
@@ -268,9 +352,17 @@ fn follow(tree: &dyn Tree, path: &str) -> Result<(Option<Id>, bool), String> {
         if rest.len() < furthest.1.len() {
             furthest = (id, rest);
         }
-        let mut next: Vec<(Id, usize)> = children_of(tree, id).iter().map(|child| (*child, tree.name(*child)))
+        if !rest.contains('.') {
+            let mut hits = children_of(tree, id).iter().copied().filter(|child| tree.name(*child) == rest);
+            if let Some(child) = hits.next() {
+                open.push((Some(child), None, twins || hits.next().is_some()));
+            }
+            continue;
+        }
+        next.clear();
+        next.extend(children_of(tree, id).iter().map(|child| (*child, tree.name(*child)))
             .filter(|(_, name)| rest.strip_prefix(name).is_some_and(|after| after.is_empty() || after.starts_with('.')))
-            .map(|(child, name)| (child, name.len())).collect();
+            .map(|(child, name)| (child, name.len())));
         next.sort_by_key(|(_, length)| *length);
         for (at, (child, length)) in next.iter().enumerate().rev() {
             let same = |other: Option<&(Id, usize)>| other.is_some_and(|(_, other)| other == length);
@@ -294,16 +386,6 @@ fn get_str<'a>(request: &'a Value, key: &str) -> Option<&'a str> {
     request.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn node(tree: &dyn Tree, id: Id, depth: usize) -> Value {
-    json!({
-        "name": tree.name(id),
-        "class": tree.class(id),
-        "path": path_of(tree, Some(id)),
-        "children": tree.children(id).len(),
-        "depth": depth,
-    })
-}
-
 fn list(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
     let (start, ambiguous) = resolve(tree, get_str(request, "path").unwrap_or(""))?;
     let max_depth = get_usize(request, "depth", 2).max(1);
@@ -311,28 +393,57 @@ fn list(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
     let mut nodes = Vec::new();
     let mut truncated = false;
     let top = children_of(tree, start);
-    let mut stack: Vec<(Id, usize)> = top.iter().rev().map(|id| (*id, 1)).collect();
-    while let Some((id, depth)) = stack.pop() {
+    let mut path = path_of(tree, start);
+    let base = path.len();
+    // One cursor and path prefix per level, even for a very wide folder.
+    let mut stack = vec![(top.iter(), base)];
+    while let Some((siblings, prefix)) = stack.last_mut() {
+        let Some(&id) = siblings.next() else {
+            stack.pop();
+            continue;
+        };
         if nodes.len() >= limit {
             truncated = true;
             break;
         }
-        nodes.push(node(tree, id, depth));
-        if depth < max_depth {
-            stack.extend(tree.children(id).iter().rev().map(|id| (*id, depth + 1)));
+        path.truncate(*prefix);
+        let depth = stack.len();
+        if depth > 1 || start.is_some() {
+            path.push('.');
+        }
+        let name = tree.name(id);
+        path.push_str(name);
+        let children = tree.children(id);
+        nodes.push(json!({
+            "name": name,
+            "class": tree.class(id),
+            "path": path.as_str(),
+            "children": children.len(),
+            "depth": depth,
+        }));
+        if depth < max_depth && !children.is_empty() {
+            stack.push((children.iter(), path.len()));
         }
     }
     let mut result = json!({
-        "path": path_of(tree, start),
+        "path": &path[..base],
         "class": class_of(tree, start),
         "children": top.len(),
-        "nodes": nodes,
-        "truncated": truncated,
     });
+    result["nodes"] = Value::Array(nodes);
+    result["truncated"] = Value::Bool(truncated);
     if ambiguous {
         result["ambiguous"] = json!(true);
     }
     Ok(result)
+}
+
+fn name_matches(text: &str, lowercase: &str) -> bool {
+    // Keep Unicode casing and avoid a quadratic search on unusually long names.
+    if text.len() > 128 || !text.is_ascii() {
+        return text.to_lowercase().contains(lowercase);
+    }
+    lowercase.is_empty() || text.as_bytes().windows(lowercase.len()).any(|part| part.eq_ignore_ascii_case(lowercase.as_bytes()))
 }
 
 fn find(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
@@ -349,19 +460,20 @@ fn find(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
         if class.is_some_and(|c| tree.class(id) != c) {
             continue;
         }
-        if name.as_ref().is_some_and(|n| !tree.name(id).to_lowercase().contains(n.as_str())) {
+        if name.as_ref().is_some_and(|n| !name_matches(tree.name(id), n)) {
             continue;
         }
         total += 1;
         if matches.len() < limit {
-            matches.push(json!({
-                "name": tree.name(id),
-                "class": tree.class(id),
-                "path": path_of(tree, Some(id)),
-            }));
+            let mut row = json!({"name": tree.name(id), "class": tree.class(id)});
+            row["path"] = Value::String(path_of(tree, Some(id)));
+            matches.push(row);
         }
     }
-    let mut result = json!({"matches": matches, "total": total, "truncated": total > limit});
+    let mut result = json!({});
+    result["matches"] = Value::Array(matches);
+    result["total"] = json!(total);
+    result["truncated"] = Value::Bool(total > limit);
     if ambiguous {
         result["ambiguous"] = json!(true);
     }
@@ -467,7 +579,7 @@ fn render(value: &Variant, kind: Option<&str>, target: &dyn Fn(bool) -> Value) -
     }
 }
 
-fn get(tree: &dyn Tree, request: &Value, options: GetOptions) -> Result<Value, String> {
+fn get<'a>(tree: &'a dyn Tree, request: &Value, options: GetOptions) -> Result<Value, String> {
     let path = get_str(request, "path").ok_or("get needs path")?;
     let (id, ambiguous) = resolve(tree, path)?;
     let wanted = request.get("properties").and_then(Value::as_array);
@@ -477,44 +589,61 @@ fn get(tree: &dyn Tree, request: &Value, options: GetOptions) -> Result<Value, S
     let mut pages = Map::new();
     let mut attribute_info = Map::new();
     let mut next_offset = None;
+    let mut source_length = None;
     let mut missing = Vec::new();
     let mut stored_as = Map::new();
-    let mut select = |name: &str| {
+    let mut select = |name: &str, fetched: Option<Cow<'a, Variant>>| {
         if name.eq_ignore_ascii_case("Source") && !requested(name) {
             return false;
         }
         if properties.contains_key(name) {
             return true;
         }
-        if let Some((id, value)) = id.and_then(|id| Some((id, tree.value(id, name)?))) {
+        let Some(id) = id else { return false };
+        let mut select_text = |text: &str, is_source: bool| {
+            let (slice, page) = options.page(text);
+            if is_source {
+                source_length = Some(page.as_ref().map(|page| page["total_chars"].clone())
+                    .unwrap_or_else(|| json!(text.chars().count())));
+            }
+            if let Some(page) = page {
+                if page["truncated"] == true {
+                    next_offset = Some(options.offset + options.max_chars);
+                    truncated.insert(name.into(), page["total_chars"].clone());
+                }
+                pages.insert(name.into(), page);
+            }
+            properties.insert(name.into(), slice);
+        };
+        if name == "Source" && fetched.is_none() && tree.visit_string(id, name, &mut |text| select_text(text, true)) {
+            return true;
+        }
+        if let Some(value) = fetched.or_else(|| tree.read(id, name)) {
+            let value = value.as_ref();
             if matches!(name, "Attributes" | "AttributesSerialize") || matches!(value, Variant::Attributes(_)) {
                 if !options.decode_attributes && wanted.is_none() {
                     return false;
                 }
-                let output = attributes::read(&value, options, &mut attribute_info);
+                let output = attributes::read(value, options, &mut attribute_info);
                 if attribute_info.get("attribute_next_offset").is_some_and(Value::is_number) {
                     next_offset = Some(options.offset + options.max_chars);
                 }
                 properties.insert(name.to_string(), output);
                 return true;
             }
-            if let Some(text) = text_of(&value) {
-                let (slice, page) = options.page(text);
-                if let Some(page) = page {
-                    if page["truncated"] == true {
-                        next_offset = Some(options.offset + options.max_chars);
-                        truncated.insert(name.into(), page["total_chars"].clone());
-                    }
-                    pages.insert(name.into(), page);
-                }
-                properties.insert(name.into(), slice);
+            if let Some(text) = text_of(value) {
+                select_text(text, name == "Source" && matches!(value, Variant::String(_)));
                 return true;
             }
-            let kind = match descriptor(tree.class(id), name).map(|descriptor| &descriptor.data_type) {
-                Some(DataType::Enum(kind)) => Some(*kind),
-                _ => None,
+            let kind = if matches!(value, Variant::Enum(_)) {
+                match descriptor(tree.class(id), name).map(|descriptor| &descriptor.data_type) {
+                    Some(DataType::Enum(kind)) => Some(*kind),
+                    _ => None,
+                }
+            } else {
+                None
             };
-            properties.insert(name.to_string(), render(&value, kind, &|known| target(tree, id, name, known)));
+            properties.insert(name.to_string(), render(value, kind, &|known| target(tree, id, name, known)));
             true
         } else {
             false
@@ -526,20 +655,21 @@ fn get(tree: &dyn Tree, request: &Value, options: GetOptions) -> Result<Value, S
                 if name == "Name" || name == "ClassName" {
                     continue;
                 }
-                if select(name) {
+                if select(name, None) {
                     continue;
                 }
-                match id.and_then(|id| stored_name(tree, id, name)) {
-                    Some(stored) if select(stored) => {
-                        stored_as.insert(name.to_owned(), json!(stored));
-                    }
-                    _ => missing.push(name),
+                if let Some((stored, value)) = id.and_then(|id| stored_name(tree, id, name))
+                    && select(stored, Some(value))
+                {
+                    stored_as.insert(name.to_owned(), json!(stored));
+                } else {
+                    missing.push(name);
                 }
             }
         }
         None => {
             for name in id.map(|id| tree.stored(id)).into_iter().flatten() {
-                select(name);
+                select(name, None);
             }
         }
     }
@@ -548,12 +678,12 @@ fn get(tree: &dyn Tree, request: &Value, options: GetOptions) -> Result<Value, S
         "name": id.map_or("DataModel", |id| tree.name(id)),
         "class": class_of(tree, id),
         "children": children_of(tree, id).len(),
-        "properties": properties,
     });
-    if let Some(Variant::String(source)) = id.and_then(|id| tree.value(id, "Source")) {
-        result["source_length"] = pages.get("Source")
-            .map(|page| page["total_chars"].clone())
-            .unwrap_or_else(|| json!(source.chars().count()));
+    result["properties"] = Value::Object(properties);
+    if let Some(length) = source_length {
+        result["source_length"] = length;
+    } else if let Some(id) = id && !requested("Source") {
+        tree.visit_string(id, "Source", &mut |text| result["source_length"] = json!(text.chars().count()));
     }
     if options.decode_attributes && attribute_info.is_empty() {
         let selected = wanted.is_none() || requested("Attributes") || requested("AttributesSerialize");
@@ -581,7 +711,7 @@ fn get(tree: &dyn Tree, request: &Value, options: GetOptions) -> Result<Value, S
 }
 
 /// The instance and all below it, alone in a DOM that the writers take.
-fn copy(tree: &dyn Tree, top: Id) -> (WeakDom, Vec<Ref>) {
+fn copy(tree: &dyn Tree, top: Id) -> (WeakDom, usize) {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     let ids: Vec<Id> = below(tree, &[top]).collect();
@@ -604,7 +734,7 @@ fn copy(tree: &dyn Tree, top: Id) -> (WeakDom, Vec<Ref>) {
         let parent = tree.parent(*id).filter(|_| *id != top).map_or(root, |parent| refs[&parent]);
         dom.insert(parent, builder);
     }
-    (dom, ids.iter().map(|id| refs[id]).collect())
+    (dom, ids.len())
 }
 
 fn export(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
@@ -617,22 +747,23 @@ fn export(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
         Format::Xml if out.to_ascii_lowercase().ends_with(".rbxmx") => Format::Xml,
         _ => return Err("out must end with .rbxm or .rbxmx".into()),
     };
-    let (dom, refs) = copy(tree, id);
+    let (dom, instances) = copy(tree, id);
     if let Some(fault) = tree.fault() {
         return Err(fault.into());
     }
     let file = File::create(out).map_err(|e| format!("cannot create {out}: {e}"))?;
     let mut writer = BufWriter::new(file);
+    let roots = dom.root().children();
     match format {
-        Format::Binary => rbx_binary::to_writer(&mut writer, &dom, &refs[..1]).map_err(|e| format!("cannot encode: {e}"))?,
-        Format::Xml => rbx_xml::to_writer_default(&mut writer, &dom, &refs[..1]).map_err(|e| format!("cannot encode: {e}"))?,
+        Format::Binary => rbx_binary::to_writer(&mut writer, &dom, roots).map_err(|e| format!("cannot encode: {e}"))?,
+        Format::Xml => rbx_xml::to_writer_default(&mut writer, &dom, roots).map_err(|e| format!("cannot encode: {e}"))?,
     }
     writer.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
     let mut result = json!({
         "out": out,
         "path": path_of(tree, Some(id)),
         "class": tree.class(id),
-        "instances": refs.len(),
+        "instances": instances,
     });
     if ambiguous {
         result["ambiguous"] = json!(true);
@@ -697,21 +828,33 @@ fn run(request: &Value) -> Result<Value, String> {
     answer(request, &mut Cache::default())
 }
 
-fn serve(input: impl BufRead, mut output: impl Write) {
+fn write_line(mut output: impl Write, line: &Value) -> bool {
+    serde_json::to_writer(&mut output, line).is_ok()
+        && output.write_all(b"\n").and_then(|_| output.flush()).is_ok()
+}
+
+fn serve(mut input: impl BufRead, output: impl Write) {
     let mut cache = Cache::default();
-    let mut say = |line: Value| writeln!(output, "{line}").and_then(|_| output.flush()).is_ok();
-    if !say(json!({"ready": "rbx_query"})) {
+    let mut output = BufWriter::new(output);
+    if !write_line(&mut output, &json!({"ready": "rbx_query"})) {
         return;
     }
-    for line in input.lines() {
-        let Ok(line) = line else { break };
+    let mut buffer = String::new();
+    loop {
+        // A large inline script need not stay allocated until the next request.
+        if buffer.capacity() > 64 * 1024 {
+            buffer = String::new();
+        }
+        buffer.clear();
+        let Ok(1..) = input.read_line(&mut buffer) else { break };
+        let line = buffer.strip_suffix("\r\n").or_else(|| buffer.strip_suffix('\n')).unwrap_or(&buffer);
         if line.trim().is_empty() {
             continue;
         }
-        let outcome = serde_json::from_str::<Value>(&line)
+        let outcome = serde_json::from_str::<Value>(line)
             .map_err(|e| format!("invalid JSON request: {e}"))
             .and_then(|request| answer(&request, &mut cache));
-        if !say(outcome.unwrap_or_else(|error| json!({"error": error}))) {
+        if !write_line(&mut output, &outcome.unwrap_or_else(|error| json!({"error": error}))) {
             break;
         }
     }
@@ -727,20 +870,10 @@ fn main() {
         .map_err(|e| format!("cannot read stdin: {e}"))
         .and_then(|_| serde_json::from_str::<Value>(&input).map_err(|e| format!("invalid JSON request: {e}")))
         .and_then(|request| run(&request));
-    let mut stdout = std::io::stdout().lock();
-    match outcome {
-        Ok(result) => {
-            let _ = writeln!(stdout, "{result}");
-            if result.get("error").is_some() {
-                let _ = stdout.flush();
-                std::process::exit(1);
-            }
-        }
-        Err(error) => {
-            let _ = writeln!(stdout, "{}", json!({"error": error}));
-            let _ = stdout.flush();
-            std::process::exit(1);
-        }
+    let result = outcome.unwrap_or_else(|error| json!({"error": error}));
+    write_line(BufWriter::new(std::io::stdout().lock()), &result);
+    if result.get("error").is_some() {
+        std::process::exit(1);
     }
 }
 
@@ -843,6 +976,39 @@ mod tests {
     }
 
     #[test]
+    fn tree_and_find_keep_their_distinct_orders_and_limits() {
+        let named = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+        let dom = Dom::new(WeakDom::new(InstanceBuilder::new("DataModel").with_children([
+            named("").with_child(named("Å").with_child(named(""))),
+            named("A.B").with_children([named("First"), named("Last")]),
+            named("End"),
+        ])));
+        let paths = |rows: &Value| rows.as_array().unwrap().iter().map(|row| row["path"].clone()).collect::<Vec<_>>();
+        let tree = list(&dom, &json!({"depth":3, "limit":7})).unwrap();
+        assert_eq!(paths(&tree["nodes"]), ["", ".Å", ".Å.", "A.B", "A.B.First", "A.B.Last", "End"]);
+        assert_eq!(tree["truncated"], false);
+        let branch = list(&dom, &json!({"path":"A.B", "depth":1, "limit":1})).unwrap();
+        assert_eq!(branch["path"], "A.B");
+        assert_eq!(paths(&branch["nodes"]), ["A.B.First"]);
+        assert_eq!(branch["truncated"], true);
+        let found = find(&dom, &json!({"class":"Folder", "limit":5})).unwrap();
+        assert_eq!(paths(&found["matches"]), ["", "A.B", "End", ".Å", "A.B.First"]);
+        assert_eq!(found["total"], 7);
+        assert_eq!(found["truncated"], true);
+    }
+
+    #[test]
+    fn name_search_keeps_unicode_lowercasing() {
+        let long = "AbC".repeat(100);
+        for text in ["", "Lamp", "İstanbul", "ΟΣ", "Key", "😀", long.as_str()] {
+            for query in ["", "MP", "λ", "i", "i\u{307}", "ος", "k", "😀", "bCA"] {
+                let lowercase = query.to_lowercase();
+                assert_eq!(name_matches(text, &lowercase), text.to_lowercase().contains(lowercase.as_str()), "{text} {query}");
+            }
+        }
+    }
+
+    #[test]
     fn tree_find_get_on_a_binary_file() {
         let file = written("place.rbxl");
         let roots = run(&json!({"file": file, "action": "tree", "depth": 1})).unwrap();
@@ -927,6 +1093,51 @@ mod tests {
     }
 
     #[test]
+    fn source_pages_keep_lossy_utf8_and_report_broken_lengths() {
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("ModuleScript").with_name("Test").with_property("Source", "a?🪐\r\n"),
+        ));
+        let mut file = Vec::new();
+        rbx_binary::Serializer::new().compression_type(rbx_binary::CompressionType::None)
+            .serialize(&mut file, &dom, dom.root().children()).unwrap();
+        let length = file.windows(7).position(|bytes| bytes == b"Source\x01").unwrap() + 7;
+        file[length + 5] = 0xff;
+        let place = Place::open(file.clone()).unwrap();
+        let summary = inspect(&place, json!({}));
+        assert_eq!(summary["source_length"], 5);
+        assert!(summary["properties"].get("Source").is_none());
+        let query = json!({"properties":["Source", "Source"], "offset":1, "max_chars":2});
+        let page = inspect(&place, query.clone());
+        assert_eq!(page["properties"]["Source"], "\u{fffd}🪐");
+        assert_eq!(page["source_length"], 5);
+        assert_eq!(page["truncated"]["Source"], 5);
+        assert_eq!(page["next_offset"], 3);
+        assert!(place.fault().is_none());
+
+        file[length..length + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let broken = Place::open(file).unwrap();
+        for args in [json!({}), query] {
+            inspect(&broken, args);
+            assert!(broken.fault().unwrap().contains("a property does not hold what its type says"));
+        }
+    }
+
+    #[test]
+    fn a_binary_property_named_source_keeps_its_type() {
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("Folder").with_name("Test").with_property("Source", BinaryString::from(vec![0xff, 0])),
+        ));
+        let mut file = Vec::new();
+        rbx_binary::to_writer(&mut file, &dom, dom.root().children()).unwrap();
+        let place = Place::open(file).unwrap();
+        let page = inspect(&place, json!({"properties":["Source"], "max_chars":1}));
+        assert_eq!(page["properties"]["Source"], "<2 bytes>");
+        assert!(page.get("source_length").is_none());
+        assert_eq!(page["pages"], json!({}));
+        assert!(place.fault().is_none());
+    }
+
+    #[test]
     fn paging_is_per_string_and_respects_stored_names() {
         let file = settings("paged-alias.rbxl", "12:34:56");
         let result = run(&json!({"file":file, "path":"Lighting", "action":"get", "properties":["ClockTime"],
@@ -955,6 +1166,31 @@ mod tests {
         let last = inspect(&dom, json!({"offset":first["next_offset"],"max_chars":2}));
         assert_eq!(last["properties"], json!({"First":"","Second":"e"}));
         assert_eq!(last.get("next_offset"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn late_pages_and_empty_pages_count_characters() {
+        for text in ["", "abc", "é🚀x\n雪e\u{301}"] {
+            let total = text.chars().count();
+            for offset in 0..=total + 1 {
+                for limit in 0..=total + 1 {
+                    let expected: String = text.chars().skip(offset).take(limit).collect();
+                    assert_eq!(char_slice(text, total, offset, limit), expected);
+                }
+            }
+        }
+        for prefix in ["x", "á", "🪐"] {
+            let text = prefix.repeat(MAX_CHARS) + "end";
+            for offset in [MAX_CHARS, MAX_CHARS + 2, MAX_CHARS + 3, MAX_OFFSET] {
+                let options = GetOptions::parse(&json!({"offset":offset, "max_chars":2})).unwrap();
+                let (part, page) = options.page(&text);
+                let expected: String = text.chars().skip(offset).take(2).collect();
+                assert_eq!(part, expected);
+                let page = page.unwrap();
+                assert_eq!(page["total_chars"], MAX_CHARS + 3);
+                assert_eq!(page["truncated"], offset == MAX_CHARS);
+            }
+        }
     }
 
     #[test]
@@ -1199,6 +1435,15 @@ mod tests {
         assert_eq!(lamp["properties"]["Shape"], json!(4_000_000), "{lamp}");
         assert_eq!(enum_item(Some("NoSuchEnum"), 1), json!(1));
         assert_eq!(enum_item(None, 1), json!(1));
+        for name in ["Material", "Technology", "NoSuchEnum"] {
+            let enumeration = rbx_reflection_database::get_bundled().enums.get(name);
+            for value in [0, 1, 3, 288, 4_000_000] {
+                let expected = enumeration.and_then(|e| {
+                    e.items.iter().filter(|(_, number)| **number == value).map(|(item, _)| *item).min()
+                });
+                assert_eq!(enum_name(name, value), expected);
+            }
+        }
     }
 
     #[test]
@@ -1233,9 +1478,52 @@ mod tests {
     }
 
     #[test]
+    fn loading_a_file_rejects_growth_after_metadata() {
+        let path = written("growing.rbxl");
+        let file = File::open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let error = load(&path, Format::Binary, file, size - 1).err().unwrap();
+        assert!(error.contains("file changed while reading"), "{error}");
+        for format in [Format::Binary, Format::Xml] {
+            let error = load(&path, format, File::open(&path).unwrap(), place::MAX_FILE as u64 + 1).err().unwrap();
+            assert!(error.contains("larger than any place"), "{error}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_file_with_another_of_the_same_size_invalidates_the_tree() {
+        let first = temp("same-size.rbxmx");
+        let second = temp("replacement.rbxmx");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for (path, name) in [(&first, "Old"), (&second, "New")] {
+            let mut file = File::create(path).unwrap();
+            write!(file, r#"<roblox version="4"><Item class="Folder" referent="RBX1">
+                <Properties><string name="Name">{name}</string></Properties></Item></roblox>"#).unwrap();
+            // Unix also checks the file identity when an export preserves the modification time.
+            if cfg!(unix) || path == &first {
+                file.set_modified(time).unwrap();
+            }
+        }
+        let mut cache = Cache::default();
+        let request = json!({"file":first, "action":"tree"});
+        assert_eq!(answer(&request, &mut cache).unwrap()["nodes"][0]["name"], "Old");
+        std::fs::rename(second, first).unwrap();
+        assert_eq!(answer(&request, &mut cache).unwrap()["nodes"][0]["name"], "New");
+        assert_eq!(cache.loads, 2);
+    }
+
+    #[test]
+    fn buffered_output_flushes_one_complete_json_line() {
+        let mut writer = BufWriter::with_capacity(64, Vec::new());
+        let value = json!({"data":["á\n📄\"".repeat(200), null, 12.75]});
+        assert!(write_line(&mut writer, &value));
+        assert_eq!(writer.get_ref().as_slice(), format!("{value}\n").as_bytes());
+    }
+
+    #[test]
     fn a_server_answers_a_line_for_each_line() {
         let file = settings("served.rbxl", "14:30:00");
-        let requests = format!("{}\n\nnot json\n{}\n", json!({"file": file, "action": "find", "class": "Part"}), json!({"file": file, "action": "nope"}));
+        let requests = format!("{}\n\nnot json\r\n{}", json!({"file": file, "action": "find", "class": "Part"}), json!({"file": file, "action": "nope"}));
         let mut output = Vec::new();
         serve(requests.as_bytes(), &mut output);
         let lines: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();

@@ -1,8 +1,8 @@
 //! One permission per id. Only the validated content name survives a transfer.
 use super::{Broker, Checked, DENIED, Fetch, INVALID, Kind, LIMITED, Location, NETWORK, SLOW,
-    MAX_ASSETS, Source, TIMEOUT, WORKERS, budget, held, location, status};
+    MAX_ASSETS, Source, TIMEOUT, WORKERS, budget, held, location_row, status};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,16 +18,45 @@ pub(super) enum Row {
     InPlace(u64),
 }
 
+#[derive(Default)]
+struct Rows {
+    waiting: VecDeque<(u64, Option<Row>)>,
+    finished: bool,
+    shown: usize,
+    unseen: usize,
+}
+
+impl Rows {
+    fn visible(&mut self, shown: &BTreeSet<u64>) -> Option<usize> {
+        // Shown ids only accumulate during a run. Until another appears, skip the
+        // prefix already checked by a worker, including across waits and pushes.
+        if self.shown != shown.len() {
+            self.shown = shown.len();
+            self.unseen = 0;
+        }
+        if shown.is_empty() {
+            self.unseen = self.waiting.len();
+        }
+        while let Some((id, _)) = self.waiting.get(self.unseen) {
+            if shown.contains(id) {
+                return Some(self.unseen);
+            }
+            self.unseen += 1;
+        }
+        None
+    }
+}
+
 /// The ids of a batch that can download, for its workers.
 #[derive(Default)]
 pub(super) struct Line {
-    rows: Mutex<(VecDeque<(u64, Option<Row>)>, bool)>,
+    rows: Mutex<Rows>,
     changed: Condvar,
 }
 
 impl Line {
     pub(super) fn push(&self, id: u64, answer: Option<Row>) {
-        held(&self.rows).0.push_back((id, answer));
+        held(&self.rows).waiting.push_back((id, answer));
         self.changed.notify_one();
     }
 
@@ -35,17 +64,17 @@ impl Line {
     pub(super) fn next(&self, shown: &Mutex<BTreeSet<u64>>, gives_way: impl Fn() -> bool) -> Option<(u64, Option<Row>)> {
         let mut rows = held(&self.rows);
         loop {
-            let first = {
-                let shown = held(shown);
-                rows.0.iter().position(|(id, _)| shown.contains(id))
-            };
-            if first.is_some() || !rows.0.is_empty() && !gives_way() {
-                return rows.0.remove(first.unwrap_or(0));
-            }
-            rows = if !rows.0.is_empty() {
+            rows = if !rows.waiting.is_empty() {
+                if let Some(first) = rows.visible(&held(shown)) {
+                    return rows.waiting.remove(first);
+                }
+                if !gives_way() {
+                    rows.unseen -= 1;
+                    return rows.waiting.pop_front();
+                }
                 // Nothing tells this batch when the picture has what it waits for from another.
                 self.changed.wait_timeout(rows, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0
-            } else if rows.1 {
+            } else if rows.finished {
                 return None;
             } else {
                 self.changed.wait(rows).unwrap_or_else(|e| e.into_inner())
@@ -59,8 +88,30 @@ pub(super) struct LastRow<'a>(pub(super) &'a Line);
 
 impl Drop for LastRow<'_> {
     fn drop(&mut self) {
-        held(&self.0.rows).1 = true;
+        held(&self.0.rows).finished = true;
         self.0.changed.notify_all();
+    }
+}
+
+// Most ids occur once. Allocate a list only for a shared body.
+enum Positions {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Positions {
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, index]),
+            Self::Many(indices) => indices.push(index),
+        }
+    }
+
+    fn indices(&self) -> &[usize] {
+        match self {
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Many(indices) => indices,
+        }
     }
 }
 
@@ -130,9 +181,23 @@ fn replies(text: &str, ids: &[u64], expected: impl Fn(u64) -> Option<Kind>) -> O
             continue;
         }
         // A refusal, unsafe location or type mismatch is an answer. Never reinterpret it as a miss.
-        answers.insert(id, location(&row.to_string(), expected(id)));
+        answers.insert(id, location_row(row, expected(id)));
     }
     (!answers.is_empty()).then_some(answers)
+}
+
+#[test]
+fn batch_rows_count_compact_json_bytes_before_interpreting_refusals() {
+    let mut row = json!({"requestId":"0","errors":[{"code":403}],"extra":"\n\"\u{e9}","padding":""});
+    let padding = "x".repeat(64 * 1024 - row.to_string().len());
+    row["padding"] = json!(&padding);
+    let mut over = row.clone();
+    over["requestId"] = json!("1");
+    over["padding"] = json!(format!("{padding}x"));
+    let text = serde_json::to_string_pretty(&[row, over]).unwrap();
+    let answers = replies(&text, &[7, 8], |_| Some(Kind::Sound)).unwrap();
+    assert_eq!(answers[&7], Err(DENIED));
+    assert_eq!(answers[&8], Err(INVALID));
 }
 
 impl<S: Source> Broker<S> {
@@ -302,7 +367,7 @@ impl<S: Source> Broker<S> {
             let row = match context.remove(&id) {
                 Some(answer) => {
                     match answer {
-                        Ok(_) => { self.contexts[1].fetch_add(1, Ordering::Relaxed); }
+                        Ok(_) => { self.contexts[1].fetch_add(1, Ordering::Release); }
                         Err(DENIED) => self.deny(id),
                         Err(_) => {}
                     }
@@ -319,23 +384,40 @@ impl<S: Source> Broker<S> {
     /// Whether what nobody sees yet has all the downloads it may take from a picture that waits for its own.
     pub(super) fn gives_way(&self) -> bool {
         let flying = held(&self.flying);
+        if flying.len() <= BEHIND {
+            return false;
+        }
         let shown = held(&self.shown);
+        if shown.is_empty() {
+            return false;
+        }
         let seen = flying.keys().filter(|id| shown.contains(id)).count();
         seen > 0 && flying.len() - seen >= BEHIND
+    }
+
+    fn batch_workers(&self, chunk: &[u64]) -> usize {
+        // Previously refused ids still go through fetch_with, but have no downloads to parallelize.
+        if chunk.len() > 1 {
+            let denied = held(&self.denied);
+            if chunk.iter().all(|id| denied.contains(id)) {
+                return 1;
+            }
+        }
+        WORKERS.min(chunk.len())
     }
 
     /// Each id owns all its original indices. Workers can start cached items while
     /// permissions are pending, then authorized items before a second place lookup.
     pub(super) fn fetch_batch(&self, ids: &[u64], files: &[bool], fetch: Fetch,
                               receive: impl Fn(&[usize], Checked<(Kind, Vec<u8>)>) -> bool + Sync) {
-        let mut order = Vec::new();
-        let mut positions = BTreeMap::<u64, Vec<usize>>::new();
+        let capacity = ids.len().min(WIDTH);
+        let mut order = Vec::with_capacity(capacity);
+        let mut positions = HashMap::<u64, Positions>::with_capacity(capacity);
         for (index, &id) in ids.iter().enumerate() {
-            let indices = positions.entry(id).or_default();
-            if indices.is_empty() {
+            positions.entry(id).and_modify(|seen| seen.push(index)).or_insert_with(|| {
                 order.push(id);
-            }
-            indices.push(index);
+                Positions::One(index)
+            });
         }
         let stopped = AtomicBool::new(false);
         for chunk in order.chunks(WIDTH) {
@@ -345,7 +427,7 @@ impl<S: Source> Broker<S> {
             let error = self.fatal().or_else(|| (self.direct && Instant::now() >= fetch.until).then_some(TIMEOUT));
             if let Some(error) = error {
                 for id in chunk {
-                    if !receive(&positions[id], Err(error)) {
+                    if !receive(positions[id].indices(), Err(error)) {
                         return;
                     }
                 }
@@ -355,7 +437,7 @@ impl<S: Source> Broker<S> {
             let work = || {
                 while !stopped.load(Ordering::Acquire) {
                     let Some((id, answer)) = line.next(&self.shown, || self.gives_way()) else { break };
-                    let indices = &positions[&id];
+                    let indices = positions[&id].indices();
                     let mut remaining = None;
                     let result = self.fetch_with(id, fetch, answer, &mut |kind, wrapper| {
                         // A shirt and its texture can have the same id. The texture's child
@@ -382,7 +464,7 @@ impl<S: Source> Broker<S> {
             };
             std::thread::scope(|threads| {
                 let last = LastRow(&line);
-                for _ in 1..WORKERS.min(chunk.len()) {
+                for _ in 1..self.batch_workers(chunk) {
                     let _ = std::thread::Builder::new().spawn_scoped(threads, &work);
                 }
                 let send = |id, answer| {

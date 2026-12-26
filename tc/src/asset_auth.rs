@@ -32,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_ASSETS: usize = 16384;
+const DELIVERY_BYTES: usize = 64 * 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const LARGE_BYTES: usize = 16 * 1024 * 1024;
 // What a request may download without asset_bytes. A read of the private cache costs none of it.
@@ -350,18 +351,40 @@ impl std::fmt::Debug for Location {
     }
 }
 
-// https://<label>.rbxcdn.com/[up to 3 short folders/]<32 or 64 hex>[?signature]. No userinfo,
-// port, other host, dot segment or escape can pass. `kind` is what a property of the place says
-// the id is; without one the delivery must say it.
 fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kind)> {
-    let kind = kind.into();
-    if text.len() > 64 * 1024 {
+    if text.len() > DELIVERY_BYTES {
         return Err(INVALID);
     }
     if text.trim().is_empty() {
         return Err(EMPTY);
     }
     let body: Value = serde_json::from_str(text).map_err(|_| INVALID)?;
+    delivery(&body, kind.into())
+}
+
+// The per-row limit applies to compact JSON, including escaped bytes and unknown fields.
+fn location_row(row: &Value, kind: Option<Kind>) -> Checked<(Location, Kind)> {
+    struct Remaining(usize);
+
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.checked_sub(bytes.len()).ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    serde_json::to_writer(Remaining(DELIVERY_BYTES), row).map_err(|_| INVALID)?;
+    delivery(row, kind)
+}
+
+// https://<label>.rbxcdn.com/[up to 3 short folders/]<32 or 64 hex>[?signature]. No userinfo,
+// port, other host, dot segment or escape can pass. `kind` is what a property of the place says
+// the id is; without one the delivery must say it.
+fn delivery(body: &Value, kind: Option<Kind>) -> Checked<(Location, Kind)> {
     if let Some(errors) = body.get("errors") {
         let errors = errors.as_array().ok_or(INVALID)?;
         if let Some(first) = errors.first() {
@@ -388,23 +411,18 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
     let (host, rest) = address.strip_prefix("https://").and_then(|s| s.split_once('/')).ok_or(INVALID)?;
     let label = host.strip_suffix(".rbxcdn.com").ok_or(INVALID)?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let mut folders: Vec<&str> = path.split('/').collect();
-    let content = folders.pop().unwrap_or_default();
+    let mut folders = path.rsplit('/');
+    let content = folders.next().unwrap_or_default();
     if !(1..=63).contains(&label.len()) || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        || folders.len() > 3
-        || !folders.iter().all(|part| (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        || !folders.enumerate().all(|(i, part)| i < 3 && (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric()))
         || !matches!(content.len(), 32 | 64) || !content.bytes().all(|b| b.is_ascii_hexdigit())
         || query.len() > 2048 || !query.bytes().all(|b| b.is_ascii_graphic() && !b"#\"<>\\^`{|}".contains(&b))
     {
         return Err(INVALID);
     }
-    let mut url = format!("https://{host}/{path}");
-    if !query.is_empty() {
-        url.push('?');
-        url.push_str(query);
-    }
+    let address = if query.is_empty() { address.trim_end_matches('?') } else { address };
     Ok((Location {
-        url, content: content.to_ascii_lowercase(), expires: Instant::now() + permissions::TTL,
+        url: address.to_owned(), content: content.to_ascii_lowercase(), expires: Instant::now() + permissions::TTL,
     }, actual))
 }
 
@@ -1453,7 +1471,7 @@ impl<S: Source> Broker<S> {
         let found = self.ask(source, kind, Some(place), fetch);
         match found {
             Ok(_) => {
-                self.contexts[1].fetch_add(1, Ordering::Relaxed);
+                self.contexts[1].fetch_add(1, Ordering::Release);
             }
             Err(DENIED) => self.deny(source),
             Err(_) => {}
@@ -1770,12 +1788,15 @@ impl<S: Source> Broker<S> {
         Err(UNVERIFIED)
     }
 
-    /// What was asked and how it went.
     fn access(&self, on_demand: bool) -> Access {
+        // Each recorded outcome has already settled its bytes.
+        let outcomes = held(&self.outcomes);
         let (spent, read) = {
             let bytes = held(&self.bytes);
             (bytes.spent, bytes.read)
         };
+        // Prefetch may still be running. Every reported grant must have its request counted.
+        let authorized = self.contexts[1].load(Ordering::Acquire);
         let mut access = Access {
             bytes: spent,
             read,
@@ -1786,13 +1807,12 @@ impl<S: Source> Broker<S> {
             budget: self.total,
             kept: self.keep,
             cache: self.store.label(),
-            contexts: [self.contexts[0].load(Ordering::Relaxed), self.contexts[1].load(Ordering::Relaxed)],
+            contexts: [self.contexts[0].load(Ordering::Relaxed), authorized],
             chosen: [self.scope.chosen.instances, self.scope.chosen.scripts, self.scope.chosen.followed],
             grants: [self.grants.calls.load(Ordering::Relaxed), self.grants.hits.load(Ordering::Relaxed),
                 self.store.network.limited.load(Ordering::Relaxed)],
             ..Default::default()
         };
-        let outcomes = held(&self.outcomes);
         access.pending = held(&self.requested).iter().filter(|id| !outcomes.contains_key(*id)).count();
         let mut failed = Vec::new();
         for (&id, outcome) in outcomes.iter() {
@@ -1802,7 +1822,6 @@ impl<S: Source> Broker<S> {
             }
         }
         drop(outcomes);
-        // The chosen first: they are what the request was made for.
         failed.sort_by_key(|row| (row.0, row.1));
         let skipped: Vec<u64> = held(&self.skipped).iter().copied().collect();
         let runtime = held(&self.runtime);
@@ -2344,6 +2363,7 @@ mod tests {
         for (address, sent) in [
             (format!("https://fts.rbxcdn.com/ab/cde/{HASH}?verify=1&sig=A-b_c.d~e%2F%3D"), None),
             (format!("https://fts.rbxcdn.com/abc/{HASH}?Expires=1&Signature=x+y/z=&Key-Pair-Id=K"), None),
+            (format!("{plain}?sig=a?"), None),
             (format!("{plain}?"), Some(plain.clone())),
             (plain.clone(), None),
             (format!("https://t7.rbxcdn.com/a/b/c/{HASH}{HASH}"), None),
@@ -2358,6 +2378,15 @@ mod tests {
         assert_eq!(upper.content, HASH);
         assert_eq!(location(&reply(), Kind::Sound).unwrap().0.content, HASH);
         assert!(location(&reply(), Kind::Mesh).is_err());
+    }
+
+    #[test]
+    fn individual_delivery_counts_the_original_response_bytes() {
+        let mut text = reply();
+        text.push_str(&" ".repeat(64 * 1024 - text.len()));
+        assert_eq!(location(&text, Kind::Sound).unwrap().0.content, HASH);
+        text.push(' ');
+        assert_eq!(location(&text, Kind::Sound), Err(INVALID));
     }
 
     #[test]

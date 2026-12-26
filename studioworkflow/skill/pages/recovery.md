@@ -4,6 +4,8 @@ Start with the answer that you have: its reason, code and `next` usually are the
 
 ## What an answer means
 
+Run `doctor` under the failing Python to check every place and the selected `rbx_query`. Preview native repair with `update --binaries`. For `observer_record_invalid` preview `recover-observer --place ALIAS` on an old stopped observer. Both need approval before `--confirm`. Keep the files intact.
+
 | Answer | Do |
 |---|---|
 | `bridge_start: restarted` or `starting` | Nothing, or wait a few seconds. For `stopped` read `reason` before `connect` |

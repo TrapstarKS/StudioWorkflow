@@ -181,6 +181,8 @@ impl Replica {
     // an instance that came back, or one that this client's engine made
     fn update(&mut self, doc: &mut Doc, r: Ref, node: &Node, coming: &HashSet<Ref>) {
         doc.destroyed.remove(&r);
+        // A reference cleared while hidden is absent from both the local properties and the new snapshot.
+        self.unresolved.retain(|(holder, _, _)| *holder != r);
         if !self.to_server.contains_key(&r) {
             let stale: Vec<Ustr> = doc.get(r).map(|inst| {
                 inst.properties.iter().map(|(name, _)| *name)
@@ -381,6 +383,31 @@ mod tests {
         pair.server.set_parent(target, shared);
         pair.sync();
         assert_eq!(pair.client.parent_of(target), shared);
+    }
+
+    #[test]
+    fn a_reference_cleared_while_hidden_does_not_return_with_its_target() {
+        let mut pair = Pair::new(|doc| {
+            let target = doc.create("Folder", doc.service("ServerStorage").unwrap());
+            let pointer = doc.create("ObjectValue", doc.service("ReplicatedStorage").unwrap());
+            doc.set_name(pointer, "Pointer");
+            doc.set_prop(pointer, "Value", Some(Variant::Ref(target)));
+        });
+        let (shared, server) = (pair.shared(), pair.server.service("ServerStorage").unwrap());
+        let target = pair.server.children_of(server)[0];
+        let pointer = pair.server.find_child(shared, "Pointer").unwrap();
+        pair.server.set_parent(pointer, server);
+        pair.sync();
+        pair.server.set_prop(pointer, "Value", None);
+        pair.sync();
+        pair.server.set_parent(pointer, shared);
+        pair.sync();
+        pair.server.set_parent(target, shared);
+        pair.sync();
+
+        assert_eq!(pair.client.parent_of(pointer), shared);
+        assert_eq!(pair.client.parent_of(target), shared);
+        assert_eq!(pair.client.get_raw(pointer, "Value"), None);
     }
 
     #[test]

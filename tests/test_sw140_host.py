@@ -297,8 +297,15 @@ class Host(unittest.TestCase):
         with mock.patch.object(installation, "update") as regular, \
                 mock.patch.object(installation, "update_binaries", return_value={"ok": True}) as native:
             args = ["--root", str(self.root), "update", "--binaries"]
+            plan = {"binaries": {"play_test": {"source": "override"}}, "action": "Check the override"}
+            with mock.patch.object(installation, "binary_update_plan", return_value=plan) as preview:
+                result = cli.execute(cli.parser().parse_args(args))
+            preview.assert_called_once_with(self.root)
+            self.assertEqual(result, {"ok": True, "state": "dry_run", "confirm_required": True, **plan})
             with self.assertRaises(ValueError):
-                cli.execute(cli.parser().parse_args(args))
+                cli.execute(cli.parser().parse_args([*args, "--no-restart"]))
+            with self.assertRaises(ValueError):
+                cli.execute(cli.parser().parse_args([*args[:-1], "--confirm"]))
             native.assert_not_called()
             self.assertTrue(cli.execute(cli.parser().parse_args([*args, "--confirm"]))["ok"])
             native.assert_called_once_with(self.root)

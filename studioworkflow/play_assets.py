@@ -34,7 +34,11 @@ RETRYABLE = {"time_limit", "byte_limit", "timeout", "pending", "network", "cache
              "http_408", "http_429", "http_500", "http_502", "http_503", "http_504"}
 FAILURE_REASON = re.compile(r"(?:cached: )?(?:HTTP [45][0-9]{2}|request failed|forbidden|timeout|empty|unknown)"
                             r"|(?:cached_)?(?:http_[45][0-9]{2}|request_failed|forbidden|timeout|unknown|other)")
-# What a missing_ui row may repeat: public content addresses and fixed words, as tc writes them. Nothing else passes.
+_FAILURE_KEYS = {"id", "reason"}
+_VISIBLE_KEYS = _FAILURE_KEYS | {"where"}
+_SAMPLE_KEYS = _VISIBLE_KEYS | {"kind", "visible_in_captures", "tier", "related_id"}
+_SAMPLE_PATH = re.compile(r"[\w .~/\[\]#?+\-…]+")
+_UI_KEYS = {"kind", "asked", "screen", "where", "reason", "drawn", "others"}
 UI_REASONS = {"no such font family", "still loading", "no connection", "blocked by Roblox", "in review",
               "no such thumbnail", "not a thumbnail type", "not a file of this Studio", "not the address of an image",
               "not an image", "not a font", "no fonts of Studio were found", "made by a script", "videos are not played"}
@@ -48,11 +52,11 @@ UI_ASKED = re.compile(
 UI_DRAWN = re.compile(r"its public thumbnail|a plain bar|rbxassetid://[0-9]{1,20}(?: \(other text omitted\))?"
                       r"|[A-Za-z0-9_-]{1,64}|\(redacted\)")
 UI_PATH = re.compile(r"(?:[^\x00-\x7f]|[A-Za-z0-9 ._+!(),'\[\]-])*")
-# A run this long with a digit in it can be a key.
-UI_KEY = re.compile(r"(?=[A-Za-z_+-]*[0-9])[A-Za-z0-9_+-]{32,}")
-# A name with one of these can hold a credential. tc has the same list.
+# Check for a digit once per run, even in long names made entirely of letters.
+UI_KEY = re.compile(r"(?<![A-Za-z0-9_+-])(?=[A-Za-z_+-]*[0-9])[A-Za-z0-9_+-]{32,}")
 UI_SECRETS = ("roblosecurity", "bearer", "cookie", "apikey", "api_key", "api-key", "api key", "token", "signature",
               "secret", "password", "credential", "authorization")
+_SAMPLE_SECRET = re.compile(r"(?i)https?[/ ]|//|api\.key|" + "|".join(map(re.escape, UI_SECRETS)))
 
 
 def positive_id(value):
@@ -145,49 +149,56 @@ def wire(request, job):
         request["asset_place_id"] = place
 
 
+def _valid_failure(asset_id, reason):
+    return (positive_id(asset_id) and isinstance(reason, str) and len(reason) <= 48
+            and (reason in ACCESS_REASONS or FAILURE_REASON.fullmatch(reason) is not None))
+
+
 def _validate_rows(rows, truncated):
     if not isinstance(rows, list) or len(rows) > MAX_ASSETS or type(truncated) is not bool:
         raise ValueError("Invalid asset failure list")
     for row in rows:
-        if (not isinstance(row, dict) or row.keys() != {"id", "reason"} or not positive_id(row["id"])
-                or not isinstance(row["reason"], str) or len(row["reason"]) > 48
-                or row["reason"] not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(row["reason"])):
+        if (not isinstance(row, dict) or row.keys() != _FAILURE_KEYS
+                or not _valid_failure(row["id"], row["reason"])):
             raise ValueError("Invalid asset failure entry")
 
 
 def _sample(row, *, visible=False):
-    keys = {"id", "reason", "where"}
-    if not visible:
-        keys.update(("kind", "visible_in_captures", "tier", "related_id"))
-    if not isinstance(row, dict) or row.keys() - keys:
+    keys = _VISIBLE_KEYS if visible else _SAMPLE_KEYS
+    if not isinstance(row, dict) or not row.keys() <= keys:
         raise ValueError("Invalid asset sample")
-    _validate_rows([{"id": row.get("id"), "reason": row.get("reason")}], False)
+    if not _valid_failure(row.get("id"), row.get("reason")):
+        raise ValueError("Invalid asset failure entry")
     where = row.get("where", None if visible else "")
-    frames = row.get("visible_in_captures", [])
-    if (not isinstance(where, str) or len(where) > 512 or not where.isprintable()
-            or not positive_id(row.get("related_id", 1))
-            or row.get("kind", "unknown") not in KINDS
-            or row.get("tier", "lazy") not in ("paths", "visible", "lazy")
-            or not isinstance(frames, list) or len(frames) > 2048
-            or any(not positive_id(i) or i > 2048 for i in frames)):
+    if not isinstance(where, str) or len(where) > 512 or not where.isprintable():
         raise ValueError("Invalid asset sample details")
-    if where and (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", where)
-                  or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", where)):
+    if not visible:
+        frames = row.get("visible_in_captures", [])
+        if (not positive_id(row.get("related_id", 1))
+                or row.get("kind", "unknown") not in KINDS
+                or row.get("tier", "lazy") not in ("paths", "visible", "lazy")
+                or not isinstance(frames, list) or len(frames) > 2048
+                or any(not positive_id(i) or i > 2048 for i in frames)):
+            raise ValueError("Invalid asset sample details")
+    if where and (not _SAMPLE_PATH.fullmatch(where) or _SAMPLE_SECRET.search(where) or UI_KEY.search(where)):
         row["where"] = "(redacted)"
 
 
 def _public_path(path):
     # Its names come joined, and a name can have dots of its own: the path is public whole or not at all.
-    return (UI_PATH.fullmatch(path) and not UI_KEY.search(path)
-            and not any(word in path.lower() for word in UI_SECRETS))
+    if not UI_PATH.fullmatch(path) or UI_KEY.search(path):
+        return False
+    lower = path.lower()
+    return not any(word in lower for word in UI_SECRETS)
 
 
-def _ui_row(row):
-    """Check a row of what the interface asks for and is not drawn with, and keep only text known to be public."""
-    if (not isinstance(row, dict) or row.keys() - {"kind", "asked", "screen", "where", "reason", "drawn", "others"}
+def _ui_row(row, paths=None):
+    if (not isinstance(row, dict) or not row.keys() <= _UI_KEYS
             or row.get("kind") not in ("image", "font", "video")
             or type(row.get("others", 0)) is not int or not 0 <= row.get("others", 0) <= 2**32 - 1):
         raise ValueError("Invalid missing_ui row")
+    if paths is None:
+        paths = {}
     for key in ("asked", "screen", "where", "reason", "drawn"):
         text = row.get(key, "" if key == "drawn" else None)
         if not isinstance(text, str) or len(text) > 256 or not text.isprintable():
@@ -195,7 +206,9 @@ def _ui_row(row):
         if key not in row:
             continue
         if key in ("screen", "where"):
-            if not _public_path(text):
+            if text not in paths:
+                paths[text] = _public_path(text)
+            if not paths[text]:
                 row[key] = "(redacted)"
         elif key == "reason":
             if text not in UI_REASONS and text not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(text):
@@ -304,6 +317,10 @@ def _valid_count(value):
     return type(value) is int and 0 <= value < 2**32
 
 
+def _reason_key(reason):
+    return reason.removeprefix("cached: ").removeprefix("cached_").lower().replace(" ", "_")
+
+
 def _reason_counts(raw):
     reasons = Counter()
     if isinstance(raw, dict):
@@ -313,8 +330,7 @@ def _reason_counts(raw):
             if (not isinstance(reason, str) or len(reason) > 48
                     or reason not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(reason)):
                 reason = "unknown"
-            key = reason.removeprefix("cached: ").removeprefix("cached_").lower().replace(" ", "_")
-            reasons[key] += count
+            reasons[_reason_key(reason)] += count
     return reasons
 
 
@@ -500,6 +516,7 @@ def capture_details(report, visual, request):
         drawn = frame.get("viewport_frames", 0)
         wait = frame.get("waited_ms", 0)
         rows = frame.get("missing_visible", [])
+        ui = frame.get("missing_ui", [])
         if (type(count) is not int or not 0 <= count <= 2**32 - 1
                 or type(drawn) is not int or not 0 <= drawn <= 2**32 - 1
                 or type(wait) is not int or not 0 <= wait <= 2**32 - 1
@@ -507,18 +524,19 @@ def capture_details(report, visual, request):
                 or type(frame.get("missing_visible_omitted", 0)) is not int
                 or not 0 <= frame.get("missing_visible_omitted", 0) <= 2**32 - 1
                 or not isinstance(rows, list) or len(rows) > MAX_ASSETS
-                or not isinstance(frame.get("missing_ui", []), list)
-                or len(frame.get("missing_ui", [])) > 32
+                or not isinstance(ui, list) or len(ui) > 32
                 or type(frame.get("missing_ui_omitted", 0)) is not int
                 or not 0 <= frame.get("missing_ui_omitted", 0) <= 2**32 - 1):
             raise ValueError("Invalid capture asset diagnostics")
-        # Not the place's assets: told, and no reason to fail the run. Text that is not there is one.
-        for row in frame.get("missing_ui", []):
-            _ui_row(row)
-        if text_not_drawn(frame):
-            textless = True
-            if "complete" in frame:
-                frame["complete"] = False
+        # A missing font without a fallback leaves the text undrawn.
+        if ui:
+            paths = {}
+            for row in ui:
+                _ui_row(row, paths)
+            if text_not_drawn(frame):
+                textless = True
+                if "complete" in frame:
+                    frame["complete"] = False
         if "viewport_frames_not_rendered" in frame:
             viewports = max(viewports or 0, count)
         for row in rows:
@@ -574,10 +592,10 @@ def _read(area, path, maximum):
         with os.fdopen(os.open(path if parent is None else path.name, flags, dir_fd=parent), "rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
                 raise ValueError("Asset log changed")
-            data = stream.read(maximum + 1)
+            data = stream.read(info.st_size + 1)
             current = os.fstat(stream.fileno())
-            if (len(data) != info.st_size or current.st_nlink != 1 or current.st_mtime_ns != info.st_mtime_ns
-                    or not os.path.samestat(info, _plain(path))):
+            if (len(data) != info.st_size or current.st_size != info.st_size or current.st_nlink != 1
+                    or current.st_mtime_ns != info.st_mtime_ns or not os.path.samestat(info, _plain(path))):
                 raise ValueError("Asset log changed")
             return data
 
@@ -587,7 +605,9 @@ def _tag(area, folder, run, data):
     if len(key) != 32:
         raise ValueError("Invalid asset log key")
     prefix = os.fsencode(os.path.normcase(str(area.root))) + b"\0" + run.encode("ascii") + b"\0"
-    return hmac.digest(key, prefix + data, "sha256").hex()
+    mac = hmac.new(key, prefix, "sha256")
+    mac.update(data)
+    return mac.hexdigest()
 
 
 def _location(root):
@@ -611,10 +631,13 @@ def _save(root, run, rows, truncated, job, details):
         record = {"asset_failures": rows, "asset_failures_truncated": truncated}
         if details:
             record["asset_details"] = details
-        record["integrity"] = _tag(area, folder, run, _record_bytes(record))
         data = _record_bytes(record)
-        if len(data) > MAX_LOG:
+        tag = _tag(area, folder, run, data).encode("ascii")
+        # Append the hex tag to the nonempty object without encoding all rows twice.
+        suffix = b',"integrity":"' + tag + b'"}'
+        if len(data) - 1 + len(suffix) > MAX_LOG:
             raise ValueError("Oversized asset log")
+        data = b"".join((memoryview(data)[:-1], suffix))
         area.publish(folder / (run + ".json"), data, job)
         with contextlib.suppress(OSError, ValueError):
             _prune(area, folder, run)
@@ -638,8 +661,9 @@ def _verified_rows(area, folder, run):
 def _prune(area, folder, current):
     """Only retire signed records. Concurrent publication or cleanup can win the race."""
     from .playtest import _plain
-    logs = []
     with area.directory(folder) as parent:
+        names = []
+        windows_entries = []
         with os.scandir(folder if parent is None else parent) as entries:
             for index, entry in enumerate(entries):
                 if index >= MAX_SCAN:
@@ -647,10 +671,23 @@ def _prune(area, folder, current):
                 name = entry.name
                 if not name.endswith(".json") or not RUN.fullmatch(name[:-5]):
                     continue
-                with contextlib.suppress(OSError, ValueError):
-                    info = _plain(folder / name)
-                    if info.st_size <= MAX_LOG:
-                        logs.append((info.st_mtime_ns, name, info))
+                names.append(name)
+                if parent is None and len(names) <= KEEP_LOGS:
+                    windows_entries.append(entry)
+        if len(names) <= KEEP_LOGS:
+            if len(names) * MAX_LOG <= KEEP_BYTES:
+                return
+            # Windows enumerates sizes. Only skip cleanup on that evidence, never delete on it.
+            if parent is None:
+                with contextlib.suppress(OSError):
+                    if sum(entry.stat(follow_symlinks=False).st_size for entry in windows_entries) <= KEEP_BYTES:
+                        return
+        logs = []
+        for name in names:
+            with contextlib.suppress(OSError, ValueError):
+                info = _plain(folder / name)
+                if info.st_size <= MAX_LOG:
+                    logs.append((info.st_mtime_ns, name, info))
         if len(logs) <= KEEP_LOGS and sum(info.st_size for _, _, info in logs) <= KEEP_BYTES:
             return
         # Always keep the log returned by this call, including tied timestamps.
@@ -661,7 +698,7 @@ def _prune(area, folder, current):
             if index >= KEEP_LOGS or used > KEEP_BYTES:
                 break
         remaining = 2 * MAX_LOG
-        for _, name, before in logs[index:][::-1][:MAX_PRUNE]:
+        for _, name, before in reversed(logs[max(index, len(logs) - MAX_PRUNE):]):
             run = name[:-5]
             if run == current or before.st_size > remaining:
                 continue
@@ -675,14 +712,20 @@ def _prune(area, folder, current):
                     os.unlink(path if parent is None else name, dir_fd=parent)
 
 
-def _retry_ids(rows):
-    def recoverable(row):
-        reason = row["reason"].removeprefix("cached: ").removeprefix("cached_")
-        return reason.lower().replace(" ", "_") in RETRYABLE
-
+def _retry_decisions(rows):
     # A conflicting refusal for the same id takes precedence over a transient failure.
-    excluded = {row["id"] for row in rows if not recoverable(row)}
-    return list(dict.fromkeys(row["id"] for row in rows if row["id"] not in excluded))
+    by_reason = {}
+    allowed = {}
+    for row in rows:
+        asset_id, reason = row["id"], row["reason"]
+        if reason not in by_reason:
+            by_reason[reason] = _reason_key(reason) in RETRYABLE
+        allowed[asset_id] = allowed.get(asset_id, True) and by_reason[reason]
+    return allowed
+
+
+def _retry_ids(rows):
+    return [asset_id for asset_id, retry in _retry_decisions(rows).items() if retry]
 
 
 def selection(root, options):
@@ -725,7 +768,7 @@ def collect(result, job, *, captures=None):
         rows = result.pop("asset_failures", None)
         truncated = result.pop("asset_failures_truncated", None)
     _validate_rows(rows, truncated)
-    result.update(asset_failure_count=len(rows), asset_retry_count=len(_retry_ids(rows)),
+    result.update(asset_failure_count=len(rows), asset_retry_count=sum(_retry_decisions(rows).values()),
                   asset_failures_truncated=truncated)
     if rows or details:
         root = getattr(job, "workspace", None)

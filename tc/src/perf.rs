@@ -16,6 +16,7 @@
 use kiu_engine::profiler::{self, ScriptTimes};
 use kiu_engine::{Engine, RunTarget, StepPhases};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -344,25 +345,30 @@ struct Observation {
 
 /// `own` are the chunks of the run's own Luau. Their rows are left out, so a count or a suspect
 /// is never the test's; the totals of the VM still hold them.
-fn ranking(list: &Value, key: &str, asked: usize, own: &[String]) -> Ranking {
-    let Some(rows) = list.as_array() else { return Ranking { complete: false, counts: HashMap::new() } };
+fn ranking(list: Value, key: &str, asked: usize, own: &[String]) -> Ranking {
+    let Value::Array(rows) = list else { return Ranking { complete: false, counts: HashMap::new() } };
     // counted before a row is left out: a list the engine cut stays cut
     let mut complete = rows.len() < asked;
-    let mut counts: HashMap<String, u64> = HashMap::new();
+    let mut counts: HashMap<String, u64> = HashMap::with_capacity(rows.len().min(asked));
     let mut unread = Vec::new();
-    for row in rows {
-        match (row[key].as_str(), row["count"].as_u64()) {
-            // by the name as the engine gives it, before it is shortened
-            (Some(name), count) if harness(name, own) => complete &= count.is_some(),
-            (Some(name), Some(count)) => {
-                let total = counts.entry(tag(name)).or_insert(0);
-                *total = total.saturating_add(count);
-            }
-            (Some(name), None) => {
-                complete = false;
-                unread.push(tag(name));
-            }
-            (None, _) => complete = false,
+    for mut row in rows {
+        let count = row["count"].as_u64();
+        let Some(Value::String(name)) = row.get_mut(key) else {
+            complete = false;
+            continue;
+        };
+        // Match before shortening names.
+        if harness(name, own) {
+            complete &= count.is_some();
+            continue;
+        }
+        let name = shortened(name).unwrap_or_else(|| std::mem::take(name));
+        if let Some(count) = count {
+            let total = counts.entry(name).or_insert(0);
+            *total = total.saturating_add(count);
+        } else {
+            complete = false;
+            unread.push(name);
         }
     }
     // a name with a row that could not be read has no known count, even if another row gave one
@@ -372,14 +378,17 @@ fn ranking(list: &Value, key: &str, asked: usize, own: &[String]) -> Ranking {
     Ranking { complete, counts }
 }
 
-fn vm_read(value: &Value, asked: usize, tools: &[String]) -> VmRead {
+fn vm_read(mut value: Value, asked: usize, tools: &[String]) -> VmRead {
     VmRead {
         heap_bytes: value["memory"]["luau_heap_bytes"].as_u64(),
         tasks: value["threads"]["total"].as_u64(),
         connections: value["connections"]["total"].as_u64(),
         per_frame: value["connections"]["per_frame"].as_u64(),
         // only a script ranking names chunks: a signal named like one of the run's is the game's
-        rankings: KINDS.map(|(_, section, list, key)| ranking(&value[section][list], key, asked, if key == "script" { tools } else { &[] })),
+        rankings: KINDS.map(|(_, section, list, key)| {
+            let rows = value.get_mut(section).and_then(|part| part.get_mut(list)).map(Value::take).unwrap_or(Value::Null);
+            ranking(rows, key, asked, if key == "script" { tools } else { &[] })
+        }),
     }
 }
 
@@ -480,6 +489,10 @@ fn late(frames: &[u64], values: &[u64]) -> Late {
 /// read as zero, and the thirds are of the frames where the value is known.
 fn trend(frames: &[u64], values: &[Option<u64>]) -> Trend {
     let (at, known): (Vec<u64>, Vec<u64>) = frames.iter().zip(values).filter_map(|(frame, value)| value.map(|value| (*frame, value))).unzip();
+    known_trend(&at, &known)
+}
+
+fn known_trend(at: &[u64], known: &[u64]) -> Trend {
     if known.len() < COMPARABLE {
         return Trend::Inconclusive;
     }
@@ -487,7 +500,7 @@ fn trend(frames: &[u64], values: &[Option<u64>]) -> Trend {
     let falls = known.windows(2).filter(|pair| pair[1] < pair[0]).count();
     match (rises, falls) {
         (0, 0) => Trend::Steady,
-        (_, 0) => match late(&at, &known) {
+        (_, 0) => match late(at, known) {
             Late::Flat => Trend::Settled,
             Late::Rose if rises >= COMPARABLE - 1 => Trend::Rising,
             // still going up on fewer rises than persistent growth needs, or the rise is not placed
@@ -512,18 +525,43 @@ struct Suspect {
 /// at, each over the observations where its count is known.
 fn suspects(rows: &[Observation]) -> Vec<Suspect> {
     let mut found = Vec::new();
-    let Some(latest) = rows.last() else { return found };
-    let frames: Vec<u64> = rows.iter().map(|row| row.frame).collect();
+    let Some((latest, earlier)) = rows.split_last() else { return found };
+    if rows.len() < COMPARABLE {
+        return found;
+    }
+    let mut at = Vec::with_capacity(rows.len());
+    let mut known = Vec::with_capacity(rows.len());
+    let mut values = Vec::with_capacity(rows.len());
+    // Three rises without a fall require at least three units of growth.
+    let minimum = (COMPARABLE - 1) as u64;
     for vm in Vm::ALL {
         let Some(now) = &latest.vms[vm.index()] else { continue };
         for (kind, entry) in KINDS.iter().enumerate() {
-            for key in now.rankings[kind].counts.keys() {
-                let values: Vec<Option<u64>> = rows.iter().map(|row| row.vms[vm.index()].as_ref().and_then(|read| read.rankings[kind].known(key))).collect();
-                if trend(&frames, &values) != Trend::Rising {
+            'names: for (key, &last) in &now.rankings[kind].counts {
+                if last < minimum {
                     continue;
                 }
-                let known: Vec<u64> = values.iter().flatten().copied().collect();
-                found.push(Suspect { what: entry.0, vm, key: key.clone(), first: known[0], last: known[known.len() - 1], observations: known.len(), values });
+                at.clear();
+                known.clear();
+                values.clear();
+                for row in earlier {
+                    let count = row.vms[vm.index()].as_ref().and_then(|read| read.rankings[kind].known(key));
+                    if let Some(value) = count {
+                        if known.is_empty() && last.saturating_sub(value) < minimum {
+                            continue 'names;
+                        }
+                        at.push(row.frame);
+                        known.push(value);
+                    }
+                    values.push(count);
+                }
+                at.push(latest.frame);
+                known.push(last);
+                if known_trend(&at, &known) != Trend::Rising {
+                    continue;
+                }
+                values.push(Some(last));
+                found.push(Suspect { what: entry.0, vm, key: key.clone(), first: known[0], last, observations: known.len(), values: values.clone() });
             }
         }
     }
@@ -589,13 +627,20 @@ fn mark(text: &str) -> u64 {
 /// characters is itself. A longer one keeps its end, which names the script and the line, and
 /// gets the mark of the whole name: two long names with one ending stay apart, and one name has
 /// one label in every run. A marked label is longer than `NAME`, so it never equals a short name.
-fn tag(text: &str) -> String {
-    let length = text.chars().count();
-    if length <= NAME {
-        return text.to_string();
+fn tag(text: &str) -> Cow<'_, str> {
+    shortened(text).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+fn shortened(text: &str) -> Option<String> {
+    if text.len() <= NAME {
+        return None;
     }
-    let tail: String = text.chars().skip(length - (NAME - 1)).collect();
-    format!("…{tail}~{:016x}", mark(text))
+    let (cut, ch) = text.char_indices().rev().nth(NAME - 1)?;
+    if cut == 0 {
+        return None;
+    }
+    let tail = &text[cut + ch.len_utf8()..];
+    Some(format!("…{tail}~{:016x}", mark(text)))
 }
 
 // a metric name part: lower case letters, digits and single underscores
@@ -619,6 +664,9 @@ fn slug(name: &str) -> String {
 
 /// A site of the run's own Luau (steps, conditions, probe), named by its chunk.
 fn harness(site: &str, tools: &[String]) -> bool {
+    if !tools.iter().any(|tool| site.starts_with(tool.as_str())) {
+        return false;
+    }
     let name = match site.rsplit_once(':') {
         Some((name, line)) if line.parse::<u32>().is_ok() => name,
         _ => site,
@@ -628,36 +676,51 @@ fn harness(site: &str, tools: &[String]) -> bool {
 
 // one name per VM and site: a module required on both sides runs in both
 fn place(vm: &str, site: &str) -> String {
-    let site = if site == ENGINE_NO_SITE || site.is_empty() { NO_SITE } else { site };
-    format!("[{vm}] {}", tag(site))
+    let site = tag(if site == ENGINE_NO_SITE || site.is_empty() { NO_SITE } else { site });
+    let mut name = String::with_capacity(vm.len() + site.len() + 3);
+    name.push('[');
+    name.push_str(vm);
+    name.push_str("] ");
+    name.push_str(&site);
+    name
 }
 
 /// Rows of one name (an API member, a class) summed over their sites, with the site that weighs most.
 #[derive(Default)]
-struct Group {
+struct Group<'a> {
     total: u64,
     ms: f64,
     sites: u64,
-    site: String,
+    vm: &'a str,
+    site: &'a str,
     site_total: u64,
 }
 
-impl Group {
-    fn add(&mut self, site: String, total: u64, ms: f64) {
+impl<'a> Group<'a> {
+    fn add(&mut self, vm: &'a str, site: &'a str, total: u64, ms: f64) {
         self.total += total;
         self.ms += ms;
         self.sites += 1;
-        if self.site.is_empty() || total > self.site_total {
+        if self.sites == 1 || total > self.site_total {
+            self.vm = vm;
             self.site = site;
             self.site_total = total;
         }
     }
 }
 
-fn ranked(groups: HashMap<String, Group>, top: usize) -> Vec<(String, Group)> {
-    let mut rows: Vec<(String, Group)> = groups.into_iter().collect();
-    rows.sort_by(|a, b| b.1.total.cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
-    rows.truncate(top);
+// Break every tie in compare, including at the cutoff.
+fn keep_top<T>(rows: &mut Vec<T>, top: usize, compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if rows.len() > top {
+        rows.select_nth_unstable_by(top, &compare);
+        rows.truncate(top);
+    }
+    rows.sort_unstable_by(compare);
+}
+
+fn ranked<'a>(groups: HashMap<Cow<'a, str>, Group<'a>>, top: usize) -> Vec<(Cow<'a, str>, Group<'a>)> {
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    keep_top(&mut rows, top, |a, b| b.1.total.cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
     rows
 }
 
@@ -705,8 +768,7 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
     metrics.time("harness_wall_ms", tool_wall);
     metrics.count("harness_resumes", tool_resumes);
     let mut list: Vec<(String, Row)> = rows.into_iter().collect();
-    list.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms).then_with(|| a.0.cmp(&b.0)));
-    list.truncate(top);
+    keep_top(&mut list, top, |a, b| b.1.ms.total_cmp(&a.1.ms).then_with(|| a.0.cmp(&b.0)));
     out.insert(
         "scripts".into(),
         Value::Array(list.into_iter().map(|(site, row)| json!({ "site": site, "wall_ms": micro(row.ms), "calls": row.runs, "max_ms": micro(row.max_ms) })).collect()),
@@ -714,7 +776,7 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
 
     // An API call's time lies inside its resume's, and a nested call's inside its caller's: the
     // times are shown per member and never added up or to script time.
-    let mut members: HashMap<String, Group> = HashMap::new();
+    let mut members: HashMap<_, Group<'_>> = HashMap::new();
     let (mut calls, mut tool_calls) = (0u64, 0u64);
     for call in &times.calls {
         if harness(&call.site, tools) {
@@ -722,7 +784,7 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
             continue;
         }
         calls += call.calls;
-        members.entry(tag(&call.member)).or_default().add(place(call.vm, &call.site), call.calls, call.ms);
+        members.entry(tag(&call.member)).or_default().add(call.vm, &call.site, call.calls, call.ms);
     }
     metrics.count("api_calls", calls);
     metrics.count("api_members", members.len() as u64);
@@ -733,13 +795,13 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
             "apis".into(),
             Value::Array(
                 rows.into_iter()
-                    .map(|(member, group)| json!({ "member": member, "calls": group.total, "inclusive_ms": micro(group.ms), "sites": group.sites, "site": group.site, "site_calls": group.site_total }))
+                    .map(|(member, group)| json!({ "member": member, "calls": group.total, "inclusive_ms": micro(group.ms), "sites": group.sites, "site": place(group.vm, group.site), "site_calls": group.site_total }))
                     .collect(),
             ),
         );
     }
 
-    let mut classes: HashMap<String, Group> = HashMap::new();
+    let mut classes: HashMap<_, Group<'_>> = HashMap::new();
     let (mut created, mut tool_created) = (0u64, 0u64);
     for item in &times.created {
         if harness(&item.site, tools) {
@@ -747,7 +809,7 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
             continue;
         }
         created += item.count;
-        classes.entry(tag(&item.class)).or_default().add(place(item.vm, &item.site), item.count, 0.0);
+        classes.entry(tag(&item.class)).or_default().add(item.vm, &item.site, item.count, 0.0);
     }
     metrics.count("instance_new", created);
     metrics.count("harness_instance_new", tool_created);
@@ -755,7 +817,7 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
     if !rows.is_empty() {
         out.insert(
             "created".into(),
-            Value::Array(rows.into_iter().map(|(class, group)| json!({ "class": class, "count": group.total, "sites": group.sites, "site": group.site, "site_count": group.site_total })).collect()),
+            Value::Array(rows.into_iter().map(|(class, group)| json!({ "class": class, "count": group.total, "sites": group.sites, "site": place(group.vm, group.site), "site_count": group.site_total })).collect()),
         );
     }
 
@@ -780,15 +842,17 @@ fn script_report(times: &ScriptTimes, tools: &[String], top: usize, frames: u64,
     metrics.estimate("remote_bytes_estimated", bytes_up + bytes_down);
     metrics.estimate("remote_to_server_bytes_estimated", bytes_up);
     metrics.estimate("remote_to_client_bytes_estimated", bytes_down);
-    let mut list: Vec<_> = times.remotes.iter().collect();
-    list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| b.bytes.cmp(&a.bytes)).then_with(|| a.path.cmp(&b.path)).then_with(|| a.to_server.cmp(&b.to_server)));
-    list.truncate(top);
+    let mut list: Vec<_> = times.remotes.iter().enumerate().collect();
+    keep_top(&mut list, top, |(i, a), (j, b)| {
+        b.count.cmp(&a.count).then_with(|| b.bytes.cmp(&a.bytes)).then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.to_server.cmp(&b.to_server)).then_with(|| i.cmp(j))
+    });
     if !list.is_empty() {
         out.insert(
             "remotes".into(),
             Value::Array(
                 list.into_iter()
-                    .map(|remote| {
+                    .map(|(_, remote)| {
                         json!({
                             "remote": tag(&remote.path),
                             "class": tag(&remote.class),
@@ -1104,7 +1168,7 @@ impl Session {
         if self.options.memory {
             for vm in Vm::ALL {
                 match source.vm(vm, RANKING) {
-                    Ok(value) => row.vms[vm.index()] = Some(vm_read(&value, RANKING, &self.tools)),
+                    Ok(value) => row.vms[vm.index()] = Some(vm_read(value, RANKING, &self.tools)),
                     Err(_) => note(
                         &mut self.notes,
                         match vm {
@@ -1178,8 +1242,8 @@ impl Session {
                 metrics.time(&format!("phase_{name}_ms"), ms);
             }
         }
-        if let Some(times) = &times {
-            script_report(times, &self.tools, self.options.top, self.frames, &mut metrics, &mut out);
+        if let Some(times) = times {
+            script_report(&times, &self.tools, self.options.top, self.frames, &mut metrics, &mut out);
         }
         if let Some(reason) = self.unavailable {
             out.insert("scripts_unavailable".into(), json!(reason.word()));
@@ -1326,7 +1390,7 @@ mod tests {
 
     // an observation read from the engine's answer, with these connections by script on the server
     fn observed(frame: u64, connections: &[(&str, u64)]) -> Observation {
-        seen(frame, Some(vm_read(&vm_json(1000, 2, connections), RANKING, &[])))
+        seen(frame, Some(vm_read(vm_json(1000, 2, connections), RANKING, &[])))
     }
 
     // the trend of values read one second of game time apart
@@ -1466,6 +1530,16 @@ mod tests {
     }
 
     #[test]
+    fn the_first_cut_skips_one_multibyte_character_before_the_tail() {
+        let tail = "é".repeat(NAME - 1);
+        let full = format!("界{tail}");
+        assert!(matches!(tag(&full), Cow::Borrowed(_)));
+        let longer = format!("a{full}");
+        let expected = format!("…{tail}~{:016x}", mark(&longer));
+        assert_eq!(tag(&longer), expected.as_str());
+    }
+
+    #[test]
     fn long_names_with_one_ending_get_different_bounded_labels() {
         let (first, second) = twins(".Handler:12");
         let (a, b) = (tag(&first), tag(&second));
@@ -1500,6 +1574,8 @@ mod tests {
         assert!(harness("step:12", &tools));
         assert!(harness("play_test:1", &tools));
         assert!(harness("play_test", &tools));
+        assert!(!harness("stepper:12", &tools));
+        assert!(!harness("play_test:4294967296", &tools));
         assert!(!harness("Workspace.step:12", &tools));
         assert!(!harness("ServerScriptService.Main:4", &tools));
         assert!(!harness("step:12", &[]));
@@ -1550,6 +1626,28 @@ mod tests {
         let (_, out) = scripts_of(&times, 10, 60);
         let names: Vec<&str> = out["scripts"].as_array().unwrap().iter().map(|row| row["site"].as_str().unwrap()).collect();
         assert_eq!(names, ["[client] ReplicatedStorage.Shared:7", "[server] ReplicatedStorage.Shared:7"]);
+    }
+
+    #[test]
+    fn ties_at_the_cut_keep_name_order_and_the_first_equal_site_or_remote() {
+        let times = ScriptTimes {
+            sites: (0..64).rev().map(|n| site("server", &format!("Workspace.S{n:02}:3"), 1.0, 1)).collect(),
+            calls: vec![call("C", "Third", 6, 1.0), call("A", "", 3, 2.0), call("A", "Other", 3, 4.0), call("B", "Second", 6, 1.0)],
+            remotes: (1..=64).map(|max_bytes| RemoteTraffic {
+                path: "ReplicatedStorage.Hit".into(), class: "RemoteEvent".into(), to_server: true, count: 100, bytes: 256, max_bytes,
+            }).collect(),
+            ..ScriptTimes::default()
+        };
+        let (metrics, out) = scripts_of(&times, 2, 60);
+        assert_eq!(metrics.values["script_sites"], json!(64));
+        assert_eq!(out["scripts"][0]["site"], json!("[server] Workspace.S00:3"));
+        assert_eq!(out["scripts"][1]["site"], json!("[server] Workspace.S01:3"));
+        assert_eq!(out["apis"][0]["member"], json!("A"));
+        assert_eq!(out["apis"][0]["site"], json!(format!("[server] {NO_SITE}")));
+        assert_eq!(out["apis"][0]["inclusive_ms"], json!(6.0));
+        assert_eq!(out["apis"][1]["member"], json!("B"));
+        assert_eq!(out["remotes"][0]["largest_bytes_estimated"], json!(1));
+        assert_eq!(out["remotes"][1]["largest_bytes_estimated"], json!(2));
     }
 
     #[test]
@@ -1758,12 +1856,12 @@ mod tests {
     #[test]
     fn a_cut_ranking_does_not_make_a_missing_name_zero() {
         let value = vm_json(2048, 3, &[("Workspace.A", 4), ("Workspace.B", 1)]);
-        let whole = vm_read(&value, 3, &[]);
+        let whole = vm_read(value.clone(), 3, &[]);
         assert_eq!((whole.heap_bytes, whole.tasks, whole.connections, whole.per_frame), (Some(2048), Some(3), Some(5), Some(1)));
         assert!(whole.rankings[1].complete);
         assert_eq!(whole.rankings[1].known("Workspace.A"), Some(4));
         assert_eq!(whole.rankings[1].known("Workspace.C"), Some(0));
-        let cut = vm_read(&value, 2, &[]);
+        let cut = vm_read(value, 2, &[]);
         assert!(!cut.rankings[1].complete);
         assert_eq!(cut.rankings[1].known("Workspace.A"), Some(4));
         assert_eq!(cut.rankings[1].known("Workspace.C"), None);
@@ -1772,9 +1870,26 @@ mod tests {
 
     #[test]
     fn a_read_without_a_field_leaves_it_unknown() {
-        let bare = vm_read(&json!({}), 8, &[]);
+        let bare = vm_read(json!({}), 8, &[]);
         assert_eq!((bare.heap_bytes, bare.tasks, bare.connections, bare.per_frame), (None, None, None, None));
         assert!(bare.rankings.iter().all(|ranking| !ranking.complete && ranking.counts.is_empty()));
+    }
+
+    #[test]
+    fn malformed_rows_leave_sibling_rankings_and_known_counts_intact() {
+        let value = json!({
+            "threads": false,
+            "connections": {
+                "by_script": [null, {"script": false, "count": 2}, {"script": "A", "count": 7}],
+                "by_signal": [{"signal": "B", "count": u64::MAX}, {"signal": "B", "count": 1}],
+            }
+        });
+        let read = vm_read(value, RANKING, &[]);
+        assert_eq!(read.rankings[0].known("A"), None);
+        assert_eq!(read.rankings[1].known("A"), Some(7));
+        assert_eq!(read.rankings[1].known("B"), None);
+        assert_eq!(read.rankings[2].known("A"), Some(0));
+        assert_eq!(read.rankings[2].known("B"), Some(u64::MAX));
     }
 
     #[test]
@@ -1786,7 +1901,7 @@ mod tests {
             { "script": "Workspace.C", "count": -1 },
             { "count": 9 },
         ]);
-        let listed = ranking(&list, "script", 64, &[]);
+        let listed = ranking(list, "script", 64, &[]);
         assert!(!listed.complete);
         assert_eq!(listed.known("Workspace.A"), Some(4));
         // unknown, not zero: a name whose count cannot be read, and a name that is not listed
@@ -1794,7 +1909,7 @@ mod tests {
         assert_eq!(listed.known("Workspace.C"), None);
         assert_eq!(listed.known("Workspace.D"), None);
         // two readable rows of one name are one count
-        let twice = ranking(&json!([{ "script": "Workspace.A", "count": 4 }, { "script": "Workspace.A", "count": 3 }]), "script", 64, &[]);
+        let twice = ranking(json!([{ "script": "Workspace.A", "count": 4 }, { "script": "Workspace.A", "count": 3 }]), "script", 64, &[]);
         assert!(twice.complete);
         assert_eq!(twice.known("Workspace.A"), Some(7));
     }
@@ -1803,7 +1918,7 @@ mod tests {
     fn long_names_with_one_ending_are_counted_apart() {
         let (first, second) = twins(".Handler");
         let (third, fourth) = unicode_twins();
-        let whole = vm_read(&vm_json(1000, 2, &[(first.as_str(), 7), (second.as_str(), 500), (third.as_str(), 3), (fourth.as_str(), 40)]), RANKING, &[]);
+        let whole = vm_read(vm_json(1000, 2, &[(first.as_str(), 7), (second.as_str(), 500), (third.as_str(), 3), (fourth.as_str(), 40)]), RANKING, &[]);
         let listed = &whole.rankings[1];
         assert!(listed.complete);
         assert_eq!(listed.counts.len(), 4);
@@ -1820,7 +1935,7 @@ mod tests {
         let rows: Vec<Observation> = [10, 20, 30, 40].iter().enumerate().map(|(index, count)| observed(60 * (index as u64 + 1), &[(rising.as_str(), *count), (steady.as_str(), 500)])).collect();
         let found = suspects(&rows);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].key.as_str(), found[0].first, found[0].last), (tag(&rising).as_str(), 10, 40));
+        assert_eq!((found[0].key.as_str(), found[0].first, found[0].last), (tag(&rising).as_ref(), 10, 40));
     }
 
     #[test]
@@ -1840,7 +1955,7 @@ mod tests {
         let rows: Vec<Observation> = counts.iter().enumerate().map(|(index, (a, b))| observed(60 * (index as u64 + 1), &[(rising.as_str(), *a), (falling.as_str(), *b)])).collect();
         let found = suspects(&rows);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].key.as_str(), found[0].first, found[0].last), (tag(&rising).as_str(), 10, 40));
+        assert_eq!((found[0].key.as_str(), found[0].first, found[0].last), (tag(&rising).as_ref(), 10, 40));
     }
 
     #[test]
@@ -1849,13 +1964,13 @@ mod tests {
         let cut = json!([{ "script": big, "count": 900 }, { "script": "Workspace.Other", "count": 800 }]);
         let unreadable = json!([{ "script": big, "count": 900 }, { "script": "Workspace.Other" }]);
         let mut rows = vec![
-            seen(60, Some(vm_read(&connections_json(cut), 2, &[]))),
-            seen(120, Some(vm_read(&connections_json(unreadable.clone()), RANKING, &[]))),
-            seen(180, Some(vm_read(&connections_json(unreadable), RANKING, &[]))),
+            seen(60, Some(vm_read(connections_json(cut), 2, &[]))),
+            seen(120, Some(vm_read(connections_json(unreadable.clone()), RANKING, &[]))),
+            seen(180, Some(vm_read(connections_json(unreadable), RANKING, &[]))),
         ];
         for (index, count) in [50_u64, 60, 70].iter().enumerate() {
             let whole = json!([{ "script": big, "count": 900 }, { "script": late, "count": count }]);
-            rows.push(seen(240 + 60 * index as u64, Some(vm_read(&connections_json(whole), RANKING, &[]))));
+            rows.push(seen(240 + 60 * index as u64, Some(vm_read(connections_json(whole), RANKING, &[]))));
         }
         let values: Vec<Option<u64>> = rows.iter().map(|row| row.vms[0].as_ref().and_then(|read| read.rankings[1].known(&tag(&late)))).collect();
         assert_eq!(values, [None, None, None, Some(50), Some(60), Some(70)]);
@@ -1871,26 +1986,26 @@ mod tests {
             { "script": "Workspace.play_test", "count": 2 },
             { "script": "Workspace.step:12", "count": 1 },
         ]);
-        let listed = ranking(&list, "script", 64, &tools());
+        let listed = ranking(list.clone(), "script", 64, &tools());
         assert!(listed.complete);
         let mut names: Vec<&str> = listed.counts.keys().map(String::as_str).collect();
         names.sort_unstable();
         // a game script that ends like a chunk of the run is the game's
         assert_eq!(names, ["Workspace.play_test", "Workspace.step:12"]);
         // the names decide it: without them every row is the game's
-        assert_eq!(ranking(&list, "script", 64, &[]).counts.len(), 4);
+        assert_eq!(ranking(list, "script", 64, &[]).counts.len(), 4);
     }
 
     #[test]
     fn leaving_the_runs_rows_out_does_not_make_a_cut_ranking_whole() {
         let list = json!([{ "script": "step", "count": 9 }, { "script": "Workspace.A", "count": 4 }]);
         // two rows were asked for and two came: the engine may have cut the list
-        let cut = ranking(&list, "script", 2, &tools());
+        let cut = ranking(list, "script", 2, &tools());
         assert!(!cut.complete);
         assert_eq!(cut.counts.len(), 1);
         assert_eq!(cut.known("Workspace.B"), None);
         // a row of the run without a count is still a row that could not be read
-        let unread = ranking(&json!([{ "script": "step" }, { "script": "Workspace.A", "count": 4 }]), "script", 64, &tools());
+        let unread = ranking(json!([{ "script": "step" }, { "script": "Workspace.A", "count": 4 }]), "script", 64, &tools());
         assert!(!unread.complete);
         assert_eq!(unread.known("Workspace.A"), Some(4));
         assert!(!unread.counts.contains_key("step"));
@@ -1898,7 +2013,7 @@ mod tests {
 
     #[test]
     fn a_vm_read_keeps_its_totals_and_a_signal_named_like_the_run() {
-        let taken = vm_read(&crowded_json(10), RANKING, &tools());
+        let taken = vm_read(crowded_json(10), RANKING, &tools());
         // the totals are the VM's, with the run's own tasks and connections in them
         assert_eq!((taken.tasks, taken.connections), (Some(20), Some(30)));
         assert_eq!(taken.rankings[0].counts.len(), 1);
@@ -1912,7 +2027,7 @@ mod tests {
 
     #[test]
     fn growth_of_the_runs_own_luau_is_not_blamed_on_a_script() {
-        let rows = |tools: &[String]| -> Vec<Observation> { (1..=5u64).map(|index| seen(60 * index, Some(vm_read(&crowded_json(10 * index), RANKING, tools)))).collect() };
+        let rows = |tools: &[String]| -> Vec<Observation> { (1..=5u64).map(|index| seen(60 * index, Some(vm_read(crowded_json(10 * index), RANKING, tools)))).collect() };
         let found = suspects(&rows(&tools()));
         assert_eq!(blamed(&found), [("connections_by_script", "Workspace.step"), ("connections_by_signal", "play_test"), ("tasks_by_script", "Workspace.play_test")]);
         // a run that names no chunk has nothing left out
@@ -2156,6 +2271,21 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].key.as_str(), found[0].first, found[0].last), ("Workspace.New", 0, 3));
         assert_eq!(found[0].values, [Some(0), Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn minimum_growth_starts_at_the_first_known_count_for_each_name() {
+        let mut rows = vec![seen(60, Some(read(1000, &[("Flat", 40)], false)))];
+        for i in 0..4_u64 {
+            let counts = [("Flat", 40), ("Small", i.min(2)), ("Minimum", i), ("High", 20 + i), ("Falling", 40 - i)];
+            rows.push(seen(120 + 60 * i, Some(read(1000, &counts, true))));
+        }
+        let found = suspects(&rows);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].key, "High");
+        assert_eq!(found[0].values, [None, Some(20), Some(21), Some(22), Some(23)]);
+        assert_eq!(found[1].key, "Minimum");
+        assert_eq!(found[1].values, [None, Some(0), Some(1), Some(2), Some(3)]);
     }
 
     #[test]

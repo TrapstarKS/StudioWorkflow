@@ -412,7 +412,7 @@ def probe_installed():
             installed(f"{name}.exe" if os.name == "nt" else name)
 
 
-def _verify(folder, release, names, *, fresh=True):
+def _verify(folder, release, names, *, fresh=True, verified=None):
     files = release.files
     if files is None:
         receipt = folder / "checksums.json"
@@ -431,9 +431,12 @@ def _verify(folder, release, names, *, fresh=True):
         actual = _file_hash(path) if fresh else probe_hash(path, info)
         if actual != files[name]:
             raise ValueError(f"Installed SHA-256 mismatch for {name}")
+        if fresh and verified is not None:
+            verified[path] = actual
 
 
-def installed(filename, *, fresh=False):
+def installed(filename, *, fresh=False, verified=None):
+    """Optionally report the fresh SHA-256 by path for this lookup. Probes never qualify."""
     try:
         # Still validate explicit manifest settings when no venv is available.
         target = host_target() if sys.prefix != sys.base_prefix else None
@@ -452,7 +455,10 @@ def installed(filename, *, fresh=False):
             return None
         if os.path.lexists(folder / REFUSED):
             return None
-        _verify(folder, release, [filename], fresh=fresh)
+        if verified is None:
+            _verify(folder, release, [filename], fresh=fresh)
+        else:
+            _verify(folder, release, [filename], fresh=fresh, verified=verified)
         return folder / filename
     except (OSError, ValueError) as error:
         raise RuntimeError(f"Cannot verify {filename}: {error}. See docs/prebuilt.md for recovery.") from error

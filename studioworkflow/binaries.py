@@ -4,13 +4,16 @@ A machine that changed CARGO_TARGET_DIR has builds in both places, so pick the n
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import time
+import warnings
 
 from . import prebuilt
 
@@ -167,7 +170,7 @@ def build_hint(repository=None, binary=None):
             f"(builds into {build_folder(repository, crate)})")
 
 
-def _resolve(name, repository, search, *, fresh, root=None):
+def _resolve(name, repository, search, *, fresh, root=None, verified=None):
     variable = OVERRIDES[name]
     override = os.environ.get(variable)
     if override:
@@ -180,7 +183,10 @@ def _resolve(name, repository, search, *, fresh, root=None):
         staged = workspace_binary(root)
         if staged.is_file():
             return staged, "workspace"
-    packaged = prebuilt.installed(file_name(name), fresh=fresh)
+    if verified is None:
+        packaged = prebuilt.installed(file_name(name), fresh=fresh)
+    else:
+        packaged = prebuilt.installed(file_name(name), fresh=fresh, verified=verified)
     if packaged:
         return packaged, "prebuilt"
     found = built(name, repository)
@@ -191,9 +197,16 @@ def _resolve(name, repository, search, *, fresh, root=None):
     return (Path(found), "path") if found else (None, "missing")
 
 
-def cargo_binary(name, repository=None, search=on_path, hint=None):
-    path, _ = _resolve(name, repository, search, fresh=True)
+def cargo_binary(name, repository=None, search=on_path, hint=None, *, verified=None):
+    path, origin = _resolve(name, repository, search, fresh=True, verified=verified)
     if path:
+        if name == "rbx_query" and origin == "cargo":
+            try:
+                reason = _query_warning(path, repository or REPOSITORY, path.stat())
+            except (OSError, ValueError):
+                reason = None
+            if reason:
+                warnings.warn(f"Possibly outdated rbx_query ({reason}). {query_detail(path, origin)}", RuntimeWarning)
         return path
     needs = f". {PRIVATE_ENGINE}" if CRATES[name] == "tc" else ""
     setup = ""
@@ -230,7 +243,7 @@ def _freshness(name, path, origin, digest, mtime, source, latest):
         pinned = prebuilt.RELEASES.get((prebuilt.__version__, target))
         if pinned and (pinned.files or {}).get(filename):
             return True, "workspace_mismatch"
-    if origin == "cargo":
+    if origin == "cargo" and name in TC_TOOLS:
         receipt, stamped = _receipt(path)
         if receipt and receipt.get("checkout") != checkout():
             return True, "other_checkout"
@@ -281,3 +294,52 @@ def binary_status(root=None) -> dict:
     except (OSError, ValueError):
         source, latest = None, None
     return {name: _status(name, root, source, latest) for name in TC_TOOLS}
+
+
+def _tools_mtime(repository):
+    tools = Path(repository) / "tools"
+    return max((path.stat().st_mtime_ns for pattern in ("Cargo.toml", "Cargo.lock", "build.rs", "src/**/*.rs")
+                for path in tools.glob(pattern)), default=None)
+
+
+@lru_cache(maxsize=8)
+def _query_warning(path, repository, info):
+    # Keep source discovery off the hot path for repeated queries. doctor always checks again.
+    stale, reason = _freshness("rbx_query", path, "cargo", prebuilt.probe_hash(path, info),
+                               info.st_mtime_ns, None, _tools_mtime(repository))
+    if stale:
+        return reason
+    if stale is None and path.parent == Path(repository) / "tc/target/release":
+        return "legacy target, unknown version"
+    return None
+
+
+def query_status():
+    """Inspect the offline reader used by this interpreter without starting it."""
+    try:
+        latest = _tools_mtime(REPOSITORY)
+    except OSError:
+        latest = None
+    row = _status("rbx_query", None, None, latest)
+    row["python"] = sys.executable
+    if row["stale"] is not False or not row["available"]:
+        row["action"] = _query_fix(row["source"])
+    return row
+
+
+def _query_fix(origin):
+    if origin == "override":
+        return "Check STUDIOWORKFLOW_RBX_QUERY or unset it for automatic discovery."
+    return "Use the setup venv's Python with matching tools or rebuild rbx_query from tools/."
+
+
+def query_detail(binary, origin=None):
+    path = Path(binary)
+    if not origin:
+        status = query_status()
+        origin = status["source"] if status["path"] == str(path) else "unknown"
+    try:
+        modified = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(path.stat().st_mtime))
+    except (OSError, OverflowError, ValueError):
+        modified = "unknown"
+    return f"Selected {path} ({origin}, modified {modified}). Python {sys.executable}. {_query_fix(origin)}"

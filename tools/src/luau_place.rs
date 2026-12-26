@@ -2,12 +2,16 @@
 use crate::tree::{Id, Tree};
 use mlua::chunk::Compiler;
 use mlua::{Error, LightUserData, Lua, LuaString, MultiValue, Table, Value, Vector, VmState};
-use rbx_dom_weak::types::{BrickColor, ContentType, PhysicalProperties, Variant, VariantType};
+use rbx_dom_weak::types::{Attributes, BrickColor, ContentType, PhysicalProperties, Variant, VariantType};
+use rbx_dom_weak::{Ustr, ustr};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
 use serde_json::{Map, json};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -19,9 +23,11 @@ const SECONDS: u64 = 20;
 const MAX_SECONDS: usize = 50;
 const MAX_SCRIPT: u64 = 2 * 1024 * 1024;
 const DEPTH: usize = 64;
-// about what one value of a JSON tree takes in memory
+// Approximate heap cost per node, before strings.
 const JSON_VALUE: usize = 64;
-// how often the watchdog has the VM check its time and memory
+// A script can build indexes outside the VM. Only index large sibling lists it keeps searching.
+const INDEX_CHILDREN: usize = 64;
+const INDEX_LIMIT: usize = 256 * 1024;
 const TICK: Duration = Duration::from_millis(20);
 
 pub struct Options {
@@ -30,6 +36,21 @@ pub struct Options {
     limit: Duration,
     offset: usize,
     max_chars: usize,
+}
+
+fn read_script(path: &str, file: impl Read, size: u64) -> Result<String, String> {
+    if size > MAX_SCRIPT {
+        return Err(format!("{path} has {size} bytes and a script holds {MAX_SCRIPT} at most"));
+    }
+    // The file can grow after metadata. The extra byte can split a UTF-8 character.
+    let mut file = file.take(MAX_SCRIPT + 1);
+    let mut code = String::with_capacity(size as usize + 1);
+    let read = file.read_to_string(&mut code);
+    if file.limit() == 0 {
+        return Err(format!("{path} has at least {} bytes and a script holds {MAX_SCRIPT} at most", MAX_SCRIPT + 1));
+    }
+    read.map_err(|e| format!("cannot read {path}: {e}"))?;
+    Ok(code)
 }
 
 impl Options {
@@ -41,11 +62,10 @@ impl Options {
         let code = match (text("code")?, text("script")?) {
             (Some(code), None) => code.to_owned(),
             (None, Some(path)) => {
-                let size = std::fs::metadata(path).map_err(|e| format!("cannot open {path}: {e}"))?.len();
-                if size > MAX_SCRIPT {
-                    return Err(format!("{path} has {size} bytes and a script holds {MAX_SCRIPT} at most"));
-                }
-                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?
+                let error = |e| format!("cannot open {path}: {e}");
+                let file = File::open(path).map_err(error)?;
+                let size = file.metadata().map_err(error)?.len();
+                read_script(path, file, size)?
             }
             _ => return Err("run needs code (Luau text) or script (a .luau file), one of them".into()),
         };
@@ -77,31 +97,146 @@ impl Output {
     fn write(&mut self, text: &str) {
         let start = self.total;
         self.total += text.chars().count();
-        if start < self.to && self.total > self.from {
+        if start >= self.from && self.total <= self.to {
+            self.text.push_str(text);
+        } else if start < self.to && self.total > self.from {
             self.text.extend(text.chars().skip(self.from.saturating_sub(start)).take(self.to - start.max(self.from)));
         }
     }
 }
 
-// How a property name of the script reads from the file.
+impl std::fmt::Write for Output {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.write(text);
+        Ok(())
+    }
+}
+
 struct Property {
-    // the name itself, then the ones that files keep it under
-    names: Vec<String>,
+    exact: bool,
+    dom_key: Option<Ustr>,
+    aliases: Vec<&'static str>,
     enumeration: Option<&'static str>,
     wants: Option<VariantType>,
     default: Option<&'static Variant>,
+}
+
+struct Properties<'a> {
+    stored: Option<Vec<&'a str>>,
+    alternatives: Vec<(&'static str, &'static str)>,
+    known: HashMap<String, Rc<Property>>,
+}
+
+impl Properties<'_> {
+    // Retain reflection order when more than one old name can supply a property.
+    fn alternatives(class: &str) -> Vec<(&'static str, &'static str)> {
+        let mut names = Vec::new();
+        for class in classes(class) {
+            for (&name, property) in &class.properties {
+                match &property.kind {
+                    PropertyKind::Alias { alias_for } => names.push((*alias_for, name)),
+                    PropertyKind::Canonical { serialization } => match serialization {
+                        PropertySerialization::SerializesAs(stored) => {
+                            names.push((name, *stored));
+                            names.push((*stored, name));
+                        }
+                        PropertySerialization::Migrate(moved) => {
+                            for &new in moved.new_property_names() {
+                                names.push((name, new));
+                                names.push((new, name));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.stored.as_ref().is_none_or(|stored| stored.iter().any(|&key| key == name))
+    }
+}
+
+#[derive(Default)]
+struct Siblings<'a> {
+    inspected: usize,
+    names: HashMap<&'a [u8], Id>,
+}
+
+// Depth first. Only a branch with more siblings to visit needs a stack entry.
+struct Descendants<'a> {
+    tree: &'a dyn Tree,
+    current: &'a [Id],
+    pending: Vec<&'a [Id]>,
+    remaining: Option<usize>,
+}
+
+impl Iterator for Descendants<'_> {
+    type Item = Id;
+
+    fn next(&mut self) -> Option<Id> {
+        if self.current.is_empty() {
+            self.current = self.pending.pop()?;
+        }
+        let (&id, rest) = self.current.split_first()?;
+        let children = self.tree.children(id);
+        if children.is_empty() {
+            self.current = rest;
+        } else {
+            if !rest.is_empty() {
+                self.pending.push(rest);
+            }
+            self.current = children;
+        }
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= 1;
+        }
+        Some(id)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining.unwrap_or(self.current.len()), self.remaining)
+    }
 }
 
 struct Script<'a> {
     tree: &'a dyn Tree,
     // the top of a model has no Parent
     is_place: bool,
-    properties: RefCell<HashMap<&'a str, HashMap<String, Rc<Property>>>>,
-    ancestry: RefCell<HashMap<&'a str, HashMap<Vec<u8>, bool>>>,
-    items: RefCell<HashMap<(&'static str, u32), Option<&'static str>>>,
-    // when the script is late, and the bytes that its JSON may still take: neither passes through the VM
+    properties: RefCell<HashMap<(&'a str, Option<usize>), Properties<'a>>>,
+    ancestry: RefCell<HashMap<&'a str, Vec<&'static [u8]>>>,
+    siblings: RefCell<HashMap<Option<Id>, Siblings<'a>>>,
+    indexed: Cell<usize>,
+    path_names: RefCell<Vec<&'a str>>,
     deadline: Instant,
-    json_left: Cell<usize>,
+}
+
+// A nested serde.encode must not reset the outer conversion's budget.
+struct JsonBudget(usize);
+
+impl JsonBudget {
+    fn charge(&mut self, bytes: usize) -> mlua::Result<()> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
+            Error::runtime(format!("the value takes more than {} MB as JSON: return less", MEMORY >> 20))
+        })?;
+        Ok(())
+    }
+
+    fn string(&mut self, text: String) -> mlua::Result<String> {
+        self.charge(crate::attributes::string_bytes(&text))?;
+        Ok(text)
+    }
+
+    fn lua_string(&mut self, value: &LuaString) -> mlua::Result<String> {
+        let bytes = value.as_bytes();
+        self.charge(bytes.len())?;
+        let text = String::from_utf8_lossy(&bytes);
+        self.charge(crate::attributes::string_bytes(&text) - bytes.len())?;
+        Ok(text.into_owned())
+    }
 }
 
 fn classes(class: &str) -> impl Iterator<Item = &'static rbx_reflection::ClassDescriptor<'static>> {
@@ -136,10 +271,24 @@ fn plain(value: Value) -> Vec<Value> {
 
 fn short(value: f64) -> String {
     let (narrow, whole) = (value as f32, value.to_string());
+    if whole.len() <= 15 || f64::from(narrow) != value {
+        return whole;
+    }
     // A property of 0.1 is 0.10000000149011612 as an f64. A number that the script wrote itself, such as 200000.125,
     // can also be an exact f32, and then its shorter f32 text would be another number.
     let digits = whole.trim_start_matches(['-', '0', '.']).bytes().filter(u8::is_ascii_digit).count();
-    if digits > 15 && f64::from(narrow) == value { narrow.to_string() } else { whole }
+    if digits > 15 { narrow.to_string() } else { whole }
+}
+
+fn json_number(value: f64) -> serde_json::Value {
+    if !value.is_finite() {
+        return json!(null);
+    }
+    if value.abs() < 1e15 && value.fract() == 0.0 {
+        return json!(value as i64);
+    }
+    let value = if f64::from(value as f32) == value { short(value).parse::<f64>().unwrap_or(value) } else { value };
+    if value.fract() == 0.0 && value.abs() < 9e15 { json!(value as i64) } else { json!(value) }
 }
 
 impl<'a> Script<'a> {
@@ -163,41 +312,104 @@ impl<'a> Script<'a> {
     }
 
     // a class inherits from itself; the file may hold a class that this build does not know
-    fn is_a(&self, id: Option<Id>, wanted: &[u8]) -> bool {
-        let class = self.class(id);
+    fn is_a(&self, class: &'a str, wanted: &[u8]) -> bool {
+        if class.as_bytes() == wanted || wanted == b"Instance" || wanted == b"Object" {
+            return true;
+        }
         let mut known = self.ancestry.borrow_mut();
-        let known = known.entry(class).or_default();
-        if let Some(answer) = known.get(wanted) {
-            return *answer;
-        }
-        let answer = class.as_bytes() == wanted || wanted == b"Instance" || wanted == b"Object"
-            || classes(class).any(|class| class.name.as_bytes() == wanted);
-        known.insert(wanted.to_vec(), answer);
-        answer
+        let supers = known.entry(class).or_insert_with(|| classes(class).map(|class| class.name.as_bytes()).collect());
+        supers.iter().any(|&name| name == wanted)
     }
 
-    fn walk(&self, under: Option<Id>, mut visit: impl FnMut(Id)) {
-        let mut stack: Vec<Id> = self.children(under).iter().rev().copied().collect();
-        while let Some(id) = stack.pop() {
-            visit(id);
-            stack.extend(self.tree.children(id).iter().rev());
+    fn class_test(&self, wanted: &[u8]) -> impl Fn(Id) -> bool {
+        let previous = Cell::<Option<(&'a str, bool)>>::new(None);
+        move |id| {
+            let class = self.class(Some(id));
+            if let Some((last, answer)) = previous.get() && last == class {
+                return answer;
+            }
+            let answer = self.is_a(class, wanted);
+            previous.set(Some((class, answer)));
+            answer
         }
     }
 
-    // level by level when recursive, as Lune does
-    fn first(&self, under: Option<Id>, recursive: bool, matches: impl Fn(Id) -> bool) -> Option<Id> {
-        let found = self.children(under).iter().copied().find(|id| matches(*id));
-        if found.is_some() || !recursive {
-            return found;
+    fn walk(&self, under: Option<Id>) -> Descendants<'a> {
+        Descendants {
+            tree: self.tree,
+            current: self.children(under),
+            pending: Vec::new(),
+            remaining: under.is_none().then(|| self.tree.len()),
         }
-        let mut level: Vec<Id> = self.children(under).to_vec();
-        while !level.is_empty() {
-            level = level.iter().flat_map(|id| self.tree.children(*id)).copied().collect();
-            if let Some(found) = level.iter().find(|id| matches(**id)) {
-                return Some(*found);
+    }
+
+    fn descendants(&self, lua: &Lua, under: Option<Id>) -> mlua::Result<Table> {
+        let ids = self.walk(under);
+        if under.is_none() {
+            return lua.create_sequence_from(ids.map(|id| handle(Some(id))));
+        }
+        // Only the whole file has a known length. Size the Luau array exactly for a subtree too.
+        let found: Vec<Id> = ids.collect();
+        lua.create_sequence_from(found.into_iter().map(|id| handle(Some(id))))
+    }
+
+    // Keep the first of duplicate names, including when indexing a model's roots.
+    fn child(&self, under: Option<Id>, name: &[u8]) -> Option<Id> {
+        let children = self.children(under);
+        let search = || children.iter().position(|id| self.tree.name(*id).as_bytes() == name);
+        if !(INDEX_CHILDREN..=INDEX_LIMIT).contains(&children.len()) {
+            return search().map(|index| children[index]);
+        }
+        let mut parents = self.siblings.borrow_mut();
+        if parents.len() >= INDEX_LIMIT / INDEX_CHILDREN && !parents.contains_key(&under) {
+            return search().map(|index| children[index]);
+        }
+        let siblings = parents.entry(under).or_default();
+        if siblings.names.is_empty() {
+            let total = self.indexed.get() + children.len();
+            if siblings.inspected < children.len() || total > INDEX_LIMIT {
+                let index = search();
+                siblings.inspected = siblings.inspected.saturating_add(index.map_or(children.len(), |at| at + 1));
+                return index.map(|at| children[at]);
+            }
+            self.indexed.set(total);
+            for &id in children {
+                siblings.names.entry(self.tree.name(id).as_bytes()).or_insert(id);
             }
         }
-        None
+        siblings.names.get(name).copied()
+    }
+
+    // A parent's children have already been checked. Search deeper levels in breadth-first order.
+    fn deeper(&self, mut parents: &'a [Id], matches: impl Fn(Id) -> bool) -> Option<Id> {
+        let mut pending = VecDeque::new();
+        loop {
+            for &parent in parents {
+                let children = self.tree.children(parent);
+                if let Some(found) = children.iter().copied().find(|id| matches(*id)) {
+                    return Some(found);
+                }
+                if !children.is_empty() {
+                    pending.push_back(children);
+                }
+            }
+            parents = pending.pop_front()?;
+        }
+    }
+
+    fn first(&self, under: Option<Id>, recursive: bool, matches: impl Fn(Id) -> bool) -> Option<Id> {
+        let children = self.children(under);
+        let found = children.iter().copied().find(|id| matches(*id));
+        if recursive && found.is_none() { self.deeper(children, matches) } else { found }
+    }
+
+    fn find_name(&self, under: Option<Id>, recursive: bool, name: &[u8]) -> Option<Id> {
+        let found = self.child(under, name);
+        if recursive && found.is_none() {
+            self.deeper(self.children(under), |id| self.tree.name(id).as_bytes() == name)
+        } else {
+            found
+        }
     }
 
     fn ancestors(&self, id: Option<Id>) -> impl Iterator<Item = Id> {
@@ -205,7 +417,10 @@ impl<'a> Script<'a> {
     }
 
     fn path(&self, id: Option<Id>) -> String {
-        let mut names: Vec<&str> = std::iter::once(self.name(id)).chain(self.ancestors(id).map(|id| self.tree.name(id))).collect();
+        let mut names = self.path_names.borrow_mut();
+        names.clear();
+        names.push(self.name(id));
+        names.extend(self.ancestors(id).map(|id| self.tree.name(id)));
         names.reverse();
         names.join(".")
     }
@@ -216,15 +431,22 @@ impl<'a> Script<'a> {
             .or_else(|| roots.iter().find(|id| self.tree.name(**id).as_bytes() == name)).copied()
     }
 
-    fn property(&self, class: &'a str, key: &str) -> Rc<Property> {
-        if let Some(found) = self.properties.borrow().get(class).and_then(|names| names.get(key)) {
+    fn property(&self, id: Id, class: &'a str, key: &str) -> Rc<Property> {
+        let shape = self.tree.shape(id);
+        let mut properties = self.properties.borrow_mut();
+        let reads = properties.entry((class, shape)).or_insert_with(|| Properties {
+            stored: shape.map(|_| self.tree.names(id)),
+            alternatives: Properties::alternatives(class),
+            known: HashMap::new(),
+        });
+        if let Some(found) = reads.known.get(key) {
             return found.clone();
         }
         let descriptor = classes(class).find_map(|class| class.properties.get(key));
-        let mut names = vec![key.to_owned()];
-        let mut add = |name: &str| {
-            if !names.iter().any(|known| known == name) {
-                names.push(name.to_owned());
+        let mut aliases = Vec::new();
+        let mut add = |name: &'static str| {
+            if name != key && !aliases.contains(&name) {
+                aliases.push(name);
             }
         };
         let canonical = match descriptor.map(|property| &property.kind) {
@@ -234,57 +456,47 @@ impl<'a> Script<'a> {
             }
             _ => key,
         };
-        // the name that files use, then the names this one took over from
-        for class in classes(class) {
-            for (name, property) in &class.properties {
-                match &property.kind {
-                    PropertyKind::Alias { alias_for } if *alias_for == canonical => add(name),
-                    PropertyKind::Canonical { serialization } => match serialization {
-                        PropertySerialization::SerializesAs(stored) if *name == canonical => add(stored),
-                        PropertySerialization::SerializesAs(stored) if *stored == canonical => add(name),
-                        PropertySerialization::Migrate(moved) if *name == canonical => moved.new_property_names().iter().for_each(|name| add(name)),
-                        PropertySerialization::Migrate(moved) if moved.new_property_names().contains(&canonical) => add(name),
-                        _ => {}
-                    },
-                    _ => {}
-                }
+        for &(from, to) in &reads.alternatives {
+            if from == canonical {
+                add(to);
             }
         }
         if key == "WorldPivot" {
             add("WorldPivotData");
         }
-        let default = names.iter().find_map(|name| classes(class).find_map(|class| class.default_properties.get(name.as_str())));
+        // A default can live under a name omitted from every row.
+        let default_for = |name: &str| classes(class).find_map(|class| class.default_properties.get(name));
+        let default = default_for(key).or_else(|| aliases.iter().find_map(|name| default_for(name)));
+        aliases.retain(|name| reads.has(name));
         let found = Rc::new(Property {
+            exact: reads.has(key),
+            dom_key: descriptor.filter(|_| shape.is_none()).map(|_| ustr(key)),
+            aliases,
             enumeration: match descriptor.map(|property| &property.data_type) {
                 Some(DataType::Enum(name)) => Some(*name),
                 _ => None,
             },
             wants: descriptor.map(|property| property.data_type.ty()),
             default,
-            names,
         });
-        self.properties.borrow_mut().entry(class).or_default().insert(key.to_owned(), found.clone());
+        // Indexing children with parent[name] can ask about unbounded user keys.
+        if descriptor.is_some() || (reads.known.len() < 64 && key.len() <= 128) {
+            reads.known.insert(key.to_owned(), found.clone());
+        }
         found
-    }
-
-    fn item(&self, enumeration: &'static str, value: u32) -> Option<&'static str> {
-        *self.items.borrow_mut().entry((enumeration, value)).or_insert_with(|| {
-            let items = &rbx_reflection_database::get_bundled().enums.get(enumeration)?.items;
-            // old and new item names can share a value; min keeps the pick stable across runs
-            items.iter().filter(|(_, number)| **number == value).map(|(item, _)| *item).min()
-        })
     }
 
     // [kind, fields...] for place_api.luau to build, or [nil, value]
     fn pack(&self, lua: &Lua, value: &Variant, property: Option<&Property>, object: Option<Id>) -> mlua::Result<Vec<Value>> {
         let kind = |name: &str, fields: &[f32]| -> mlua::Result<Vec<Value>> {
-            let mut packed = vec![text(lua, name)?];
+            let mut packed = Vec::with_capacity(fields.len() + 1);
+            packed.push(text(lua, name)?);
             packed.extend(fields.iter().map(|field| number(*field)));
             Ok(packed)
         };
-        let flat = |name: &str, fields: Vec<f32>| -> mlua::Result<Vec<Value>> {
-            Ok(vec![text(lua, name)?, Value::Table(lua.create_sequence_from(fields.into_iter().map(f64::from))?)])
-        };
+        fn flat(lua: &Lua, name: &str, fields: impl Iterator<Item = f32>) -> mlua::Result<Vec<Value>> {
+            Ok(vec![text(lua, name)?, Value::Table(lua.create_sequence_from(fields.map(f64::from))?)])
+        }
         let content = |uri: Option<&str>| -> mlua::Result<Vec<Value>> {
             if property.is_some_and(|property| property.wants == Some(VariantType::ContentId)) {
                 return Ok(plain(text(lua, uri.unwrap_or(""))?));
@@ -297,7 +509,7 @@ impl<'a> Script<'a> {
             Ok(vec![text(lua, "Opaque")?, text(lua, name)?, text(lua, shown)?])
         };
         let item = |enumeration: &'static str, value: u32| -> mlua::Result<Vec<Value>> {
-            Ok(match self.item(enumeration, value) {
+            Ok(match crate::enum_name(enumeration, value) {
                 Some(item) => vec![text(lua, "Enum")?, text(lua, enumeration)?, text(lua, item)?, number(value)],
                 None => plain(number(value)),
             })
@@ -338,8 +550,8 @@ impl<'a> Script<'a> {
             Variant::UDim2(v) => kind("UDim2", &[v.x.scale, v.x.offset as f32, v.y.scale, v.y.offset as f32])?,
             Variant::Rect(v) => kind("Rect", &[v.min.x, v.min.y, v.max.x, v.max.y])?,
             Variant::NumberRange(v) => kind("NumberRange", &[v.min, v.max])?,
-            Variant::NumberSequence(v) => flat("NumberSequence", v.keypoints.iter().flat_map(|k| [k.time, k.value, k.envelope]).collect())?,
-            Variant::ColorSequence(v) => flat("ColorSequence", v.keypoints.iter().flat_map(|k| [k.time, k.color.r, k.color.g, k.color.b]).collect())?,
+            Variant::NumberSequence(v) => flat(lua, "NumberSequence", v.keypoints.iter().flat_map(|k| [k.time, k.value, k.envelope]))?,
+            Variant::ColorSequence(v) => flat(lua, "ColorSequence", v.keypoints.iter().flat_map(|k| [k.time, k.color.r, k.color.g, k.color.b]))?,
             Variant::PhysicalProperties(PhysicalProperties::Default) => plain(Value::Nil),
             Variant::PhysicalProperties(PhysicalProperties::Custom(v)) => {
                 kind("PhysicalProperties", &[v.density(), v.friction(), v.elasticity(), v.friction_weight(), v.elasticity_weight()])?
@@ -381,20 +593,28 @@ impl<'a> Script<'a> {
         let class = self.class(id);
         let mut problem = None;
         if let Some(id) = id {
-            let property = self.property(class, key);
-            for (index, name) in property.names.iter().enumerate() {
+            let property = self.property(id, class, key);
+            let aliases: &[&str] = &property.aliases;
+            let names = property.exact.then_some(key).into_iter().chain(aliases.iter().copied());
+            let mut mismatch = None;
+            for name in names {
                 if property.wants == Some(VariantType::Ref) {
                     if let Some(found) = self.tree.reference(id, name) {
                         return Ok(plain(Value::LightUserData(handle(Some(found)))));
                     }
                     continue;
                 }
-                let Some(value) = self.tree.value(id, name) else { continue };
-                if index > 0 && property.wants.is_some_and(|wants| !Self::fits(&value, wants)) {
-                    problem.get_or_insert_with(|| format!("{class} keeps {key} as {name}: read {name}"));
+                let exact = name == key;
+                let value = match property.dom_key {
+                    Some(key) if exact => self.tree.read_key(id, key),
+                    _ => self.tree.read(id, name),
+                };
+                let Some(value) = value else { continue };
+                if !exact && property.wants.is_some_and(|wants| !Self::fits(&value, wants)) {
+                    mismatch.get_or_insert(name);
                     continue;
                 }
-                let object = if matches!(value, Variant::Content(_)) { self.tree.reference(id, name) } else { None };
+                let object = if matches!(&*value, Variant::Content(_)) { self.tree.reference(id, name) } else { None };
                 return self.pack(lua, &value, Some(&property), object);
             }
             if property.wants == Some(VariantType::Ref) {
@@ -402,16 +622,20 @@ impl<'a> Script<'a> {
                 let terrain = if key == "Terrain" { self.first(Some(id), false, |id| self.tree.class(id) == key) } else { None };
                 return Ok(plain(terrain.map_or(Value::Nil, |id| Value::LightUserData(handle(Some(id))))));
             }
-            if let Some(value) = self.computed(lua, id, key)? {
+            if let Some(value) = self.computed(id, key) {
                 return Ok(value);
             }
-            if problem.is_none() {
+            if let Some(name) = mismatch {
+                if !quiet {
+                    problem = Some(format!("{class} keeps {key} as {name}: read {name}"));
+                }
+            } else {
                 if let Some(default) = property.default {
                     if property.wants.is_none_or(|wants| Self::fits(default, wants)) {
                         return self.pack(lua, default, Some(&property), None);
                     }
                 }
-                if property.wants.is_some() {
+                if !quiet && property.wants.is_some() {
                     problem = Some(format!("The file does not store {key} of this {class}, and its default is not known"));
                 }
             }
@@ -420,7 +644,7 @@ impl<'a> Script<'a> {
             return Ok(plain(Value::Nil));
         }
         if problem.is_none()
-            && let Some(child) = self.first(id, false, |child| self.tree.name(child) == key)
+            && let Some(child) = self.child(id, key.as_bytes())
         {
             return Ok(plain(Value::LightUserData(handle(Some(child)))));
         }
@@ -429,35 +653,39 @@ impl<'a> Script<'a> {
     }
 
     // what Roblox works out from the stored CFrame or TimeOfDay
-    fn computed(&self, lua: &Lua, id: Id, key: &str) -> mlua::Result<Option<Vec<Value>>> {
+    fn computed(&self, id: Id, key: &str) -> Option<Vec<Value>> {
         if key == "ClockTime" {
-            let Some(Variant::String(time)) = self.tree.value(id, "TimeOfDay") else { return Ok(None) };
-            let parts: Vec<f64> = time.split(':').filter_map(|part| part.parse().ok()).collect();
-            return Ok((parts.len() == 3).then(|| plain(number(parts[0] + parts[1] / 60.0 + parts[2] / 3600.0))));
+            let time = self.tree.read(id, "TimeOfDay");
+            let Variant::String(time) = time.as_deref()? else { return None };
+            let mut parts = time.split(':').filter_map(|part| part.parse::<f64>().ok());
+            let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+            return parts.next().is_none().then(|| plain(number(hours + minutes / 60.0 + seconds / 3600.0)));
         }
         if !matches!(key, "Position" | "Orientation" | "Rotation") {
-            return Ok(None);
+            return None;
         }
-        let Some(Variant::CFrame(frame)) = self.tree.value(id, "CFrame") else { return Ok(None) };
+        let frame = self.tree.read(id, "CFrame");
+        let Variant::CFrame(frame) = frame.as_deref()? else { return None };
         if key == "Position" {
-            return self.pack(lua, &Variant::Vector3(frame.position), None, None).map(Some);
+            let p = &frame.position;
+            return Some(plain(Value::Vector(Vector::new(p.x, p.y, p.z))));
         }
         let [x, y, z] = crate::orientation(&frame.orientation);
-        Ok(Some(plain(Value::Vector(Vector::new(x, y, z)))))
+        Some(plain(Value::Vector(Vector::new(x, y, z))))
     }
 
-    fn attributes(&self, id: Option<Id>) -> Option<rbx_dom_weak::types::Attributes> {
-        ["Attributes", "AttributesSerialize"].iter().find_map(|name| match self.tree.value(id?, name) {
-            Some(Variant::Attributes(attributes)) => Some(attributes),
+    fn attributes(&self, id: Option<Id>) -> Option<Cow<'a, Attributes>> {
+        let id = id?;
+        ["Attributes", "AttributesSerialize"].iter().find_map(|name| match self.tree.read(id, name)? {
+            Cow::Borrowed(Variant::Attributes(all)) => Some(Cow::Borrowed(all)),
+            Cow::Owned(Variant::Attributes(all)) => Some(Cow::Owned(all)),
             _ => None,
         })
     }
 
-    fn tags(&self, id: Option<Id>) -> Vec<String> {
-        match id.and_then(|id| self.tree.value(id, "Tags")) {
-            Some(Variant::Tags(tags)) => tags.iter().map(str::to_owned).collect(),
-            _ => Vec::new(),
-        }
+    fn has_tag(&self, id: Option<Id>, tag: &str) -> bool {
+        let tags = id.and_then(|id| self.tree.read(id, "Tags"));
+        matches!(tags.as_deref(), Some(Variant::Tags(tags)) if tags.iter().any(|name| name == tag))
     }
 
     fn query(&self, lua: &Lua, at: Option<Id>, wanted: Option<Table>) -> mlua::Result<Table> {
@@ -476,69 +704,63 @@ impl<'a> Script<'a> {
                 }
             }
         }
-        let mut found = Vec::new();
-        self.walk(under, |id| {
-            if class.as_ref().is_none_or(|class| self.is_a(Some(id), class))
-                && name.as_ref().is_none_or(|name| self.tree.name(id).to_lowercase().contains(name.as_str()))
-                && tag.as_ref().is_none_or(|tag| self.tags(Some(id)).contains(tag))
-            {
-                found.push(handle(Some(id)));
-            }
-        });
-        lua.create_sequence_from(found)
+        let matches = class.as_deref().filter(|&class| class != b"Instance" && class != b"Object")
+            .map(|class| self.class_test(class));
+        if matches.is_none() && name.is_none() && tag.is_none() {
+            return self.descendants(lua, under);
+        }
+        let found: Vec<Id> = self.walk(under).filter(|&id| {
+            matches.as_ref().is_none_or(|matches| matches(id))
+                && name.as_ref().is_none_or(|name| crate::name_matches(self.tree.name(id), name))
+                && tag.as_ref().is_none_or(|tag| self.has_tag(Some(id), tag))
+        }).collect();
+        lua.create_sequence_from(found.into_iter().map(|id| handle(Some(id))))
     }
 
-    fn to_json(&self, value: &Value, depth: usize) -> mlua::Result<serde_json::Value> {
+    fn to_json(&self, value: &Value, depth: usize, budget: &mut JsonBudget) -> mlua::Result<serde_json::Value> {
         if depth > DEPTH {
             return Err(Error::runtime("the table is too deep or holds itself"));
         }
-        if depth == 0 {
-            self.json_left.set(MEMORY);
-        }
-        let size = JSON_VALUE + if let Value::String(text) = value { text.as_bytes().len() } else { 0 };
-        self.json_left.set(self.json_left.get().checked_sub(size).ok_or_else(|| {
-            Error::runtime(format!("the value takes more than {} MB as JSON: return less", MEMORY >> 20))
-        })?);
+        budget.charge(JSON_VALUE)?;
         if Instant::now() > self.deadline {
             return Err(Error::runtime("the script ran out of time while its value became JSON: return less"));
         }
-        let float = |value: f64| short(value).parse::<f64>().ok().filter(|v| v.is_finite()).map_or(json!(null), |value| {
-            if value.fract() == 0.0 && value.abs() < 9e15 { json!(value as i64) } else { json!(value) }
-        });
         Ok(match value {
             Value::Nil => json!(null),
             Value::Boolean(v) => json!(v),
             Value::Integer(v) => json!(v),
-            Value::Number(v) => float(*v),
-            Value::String(v) => json!(v.to_string_lossy()),
-            Value::Vector(v) => json!([float(v.x().into()), float(v.y().into()), float(v.z().into())]),
-            Value::LightUserData(v) => json!(self.path(id_of(*v))),
+            Value::Number(v) => json_number(*v),
+            Value::String(v) => serde_json::Value::String(budget.lua_string(v)?),
+            Value::Vector(v) => serde_json::Value::Array(vec![json_number(v.x().into()), json_number(v.y().into()), json_number(v.z().into())]),
+            Value::LightUserData(v) => serde_json::Value::String(budget.string(self.path(id_of(*v)))?),
             Value::Table(table) => {
                 if let Some(plain) = table.metatable().and_then(|meta| meta.raw_get::<mlua::Function>("__json").ok()) {
-                    return self.to_json(&plain.call(table)?, depth + 1);
+                    return self.to_json(&plain.call(table)?, depth + 1, budget);
                 }
                 let mut fields = Map::new();
-                let mut list = Vec::with_capacity(table.raw_len());
+                let mut suffixes = HashMap::new();
+                // A large cyclic table can appear at every level before the depth check fires.
+                let mut list = Vec::with_capacity(table.raw_len().min(4096));
                 for pair in table.pairs::<Value, Value>() {
                     let (key, value) = pair?;
-                    let value = self.to_json(&value, depth + 1)?;
+                    let value = self.to_json(&value, depth + 1, budget)?;
                     if key.as_f64().or(key.as_integer().map(|key| key as f64)) == Some(list.len() as f64 + 1.0) && fields.is_empty() {
                         list.push(value);
                         continue;
                     }
                     let key = match &key {
-                        Value::String(key) => key.to_string_lossy(),
+                        Value::String(key) => budget.lua_string(key)?,
                         Value::Number(key) => short(*key),
-                        Value::LightUserData(key) => self.path(id_of(*key)),
-                        key => key.to_string()?,
+                        Value::LightUserData(key) => budget.string(self.path(id_of(*key)))?,
+                        key => budget.string(key.to_string()?)?,
                     };
-                    keep(&mut fields, key, value);
+                    keep(&mut fields, &mut suffixes, key, value);
                 }
                 if fields.is_empty() {
                     return Ok(serde_json::Value::Array(list));
                 }
                 for (index, value) in list.into_iter().enumerate() {
-                    keep(&mut fields, (index + 1).to_string(), value);
+                    keep(&mut fields, &mut suffixes, (index + 1).to_string(), value);
                 }
                 serde_json::Value::Object(fields)
             }
@@ -548,14 +770,25 @@ impl<'a> Script<'a> {
 }
 
 /// Two keys can have one text: instances with the same path, or 1 and "1". The later ones get #2, #3 and so on.
-fn keep(fields: &mut Map<String, serde_json::Value>, key: String, value: serde_json::Value) {
-    let mut free = key.clone();
-    let mut number = 1;
-    while fields.contains_key(&free) {
+fn keep(fields: &mut Map<String, serde_json::Value>, suffixes: &mut HashMap<String, usize>, key: String, value: serde_json::Value) {
+    use serde_json::map::Entry;
+
+    let key = match fields.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(value);
+            return;
+        }
+        Entry::Occupied(slot) => slot.key().clone(),
+    };
+    let mut number = suffixes.get(&key).copied().unwrap_or(1);
+    loop {
         number += 1;
-        free = format!("{key}#{number}");
+        if let Entry::Vacant(slot) = fields.entry(format!("{key}#{number}")) {
+            slot.insert(value);
+            suffixes.insert(key, number);
+            return;
+        }
     }
-    fields.insert(free, value);
 }
 
 fn from_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
@@ -617,9 +850,10 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
         is_place: matches!(file.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(), Some("rbxl" | "rbxlx")),
         properties: RefCell::default(),
         ancestry: RefCell::default(),
-        items: RefCell::default(),
+        siblings: RefCell::default(),
+        indexed: Cell::new(0),
+        path_names: RefCell::default(),
         deadline: started + options.limit,
-        json_left: Cell::new(MEMORY),
     };
     let output = RefCell::new(Output { text: String::new(), total: 0, from: options.offset, to: options.offset.saturating_add(options.max_chars) });
     let stopped = Cell::new(None);
@@ -661,11 +895,16 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
     }
     match returned {
         Ok(Some(value)) => {
-            let shown = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-            let total = shown.chars().count();
-            if total > options.max_chars {
-                result["returned"] = json!(shown.chars().take(options.max_chars).collect::<String>());
-                result["returned_chars"] = json!(total);
+            // Keep the prefix, even when an array would take hundreds of MB as text.
+            let mut shown = Output { text: String::new(), total: 0, from: 0, to: options.max_chars };
+            if let Some(text) = value.as_str() {
+                shown.write(text);
+            } else {
+                std::fmt::write(&mut shown, format_args!("{value}")).expect("writing into a string cannot fail");
+            }
+            if shown.total > options.max_chars {
+                result["returned"] = serde_json::Value::String(shown.text);
+                result["returned_chars"] = json!(shown.total);
                 result["truncated"] = json!(true);
             } else {
                 result["returned"] = value;
@@ -698,7 +937,8 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             };
         }
         native!("get", |lua, (at, key, quiet): (LightUserData, LuaString, Option<bool>)| {
-            script.get(lua, id_of(at), &key.to_string_lossy(), quiet == Some(true)).map(MultiValue::from_vec)
+            let key = key.as_bytes();
+            script.get(lua, id_of(at), &String::from_utf8_lossy(&key), quiet == Some(true)).map(MultiValue::from_vec)
         });
         // The three that every loop reads go straight, without a list of results.
         native!("name", |_, at: LightUserData| Ok(script.name(id_of(at))));
@@ -709,19 +949,14 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             names.sort_unstable();
             Ok(names)
         });
-        native!("isA", |_, (at, class): (LightUserData, LuaString)| Ok(script.is_a(id_of(at), &class.as_bytes())));
+        native!("isA", |_, (at, class): (LightUserData, LuaString)| Ok(script.is_a(script.class(id_of(at)), &class.as_bytes())));
         native!("children", |lua, at: LightUserData| {
             lua.create_sequence_from(script.children(id_of(at)).iter().map(|id| handle(Some(*id))))
         });
-        native!("descendants", |lua, at: LightUserData| {
-            let mut found = Vec::new();
-            script.walk(id_of(at), |id| found.push(handle(Some(id))));
-            lua.create_sequence_from(found)
-        });
+        native!("descendants", |lua, at: LightUserData| script.descendants(lua, id_of(at)));
         native!("query", |lua, (at, wanted): (LightUserData, Option<Table>)| script.query(lua, id_of(at), wanted));
         native!("findName", |_, (at, name, recursive): (LightUserData, LuaString, Option<bool>)| {
-            let name = name.as_bytes();
-            Ok(light(script.first(id_of(at), recursive == Some(true), |id| script.tree.name(id).as_bytes() == &*name)))
+            Ok(light(script.find_name(id_of(at), recursive == Some(true), &name.as_bytes())))
         });
         native!("findClass", |_, (at, class): (LightUserData, LuaString)| {
             let class = class.as_bytes();
@@ -729,7 +964,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         });
         native!("findIsA", |_, (at, class, recursive): (LightUserData, LuaString, Option<bool>)| {
             let class = class.as_bytes();
-            Ok(light(script.first(id_of(at), recursive == Some(true), |id| script.is_a(Some(id), &class))))
+            Ok(light(script.first(id_of(at), recursive == Some(true), script.class_test(&class))))
         });
         native!("ancestorName", |_, (at, name): (LightUserData, LuaString)| {
             let name = name.as_bytes();
@@ -741,7 +976,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         });
         native!("ancestorIsA", |_, (at, class): (LightUserData, LuaString)| {
             let class = class.as_bytes();
-            Ok(light(script.ancestors(id_of(at)).find(|id| script.is_a(Some(*id), &class))))
+            Ok(light(script.ancestors(id_of(at)).find(|id| script.is_a(script.tree.class(*id), &class))))
         });
         native!("isDescendantOf", |_, (at, above): (LightUserData, LightUserData)| {
             let (at, above) = (id_of(at), id_of(above));
@@ -752,8 +987,14 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         native!("path", path);
         native!("service", |_, name: LuaString| Ok(light(script.service(&name.as_bytes()))));
         native!("place", |_, ()| Ok(handle(None)));
-        native!("tags", |_, at: LightUserData| Ok(script.tags(id_of(at))));
-        native!("hasTag", |_, (at, tag): (LightUserData, String)| Ok(script.tags(id_of(at)).contains(&tag)));
+        native!("tags", |lua, at: LightUserData| {
+            let tags = id_of(at).and_then(|id| script.tree.read(id, "Tags"));
+            match tags.as_deref() {
+                Some(Variant::Tags(tags)) => lua.create_sequence_from(tags.iter()),
+                _ => lua.create_table(),
+            }
+        });
+        native!("hasTag", |_, (at, tag): (LightUserData, String)| Ok(script.has_tag(id_of(at), &tag)));
         native!("attribute", |lua, (at, name): (LightUserData, String)| {
             Ok(MultiValue::from_vec(match script.attributes(id_of(at)).as_ref().and_then(|all| all.get(name.as_str())) {
                 Some(value) => script.pack(lua, value, None, None)?,
@@ -773,10 +1014,12 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             })
         });
         native!("attributes", |lua, at: LightUserData| {
-            let rows = lua.create_table()?;
-            for (index, (name, value)) in script.attributes(id_of(at)).iter().flat_map(|all| all.iter()).enumerate() {
+            let Some(all) = script.attributes(id_of(at)) else { return lua.create_table() };
+            let attributes = all.iter();
+            let rows = lua.create_table_with_capacity(attributes.size_hint().0, 0)?;
+            for (index, (name, value)) in attributes.enumerate() {
                 let packed = script.pack(lua, value, None, None)?;
-                let row = lua.create_table()?;
+                let row = lua.create_table_with_capacity(packed.len(), 2)?;
                 row.raw_set("name", name.as_str())?;
                 row.raw_set("n", packed.len())?;
                 for (field, value) in packed.into_iter().enumerate() {
@@ -801,7 +1044,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
                 // mlua hands a whole number over as an integer
                 other => other.as_integer().and_then(|value| u32::try_from(value).ok()),
             };
-            let item = value.and_then(|value| script.item(found.name, value));
+            let item = value.and_then(|value| crate::enum_name(found.name, value));
             Ok((item, item.and(value)))
         });
         native!("vectorMeta", |lua, meta: Table| {
@@ -814,7 +1057,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         });
         native!("short", |_, value: f64| Ok(short(value)));
         native!("write", |_, text: LuaString| {
-            output.borrow_mut().write(&text.to_string_lossy());
+            output.borrow_mut().write(&String::from_utf8_lossy(&text.as_bytes()));
             Ok(())
         });
         native.raw_set("os", std::env::consts::OS)?;
@@ -826,7 +1069,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             Err(Error::runtime(EXIT))
         });
         native!("encode", |_, (value, pretty): (Value, bool)| {
-            let value = script.to_json(&value, 0)?;
+            let value = script.to_json(&value, 0, &mut JsonBudget(MEMORY))?;
             Ok(if pretty { serde_json::to_string_pretty(&value).map_err(Error::external)? } else { value.to_string() })
         });
         native!("decode", |lua, text: LuaString| {
@@ -848,10 +1091,13 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         }
         lua.sandbox(true)?;
         let results: MultiValue = lua.load(options.code.as_str()).set_name("=script").call(())?;
+        let mut budget = JsonBudget(MEMORY);
         Ok(match results.len() {
             0 => None,
-            1 => Some(script.to_json(&results[0], 0)?),
-            _ => Some(serde_json::Value::Array(results.iter().enumerate().map(|(index, value)| script.to_json(value, index.min(1))).collect::<mlua::Result<_>>()?)),
+            1 => Some(script.to_json(&results[0], 0, &mut budget)?),
+            _ => Some(serde_json::Value::Array(results.iter().enumerate().map(|(index, value)| {
+                script.to_json(value, index.min(1), &mut budget)
+            }).collect::<mlua::Result<_>>()?)),
         })
     })
 }
@@ -934,6 +1180,103 @@ mod tests {
         assert_eq!(value("return place:Query{class='BasePart', under='Workspace.Sword'}, #workspace.Sword:Query{}"), json!([["Workspace.Sword.Handle"], 2]));
         assert!(problem("place:Query{classs='Part'}").contains("Query takes class, name, tag and under, not classs"));
         assert!(problem("place:Query{under='Workspace.Nope'}").contains("\"Nope\" under Workspace"));
+    }
+
+    #[test]
+    fn repeated_name_searches_keep_the_first_sibling_and_the_shallowest_match() {
+        let needle = || InstanceBuilder::new("Part").with_name("Portão");
+        let folder = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+        let workspace = InstanceBuilder::new("Workspace").with_name("Workspace")
+            .with_child(folder("Deep").with_child(folder("Inside").with_child(needle())))
+            .with_child(folder("Near").with_child(needle()))
+            .with_child(folder("Twin"))
+            .with_children((0..INDEX_CHILDREN).map(|_| folder("Twin")))
+            .with_child(folder("Tail"));
+        let tree = Dom::new(WeakDom::new(InstanceBuilder::new("DataModel").with_child(workspace)));
+        let options = Options::parse(&json!({"code": r#"
+            local w = workspace
+            local first = w:GetChildren()[3]
+            assert(w:FindFirstChild("Absent") == nil)
+            assert(w:FindFirstChild("Twin") == first and w.Twin == first)
+            assert(w:FindFirstChild("Tail") == w.Tail and w:Read("Tail") == nil)
+            assert(w:FindFirstChild("Portão") == nil)
+            local all = w:GetDescendants()
+            local query = place:Query{under=w}
+            assert(#all == #query)
+            for i, one in all do assert(query[i] == one) end
+            return w:FindFirstDescendant("Portão"), w:FindFirstChildWhichIsA("BasePart", true),
+                w:Query{name="PORTÃO", class="BasePart"}, #place:Query{class="Object"}
+        "#})).unwrap();
+        let result = run(&tree, &options, "map.rbxl");
+        assert_eq!(result["returned"], json!(["Workspace.Near.Portão", "Workspace.Near.Portão",
+            ["Workspace.Deep.Inside.Portão", "Workspace.Near.Portão"], tree.len()]), "{result}");
+    }
+
+    #[test]
+    fn columns_and_individual_properties_supply_the_same_aliases_and_defaults() {
+        let mut tags = Tags::new();
+        tags.push("Gear");
+        let part = InstanceBuilder::new("MeshPart").with_name("Handle")
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from("rbxassetid://123"))
+            .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity()))
+            .with_property("Attributes", Attributes::new().with("Level", 4.0f64))
+            .with_property("Tags", tags);
+        let model = InstanceBuilder::new("Model").with_name("Gear").with_property("PrimaryPart", part.referent()).with_child(part);
+        let source = WeakDom::new(InstanceBuilder::new("DataModel").with_child(model));
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &source, source.root().children()).unwrap();
+        let place = crate::place::Place::open(bytes).unwrap();
+        let dom = Dom::new(source);
+        let options = Options::parse(&json!({"code": r#"
+            local p = place.Gear.PrimaryPart
+            local tags, attributes = p:GetTags(), p:GetAttributes()
+            assert(tags[1] == "Gear" and attributes.Level == 4)
+            tags[1], attributes.Level = "Changed", 5
+            return p.MeshId, p.MeshContent.Uri, p.Position, p.Anchored, p:GetAttribute("Level"), p:GetTags(),
+                p:HasTag("Gear"), p:HasTag("gear"), #place:Query{tag="Gear"}, p:Read("Unknown")
+        "#})).unwrap();
+        for tree in [&dom as &dyn Tree, &place] {
+            let result = run(tree, &options, "gear.rbxm");
+            assert_eq!(tree.fault(), None);
+            assert_eq!(result["returned"], json!(["rbxassetid://123", "rbxassetid://123", [1, 2, 3], false, 4, ["Gear"],
+                true, false, 1, null]), "{result}");
+        }
+    }
+
+    #[test]
+    fn json_budget_counts_escaped_strings_and_keys() {
+        let key = "A\0\"🧭";
+        let mut budget = JsonBudget(json!(key).to_string().len());
+        assert_eq!(budget.string(key.into()).unwrap(), key);
+        assert_eq!(budget.0, 0);
+        assert!(budget.string(String::new()).unwrap_err().to_string().contains("return less"));
+        let lua = Lua::new();
+        let raw = lua.create_string([0xff, 0]).unwrap();
+        let mut budget = JsonBudget(json!("\u{fffd}\0").to_string().len());
+        assert_eq!(budget.lua_string(&raw).unwrap(), "\u{fffd}\0");
+        assert_eq!(budget.0, 0);
+        assert!(budget.lua_string(&raw).is_err());
+    }
+
+    #[test]
+    fn duplicate_paths_skip_suffixes_already_taken_by_real_names() {
+        let mut fields = Map::new();
+        let mut suffixes = HashMap::new();
+        for (index, key) in ["Part#2", "Part", "Part", "Part#4", "Part", "Part#2"].into_iter().enumerate() {
+            keep(&mut fields, &mut suffixes, key.to_owned(), json!(index));
+        }
+        assert_eq!(serde_json::Value::Object(fields), json!({
+            "Part#2": 0, "Part": 1, "Part#3": 2, "Part#4": 3, "Part#5": 4, "Part#2#2": 5,
+        }));
+    }
+
+    #[test]
+    fn a_truncated_array_counts_json_escapes_and_whole_characters() {
+        let expected = json!(["Água", ".\n", 1, true]).to_string();
+        let answer = ask("map.rbxl", json!({"code": r#"return {"Água", ".\n", 1, true}"#, "max_chars": 4}));
+        assert_eq!(answer["returned"], expected.chars().take(4).collect::<String>());
+        assert_eq!(answer["returned_chars"], expected.chars().count());
+        assert_eq!(answer["truncated"], true);
     }
 
     #[test]
@@ -1086,6 +1429,22 @@ mod tests {
         }
         assert!(problem("return BrickColor.new('Nope')").contains("no BrickColor Nope"));
         assert!(problem("return PhysicalProperties.new(Enum.Material.Wood)").contains("not a material"));
+    }
+
+    #[test]
+    fn a_script_that_grows_after_metadata_stops_at_the_first_extra_byte() {
+        let mut bytes = vec![b'a'; MAX_SCRIPT as usize];
+        assert_eq!(read_script("a.luau", bytes.as_slice(), MAX_SCRIPT).unwrap().len(), MAX_SCRIPT as usize);
+        bytes.extend_from_slice("é more".as_bytes());
+        let mut input = bytes.as_slice();
+        let error = read_script("a.luau", &mut input, MAX_SCRIPT).unwrap_err();
+        assert!(error.contains("a script holds"), "{error}");
+        assert_eq!(input.len(), bytes.len() - MAX_SCRIPT as usize - 1);
+        let size = bytes.len() as u64;
+        assert_eq!(read_script("a.luau", &mut input, size).unwrap_err(),
+            format!("a.luau has {size} bytes and a script holds {MAX_SCRIPT} at most"));
+        assert_eq!(input.len(), bytes.len() - MAX_SCRIPT as usize - 1);
+        assert!(read_script("a.luau", &[0xff][..], 1).unwrap_err().starts_with("cannot read a.luau: "));
     }
 
     #[test]

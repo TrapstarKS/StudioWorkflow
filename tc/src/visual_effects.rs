@@ -7,32 +7,62 @@ use std::collections::{HashMap, VecDeque};
 const MAX_AGE: f64 = 60.;
 const MAX_CALLS: usize = 65_536;
 
+#[derive(Clone, Copy)]
+struct Batch {
+    time: f64,
+    // Absolute sequence of the last call, even if the queue drops part of this batch.
+    end: u64,
+}
+
 #[derive(Default, Clone)]
 pub(super) struct History {
     end: u64,
-    calls: VecDeque<(f64, EffectCommand)>,
+    calls: VecDeque<EffectCommand>,
+    batches: VecDeque<Batch>,
     offsets: HashMap<Ref, (u64, f64, f32)>,
 }
 
 impl History {
-    fn retire(&mut self) {
-        let seq = self.end - self.calls.len() as u64 + 1;
-        if let Some((time, EffectCommand::SetTextureOffset { beam, offset })) = self.calls.pop_front() {
-            self.offsets.insert(beam, (seq, time, offset));
+    fn remember(
+        offsets: &mut HashMap<Ref, (u64, f64, f32)>, before: u64, time: f64, calls: impl Iterator<Item = EffectCommand>,
+    ) {
+        for (i, command) in calls.enumerate() {
+            if let EffectCommand::SetTextureOffset { beam, offset } = command {
+                offsets.insert(beam, (before + i as u64 + 1, time, offset));
+            }
+        }
+    }
+
+    fn retire(&mut self, limit: usize) {
+        let batch = self.batches[0];
+        let before = self.end - self.calls.len() as u64;
+        let count = limit.min((batch.end - before) as usize);
+        Self::remember(&mut self.offsets, before, batch.time, self.calls.drain(..count));
+        if before + count as u64 == batch.end {
+            self.batches.pop_front();
         }
     }
 
     pub(super) fn collect(&mut self, time: f64, calls: Vec<EffectCommand>) {
-        while self.calls.front().is_some_and(|(at, _)| time - at > MAX_AGE) {
-            self.retire();
+        while self.batches.front().is_some_and(|batch| time - batch.time > MAX_AGE) {
+            self.retire(MAX_CALLS);
         }
-        for call in calls {
-            if self.calls.len() == MAX_CALLS {
-                self.retire();
-            }
-            self.calls.push_back((time, call));
-            self.end += 1;
+        if calls.is_empty() {
+            return;
         }
+        let keep = MAX_CALLS.saturating_sub(calls.len());
+        while self.calls.len() > keep {
+            self.retire(self.calls.len() - keep);
+        }
+        let mut calls = calls.into_iter();
+        let excess = calls.len().saturating_sub(MAX_CALLS);
+        if excess > 0 {
+            Self::remember(&mut self.offsets, self.end, time, calls.by_ref().take(excess));
+            self.end += excess as u64;
+        }
+        self.end += calls.len() as u64;
+        self.batches.push_back(Batch { time, end: self.end });
+        self.calls.extend(calls);
     }
 }
 
@@ -56,21 +86,32 @@ impl Playback {
             self.applied = 0;
             self.time = 0.;
         }
-        if self.applied < history.end - history.calls.len() as u64 {
+        let before = history.end - history.calls.len() as u64;
+        if self.applied < before {
             for (&beam, &(seq, at, offset)) in &history.offsets {
                 if seq > self.applied {
                     send(beam, Call::Offset(offset), (now - at).max(0.) as f32);
                 }
             }
         }
-        let count = (history.end - self.applied).min(history.calls.len() as u64) as usize;
-        for &(at, command) in history.calls.range(history.calls.len() - count..) {
-            let (target, call) = match command {
-                EffectCommand::Emit { emitter, count } => (emitter, Call::Emit(count)),
-                EffectCommand::Clear { target } => (target, Call::Clear),
-                EffectCommand::SetTextureOffset { beam, offset } => (beam, Call::Offset(offset)),
+        let mut cursor = self.applied.max(before);
+        if cursor < history.end {
+            let first = if cursor == before { 0 } else {
+                history.batches.iter().rposition(|batch| batch.end <= cursor).map_or(0, |i| i + 1)
             };
-            send(target, call, (now - at).max(0.) as f32);
+            let mut calls = history.calls.range((cursor - before) as usize..);
+            for batch in history.batches.range(first..) {
+                let age = (now - batch.time).max(0.) as f32;
+                for &command in calls.by_ref().take((batch.end - cursor) as usize) {
+                    let (target, call) = match command {
+                        EffectCommand::Emit { emitter, count } => (emitter, Call::Emit(count)),
+                        EffectCommand::Clear { target } => (target, Call::Clear),
+                        EffectCommand::SetTextureOffset { beam, offset } => (beam, Call::Offset(offset)),
+                    };
+                    send(target, call, age);
+                }
+                cursor = batch.end;
+            }
         }
         let elapsed = (now - self.time).max(0.);
         self.scene = Some(scene);
@@ -127,6 +168,28 @@ mod tests {
         playback.advance(&doc, Some(63.), &history, |r, c, ago| calls.push((r, c, ago)));
         assert_eq!(calls, [(beam, Call::Offset(0.75), 63.)]);
         playback.advance(&doc, Some(64.), &history, |_, _, _| panic!("duplicate offset"));
+    }
+
+    #[test]
+    fn oversized_batch_keeps_sequence_and_age_after_partial_eviction() {
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let beam = doc.root();
+        let offset = |offset| EffectCommand::SetTextureOffset { beam, offset };
+        let mut batch = vec![EffectCommand::Clear { target: beam }; MAX_CALLS + 2];
+        batch[1] = offset(0.25);
+        batch[2] = offset(0.5);
+        batch[MAX_CALLS + 1] = offset(0.75);
+        let mut history = History::default();
+        history.collect(0., batch);
+        assert_eq!(history.offsets[&beam], (2, 0., 0.25));
+        history.collect(1., vec![EffectCommand::Emit { emitter: beam, count: 2 }]);
+        assert_eq!(history.offsets[&beam], (3, 0., 0.5));
+        history.collect(MAX_AGE, Vec::new());
+        assert_eq!(history.calls.len(), MAX_CALLS);
+        history.collect(60.25, Vec::new());
+        let mut calls = Vec::new();
+        Playback::default().advance(&doc, Some(60.25), &history, |_, c, age| calls.push((c, age)));
+        assert_eq!(calls, [(Call::Offset(0.75), 60.25), (Call::Emit(2), 59.25)]);
     }
 
     #[test]

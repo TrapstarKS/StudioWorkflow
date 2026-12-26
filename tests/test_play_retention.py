@@ -186,6 +186,7 @@ class PlayTests(RetentionCase):
     def test_a_play_sweeps_beside_its_run_and_the_first_reply_tells(self):
         folder = self.record()
         run = self.launch(1)
+        self.assertTrue(self.stage.entered.acquire(timeout=10))
         self.background()
         self.assertEqual(self.pictures(folder), [1, 2, 5, 6])
         self.stage.release(1, 2)

@@ -1536,7 +1536,7 @@ mod observer {
 
     // (deleted, changed) paths
     fn sync(observer: &mut Observer, session: &Session) -> (Vec<String>, Vec<String>) {
-        let (mut deleted, changed) = observer.changes(session);
+        let (mut deleted, changed) = observer.changes(session).unwrap_or_else(|error| panic!("{error}"));
         for path in &deleted {
             observer.sent.remove(path);
         }
@@ -1570,13 +1570,25 @@ mod observer {
         session.doc.insert_builder(InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", Variant::String(source.to_string())), parent)
     }
 
+    #[test]
+    fn duplicate_encoded_paths_cannot_replace_a_script_in_a_snapshot_or_delta() {
+        let mut live = live("duplicate-encoded-paths", vec![]);
+        let mut observer = observer(1);
+        local(&mut live.session, "ReplicatedStorage", "", "return 1");
+        sync(&mut observer, &live.session);
+        local(&mut live.session, "ReplicatedStorage", "\0", "return 2");
+        assert_eq!(refusal(observer.snapshot(&live.session)), "script_path_collision");
+        assert_eq!(refusal(observer.flush(&live.session, true)), "script_path_collision");
+        assert_eq!(observer.sent["ReplicatedStorage/%00.luau"].0, "return 1");
+    }
+
     fn wire<'a>(path: &'a str, source: &'a str, metadata: &'a Value) -> Record<'a> {
         Record { path, instance_path: "ReplicatedStorage.Record", source, sync_status: "Bridge", metadata }
     }
 
     // what the bridge measures of the record the next flush sends for `path`
     fn measured(observer: &mut Observer, session: &Session, path: &str) -> (usize, usize) {
-        let (_, changed) = observer.changes(session);
+        let (_, changed) = observer.changes(session).unwrap_or_else(|error| panic!("{error}"));
         python(&crate::record(&observer.layout, path, &changed[path]))
     }
 
@@ -1849,11 +1861,11 @@ mod observer {
         let parts: usize = std::env::var("SW_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
         let mut live = live("bench", big_place(scripts, parts));
         let mut observer = observer(1);
-        let (first, (_, changed)) = best(1, || observer.changes(&live.session));
+        let (first, (_, changed)) = best(1, || observer.changes(&live.session).unwrap_or_else(|error| panic!("{error}")));
         println!("place: {} instances, {} scripts", live.session.client.model.instance_count(), changed.len());
         println!("first scan (every script is new to the bridge): {first:?}");
         let (records, _) = best(3, || {
-            let scan = observer.scan(&live.session);
+            let scan = observer.scan(&live.session).unwrap_or_else(|error| panic!("{error}"));
             scan.iter().map(|(path, script)| serde_json::to_string(&crate::record(&observer.layout, path, script)).map_or(0, |text| text.len())).sum::<usize>()
         });
         println!("snapshot records written, tree unchanged: {records:?}");
@@ -1861,7 +1873,7 @@ mod observer {
             observer.acknowledge(path, script);
         }
         let (unchanged, quiet) = best(5, || {
-            let (deleted, changed) = observer.changes(&live.session);
+            let (deleted, changed) = observer.changes(&live.session).unwrap_or_else(|error| panic!("{error}"));
             deleted.is_empty() && changed.is_empty()
         });
         assert!(quiet);
@@ -1870,7 +1882,7 @@ mod observer {
         for step in 0..5 {
             live.remote(vec![RepOp::ChangeProperty { id: 17, name: "CloudEditPlayerActive".into(), value: P::Bool(step % 2 == 0) }]);
             let started = Instant::now();
-            let (deleted, changed) = observer.changes(&live.session);
+            let (deleted, changed) = observer.changes(&live.session).unwrap_or_else(|error| panic!("{error}"));
             ticks += started.elapsed();
             assert!(deleted.is_empty() && changed.is_empty());
         }
@@ -1879,7 +1891,7 @@ mod observer {
         for step in 0..5 {
             live.remote(vec![named(900_000 + step, "Part", 13, "Dropped")]);
             let started = Instant::now();
-            let (deleted, changed) = observer.changes(&live.session);
+            let (deleted, changed) = observer.changes(&live.session).unwrap_or_else(|error| panic!("{error}"));
             ticks += started.elapsed();
             assert!(deleted.is_empty() && changed.is_empty());
         }
@@ -3478,6 +3490,37 @@ long.Parent = layout
         assert!(!play::wanted(&json!({ "seconds": 5, "probe": "return 1", "user": 1 })));
         for field in play::FIELDS {
             assert!(play::wanted(&json!({ *field: 1 })), "{field}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a kiu-types revision with utf8.graphemes"]
+    fn utf8_graphemes_returns_inclusive_byte_ranges_in_both_vms() {
+        let probe = r#"
+            local accent = "e" .. utf8.char(0x301)
+            local flag = utf8.char(0x1F1E7, 0x1F1F7)
+            local emoji = utf8.char(0x1F469, 0x200D, 0x1F4BB)
+            local text = "X" .. accent .. flag .. emoji .. "\r\nY"
+            local spans = {}
+            for first, last in utf8.graphemes(text, 2, -2) do
+                table.insert(spans, {first, last})
+            end
+
+            assert(utf8.graphemes("")() == nil)
+            assert(utf8.graphemes(text, -1)() == #text)
+            local valid = pcall(function()
+                for _ in utf8.graphemes(string.char(255)) do end
+            end)
+            assert(not valid)
+            return spans
+        "#;
+        let report = played("graphemes", json!({ "steps": [
+            { "run": probe, "on": "server" },
+            { "run": probe, "on": "client" },
+        ] }));
+        assert_eq!(report["ok"], json!(true), "{report}");
+        for index in 1..=2 {
+            assert_eq!(step(&report, index)["value"], json!([[2, 4], [5, 12], [13, 23], [24, 25]]), "{report}");
         }
     }
 

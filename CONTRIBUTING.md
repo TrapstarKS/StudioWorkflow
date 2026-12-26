@@ -142,10 +142,11 @@ tests, `--changed` and `--list` never wait, and GitHub takes no turns. A turn en
 one. A direct `cargo` command and other repositories take part only as `python tests/turn.py -- COMMAND`, which
 lowers the priority too, so compare only measurements that were started the same way.
 
-`tests/run.py` runs every Python test in six processes. Each has its own temporary folder, and settings of
+`tests/run.py` runs Python tests in up to six processes by default. Each has its own temporary folder, and settings of
 this machine (`STUDIOWORKFLOW_*`) stay out. It commits test databases without waiting for the disk, which no
 test can tell apart. On Python 3.12 or newer it also records in `build/` which functions each test entered and
-which files it opened. `--changed` compares those with the checkout and runs only the tests whose code or files
+which files it opened. `--changed` checks file contents before parsing unchanged Python files again.
+It compares the recorded dependencies with the checkout and runs only the tests whose code or files
 differ, the ones that failed and the new ones. The first run of a checkout is always a full one. An edit made
 during a run counts as untested. `--changed --list` only shows what changed, and `--repeat 50 NAME` looks for a
 test that fails now and then.

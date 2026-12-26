@@ -77,11 +77,14 @@ class LiveSync:
     def work_generation(self, connection, place):
         """A number that changes when the plugin has something to fetch. It lives in this process only."""
         session = connection.execute("SELECT expected<0 AS stale FROM sessions WHERE place=?", (place,)).fetchone()
+        return self._work_generation(connection, place, session)
+
+    def _work_generation(self, connection, place, session):
         # Rows are never deleted from these tables, so a higher rowid is a newer request.
-        queued = connection.execute("SELECT max(rowid) FROM operations WHERE place=? AND state='queued'",
-                                    (place,)).fetchone()[0] or 0
-        export = connection.execute("SELECT max(rowid) FROM package_exports WHERE place=? AND state='requested'",
-                                    (place,)).fetchone()[0] or 0
+        queued, export = connection.execute("""SELECT
+            COALESCE((SELECT max(rowid) FROM operations WHERE place=?1 AND state='queued'),0),
+            COALESCE((SELECT max(rowid) FROM package_exports WHERE place=?1 AND state='requested'),0)""",
+            (place,)).fetchone()
         paused = self.outbound_pause(connection, place)["paused"]
         stale = bool(session and session["stale"])
         with self.work:
@@ -99,8 +102,8 @@ class LiveSync:
         return place, session, epoch, generation, _seconds(payload, "wait_seconds", POLL_SECONDS, POLL_SECONDS)
 
     def _poll_answer(self, connection, place, session, epoch, generation):
-        row = connection.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
-        current = self.work_generation(connection, place)
+        row = connection.execute("SELECT *,expected<0 AS stale FROM sessions WHERE place=?", (place,)).fetchone()
+        current = self._work_generation(connection, place, row)
         if (not row or (row["session"], row["epoch"]) != (session, epoch)
                 or time.time() - row["heartbeat"] >= self.config["heartbeat_timeout_seconds"]):
             return {"ok": True, "work": True, "generation": current, "stale": True}
@@ -314,8 +317,9 @@ class LiveSync:
             LEFT JOIN file_bases b ON b.place=w.place AND b.path=w.path
             LEFT JOIN autosync a ON a.place=w.place AND a.path=w.path
             LEFT JOIN file_identities i ON i.place=w.place AND i.path=w.path""", (place, path)).fetchone()
+        # Keep (place,state,path) searchable even when most of the history is already observed.
         operation = connection.execute("""SELECT id,state FROM operations WHERE place=? AND path=? AND
-            (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))
+            state IN ('queued','delivered','uncertain','applied') AND (state<>'applied' OR observed=0)
             ORDER BY created DESC LIMIT 1""", (place, path)).fetchone()
         local_hash = None
 
@@ -395,7 +399,7 @@ class SaveClock:
             # Closer than the quiet time it is one save still being written, not a second one.
             burst = SAVE_SETTLE_SECONDS <= now - last < debounce
             self.saves[identity] = now, None if burst else now + SAVE_SETTLE_SECONDS
-        ready = [identity for identity, (_, due) in self.saves.items() if due is not None and due <= now]
+        ready = {identity for identity, (_, due) in self.saves.items() if due is not None and due <= now}
         for identity in ready:
             self.saves[identity] = self.saves[identity][0], None
         self.saves = {identity: save for identity, save in self.saves.items()

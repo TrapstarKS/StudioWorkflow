@@ -758,7 +758,20 @@ class Job:
 
     def __init__(self, request: dict, finish=None, prepare=None, *, before_start=None, captures=None, seed_only=False,
                  workspace=None):
-        request = asset_options(request)
+        from . import play_options
+        request = dict(asset_options(request))
+        self.options = {}
+        self.queue_status = {}
+        self.scenario_source = None
+        if not seed_only:
+            play_options.validate(request, resolved=True)
+            self.options = play_options.options(request)
+            for key in self.options:
+                del request[key]
+            if self.options.get("save_report") or self.options.get("baseline"):
+                if workspace is None:
+                    raise ValueError("Saving or comparing Play reports requires a workspace")
+                self.scenario_source = request.pop("_scenario_source", None)
         self.workspace = workspace
         self.saved_asset_place_id = None
         self.one_use_place = False
@@ -782,9 +795,10 @@ class Job:
         else:
             _validate_wire(request)
             plan = capture_plan(request, native=True)
-            if not request.get("capture_dir") and any(ref for _, ref in plan.values()):
+            needs_folder = not request.get("capture_dir") and (captures is None or prepare is None)
+            if needs_folder and any(ref for _, ref in plan.values()):
                 raise ValueError("capture.compare requires a host-created capture_dir")
-            if not request.get("capture_dir") and play_video.plan(request.get("steps"), plan):
+            if needs_folder and play_video.plan(request.get("steps"), plan):
                 raise ValueError("capture.video requires a host-created capture_dir")
             self.request = copy.deepcopy(_perf_request(request))
         self.captures = captures
@@ -811,9 +825,17 @@ class Job:
             raise Cancelled("play_test was cancelled")
 
     def work(self):
+        previous = None
         try:
             with contextlib.ExitStack() as stack:
                 self.raise_if_cancelled()
+                if self.options.get("baseline"):
+                    from . import play_history
+                    previous = play_history.load(self.workspace, self.options["baseline"])
+                if self.workspace is not None and not self.seed_only:
+                    from . import play_queue
+                    stack.enter_context(play_queue.reserve(self))
+                    self.raise_if_cancelled()
                 if self.request.get("local_scripts"):
                     from . import play_pool_scripts
                     self.script_snapshot = stack.enter_context(play_pool_scripts.snapshot(self))
@@ -829,6 +851,19 @@ class Job:
             try:
                 if self.finish is not None:
                     self.finish(self)
+                if isinstance(self.result, dict) and not self.seed_only:
+                    if "queue_ms" in self.queue_status and ("queue_wait" in self.options or "task" in self.options):
+                        self.result["queue_ms"] = self.queue_status["queue_ms"]
+                    if not self.cancelled and (self.options.get("save_report") or self.options.get("baseline")):
+                        from . import play_baseline, play_history
+                        play_baseline.attach(self)
+                        try:
+                            if previous is not None:
+                                self.result["comparison_errors"] = play_baseline.compare(self.result, previous)
+                            if self.options.get("save_report"):
+                                self.result["report_id"] = play_history.save(self.workspace, self.result)
+                        finally:
+                            self.result.pop("baseline_data", None)
                 if self.request.get("report") == "verdict" and isinstance(self.result, dict):
                     self.result = verdict(self.result)
             except Exception as error:
@@ -862,21 +897,30 @@ class Job:
 
     def run(self, command, text, timeout, environment):
         key = None
+        deadline = None
         studio = list(command[1:]) == ["--asset-auth", "studio"]
         if (len(command) == 1 or studio) and "replication" not in self.request:
             deadline = time.monotonic() + timeout
-            request = json.loads(text)
-            pooled = play_pool.run(self, command, request, text, deadline, environment)
-            if pooled:
-                return pooled
-            if pooled is False or studio:
-                timeout = deadline - time.monotonic()
-                if timeout <= 0:
-                    raise subprocess.TimeoutExpired("play_test", 0)
+            # Direct callers can supply a different wire payload.
+            wire = getattr(self, "_wire", None)
+            request = wire[1] if isinstance(wire, tuple) and wire[0] is text else json.loads(text)
+            if getattr(self, "options", {}).get("worker") == "dedicated":
+                if request.get("reset_failed_assets") is True and self.workspace:
+                    play_pool.close_idle(self.workspace)
+            else:
+                self.worker_mode = "pooled"
+                pooled = play_pool.run(self, command, request, text, deadline, environment)
+                if pooled:
+                    return pooled
+            self.worker_mode = "dedicated"
             if not studio:
                 text = _private_guest(request, text)
                 key = play_pool._key(self.workspace, command[0], request, environment)
         with play_pool.guest_support(key, environment) as env:
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise subprocess.TimeoutExpired("play_test", 0)
             completed = play_process.run(command, input=text, timeout=timeout, env=env,
                                          creationflags=NO_WINDOW, job=self)
         return completed.returncode, completed.stdout, completed.stderr
@@ -1363,17 +1407,72 @@ def _short_visual(visual, folder):
                 comparison_counts=comparisons, directory=str(folder), png_pattern="frame-%03d.png")
 
 
+def compact_details(report, limit=1500):
+    """Keep the same capture and baseline evidence in verdicts and paged previews."""
+    def fits(value):
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) <= limit
+
+    result = {}
+    for key in ("quality", "comparison_errors", "sheet"):
+        detail = report.get(key)
+        if not isinstance(detail, dict):
+            continue
+        if fits(detail):
+            result[key] = detail
+            continue
+        if key == "quality":
+            from . import play_quality
+            brief = play_quality.compact(detail)
+            if not fits(brief):
+                brief = {"status": detail.get("status", "unknown"), "truncated": True}
+        else:
+            fields = ("ok", "format", "frames", "columns", "omitted") if key == "sheet" else ("status",)
+            brief = {k: detail[k] for k in fields if k in detail}
+            brief["truncated"] = True
+            if key == "comparison_errors":
+                for group in ("errors", "assets"):
+                    counts = detail.get(group)
+                    if isinstance(counts, dict):
+                        brief[group] = {k: counts[k] for k in ("new", "worsened", "recurring", "resolved")
+                                        if type(counts.get(k)) is int}
+            for field in ("path", "error", "reason"):
+                value = detail.get(field)
+                if isinstance(value, str):
+                    value = value if field == "path" else value[:240].partition("\n")[0]
+                    if fits({**brief, field: value}):
+                        brief[field] = value
+        if fits(brief):
+            result[key] = brief
+    return result
+
+
 def verdict(report):
     """Compact only after publication, validation, redaction and performance accounting."""
     result = {"ok": report.get("ok") is True}
     for key in ("mode", "failed_step", "steps_ok", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
                 "assets_failed", "asset_failure_count", "asset_failure_run", "asset_retry_count", "reused",
-                "place_cache_hit", "worker_retired", "perf_id", "log", "cancelled", "captures_removed"):
+                "place_cache_hit", "worker_retired", "worker_fallback", "perf_id", "log", "cancelled", "captures_removed"):
         if report.get(key) is not None:
             result[key] = report[key]
+    for key in ("queue_ms", "worker_peak_bytes", "elapsed_ms", "timeout_ms", "exit_code"):
+        if type(report.get(key)) in (int, float):
+            result[key] = report[key]
+    # MCP adds hints after compaction. A Studio request must not receive guest advice.
+    if report.get("asset_auth") == "studio":
+        result["asset_auth"] = "studio"
+    if report.get("asset_failures_truncated") is True:
+        result["asset_failures_truncated"] = True
+    timing = report.get("time")
+    if isinstance(timing, dict) and isinstance(timing.get("phases_ms"), dict):
+        phases = timing["phases_ms"]
+        names = ("load", "engine", "warmup", "scenario", "finish")
+        if all(_integer(phases.get(key), 0, 2**64 - 1) for key in names):
+            result["time"] = {"phases_ms": {key: phases[key] for key in names}}
     if isinstance(report.get("place_source"), dict) and "not_latest" in report["place_source"]:
         result["place_source"] = report["place_source"]
-    for key in ("summary", "asset_summary", "error", "profile_note"):
+    result.update(compact_details(report))
+    for key in ("summary", "asset_summary", "error", "profile_note", "worker_mode", "report_id", "failure_kind",
+                "os_diagnostic", "exit_code_hex"):
         if isinstance(report.get(key), str):
             result[key] = report[key][:240].partition("\n")[0]
     for key in ("api_diagnostics", "perf_comparison"):
@@ -1401,6 +1500,8 @@ def verdict(report):
         if type(count) is int:
             total += count
         for entry in (rows if isinstance(rows, list) else ()):
+            if type(count) is int and len(errors) >= 3:
+                break
             if not isinstance(entry, dict) or entry.get("level", "error") != "error":
                 continue
             if type(count) is not int:
@@ -1544,6 +1645,7 @@ def _play(request, job):
         if job is not None and "perf" in request:
             from . import performance
             stack.enter_context(performance.track_executable(job, command[0]))
+        invoked = time.monotonic() if recoverable else None
         try:
             result = _invoke(job, command, request, timeout, environment, comparing=comparing)
         except ValueError as error:
@@ -1552,22 +1654,43 @@ def _play(request, job):
                                           "asset_auth: HTTP 401, Studio session no longer verified",
                                           "asset_auth: Studio account changed or signed out")):
                 raise
-            return play_recovery.recover(captures, request["steps"], plan, job, 1, full=full, video=video,
-                                         asset_error=str(error))
+            return play_recovery.recover(captures, request["steps"], plan, job, None, full=full, video=video,
+                                         asset_error=str(error), started=invoked, timeout=timeout)
         except (play_process.MissingReport, subprocess.TimeoutExpired) as error:
             code = error.exit_code if isinstance(error, play_process.MissingReport) else None
             # A successful exit must return the complete comparison contract.
             if not recoverable or (comparing and code == 0):
                 raise
-            return play_recovery.recover(captures, request["steps"], plan, job, code, full=full, video=video)
+            return play_recovery.recover(captures, request["steps"], plan, job, code, full=full, video=video,
+                                         timed_out=isinstance(error, subprocess.TimeoutExpired),
+                                         started=invoked, timeout=timeout)
+    for key in ("baseline_data", "report_id", "quality", "comparison_errors", "sheet", "queue_ms"):
+        result.pop(key, None)
+    result.pop("worker_fallback", None)
+    result.pop("worker_mode", None)
+    result.pop("worker_peak_bytes", None)
+    if isinstance(reason := getattr(job, "worker_fallback", None), str):
+        result["worker_fallback"] = reason
+    if "worker" in getattr(job, "options", {}) or result.get("ok") is False:
+        if (mode := getattr(job, "worker_mode", None)) in ("dedicated", "pooled"):
+            result["worker_mode"] = mode
+        if type(peak := getattr(job, "worker_peak_bytes", None)) is int and peak > 0:
+            result["worker_peak_bytes"] = peak
     # Validate every frame claimed by a successful binary before downgrading its verdict.
     if comparing:
         _check_comparisons(plan, request, result, captures.run)
     _asset_report(request, result)
+    options = getattr(job, "options", {})
+    history = options.get("baseline") or options.get("save_report")
+    if history:
+        from . import play_baseline
+        job.baseline_data = play_baseline.summarize(result)
     play_assets.collect(result, None if request.get("mode") == "check" else job,
                         captures=captures if "capture_dir" in request else None)
     # Edit renders the requested views directly, without executing Play steps.
-    enforce_play_status(result, request, edit=bool(plan) and _capture_mode(request) == "edit")
+    issue = enforce_play_status(result, request, edit=bool(plan) and _capture_mode(request) == "edit")
+    if issue and history:
+        job.baseline_data["complete"] = False
     if request.get("mode") == "check":
         runs = result.get("runs", [result])
         devices = request.get("device")
@@ -1590,12 +1713,22 @@ def _play(request, job):
             result["video"] = play_video.publish(captures, result.get("visual"), video, job, result.get("steps"))
             if not result["video"]["ok"]:
                 result["ok"] = False
+        from . import play_quality
+        result["quality"] = play_quality.describe(result)
+        if options.get("sheet"):
+            from . import play_sheet
+            job.captures = captures
+            result["sheet"] = play_sheet.create(job, result)
+            if not result["sheet"]["ok"]:
+                result["ok"] = False
         log = folder / "report.json"
         result["binary"] = str(binary)
-        captures.publish(log, json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"), job)
+        captures.publish(log, json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"), job)
         if not full:
             fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
-                      "visual", "video", "place_cache_hit", "worker_retired", "assets_failed", "asset_counts",
+                      "visual", "video", "place_cache_hit", "worker_retired", "worker_fallback",
+                      "worker_mode", "worker_peak_bytes",
+                      "assets_failed", "asset_counts",
                       "assets_failed_no_id", "assets_failed_no_id_omitted",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
                       "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",
@@ -1609,7 +1742,9 @@ def _play(request, job):
                 fields += ("perf", "device", "probe", "error", "errors", "errors_more",
                            "cancelled", "warnings", "warnings_more", "problems", "http_refused", "engine_gaps",
                            "profile", "profile_note", "runs")
+            details = compact_details(result)
             result = {key: result[key] for key in fields if key in result}
+            result.update(details)
             if "perf" not in request and not comparing and len(json.dumps(result.get("probe"))) > 4096:
                 probe = result["probe"]
                 result["probe"] = {"omitted": True, "note": "See probe in report.json"}
@@ -1636,25 +1771,30 @@ def _play(request, job):
 
 def _private_guest(request, text):
     if request.get("mode") == "check":
-        return json.dumps({"private_guest_v1": request})
+        return '{"private_guest_v1":' + text + '}'
     if request.get("capture_dir") and "asset_auth" not in request:
         # Older binaries can't see a file in this envelope or access legacy cache descendants.
         legacy = Path(request["capture_dir"]).parent / "assets"
         if os.path.lexists(legacy):
             _plain(legacy, directory=True)
-            return json.dumps({"private_guest_v1": request})
+            return '{"private_guest_v1":' + text + '}'
     return text
 
 
 def _invoke(job, command, request, timeout, environment, *, comparing=False):
     isolated = "replication_v1" in request
-    text = (json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            if isolated else json.dumps(request))
+    text = json.dumps(request, ensure_ascii=not isolated, allow_nan=False, separators=(",", ":"))
     if job is None:
         completed = play_process.run(command, input=_private_guest(request, text), timeout=timeout, env=environment,
                                      creationflags=NO_WINDOW)
         code, output = completed.returncode, completed.stdout
         del completed
+    elif type(job) is Job and not isolated:
+        job._wire = text, request
+        try:
+            code, output, _ = job.run(command, text, timeout, environment)
+        finally:
+            del job._wire
     else:
         code, output, _ = job.run(command, text, timeout, environment)
     del text
@@ -1728,9 +1868,15 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
         # An older binary plays a plain run and silently ignores the scripted fields.
         raise RuntimeError("play_test is older than this request and ignored its scripted fields; "
                            + build_hint(REPOSITORY, "play_test"))
-    if request.get("local_scripts") and "local_scripts" not in result:
-        raise RuntimeError("play_test is older than this request and played the place without the local script files; "
-                           + build_hint(REPOSITORY, "play_test"))
+    if request.get("local_scripts"):
+        if "local_scripts" not in result:
+            raise RuntimeError("play_test is older than this request and played the place without the local script files; "
+                               + build_hint(REPOSITORY, "play_test"))
+        expected = getattr(job, "options", {}).get("create_folders") is True
+        overlay = result["local_scripts"]
+        confirmed = overlay.get("create_folders", False) if isinstance(overlay, dict) else False
+        if confirmed is not expected:
+            raise RuntimeError("play_test did not confirm the requested create_folders setting. " + UPDATE_PLAY)
     return result
 
 

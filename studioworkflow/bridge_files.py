@@ -200,9 +200,12 @@ class LocalFiles:
             try:
                 info = os.lstat(root / relative)
             except (FileNotFoundError, NotADirectoryError):
-                if not script and any(path.startswith(spelled(relative) + "/") for path in known):
-                    return None
-                files.pop(relative, None)
+                if script:
+                    files.pop(relative, None)
+                else:
+                    prefix = spelled(relative) + "/"
+                    if any(path.startswith(prefix) for path in known):
+                        return None
                 continue
             except OSError:
                 if script:
@@ -239,7 +242,7 @@ def finder(term):
 def excerpt(text, finders, named):
     """The line where the last of the terms first appears, or None when one is missing. `named` says which terms the
     path already has: with all of them there, the excerpt is the first line."""
-    lowered = text.lower() if text.isascii() else None
+    lowered = text.lower() if text.isascii() and not all(named) else None
     last = None
     for index, find in enumerate(finders):
         if named[index]:
@@ -271,16 +274,16 @@ class FileSearch:
         """{path: Known}. Empty when nothing was recorded, also in an index that no bridge of this release opened."""
         try:
             rows = connection.execute("SELECT path,mtime,size,stamp,hash,words,checked FROM local_files WHERE place=?",
-                                      (place,)).fetchall()
+                                      (place,))
+            return {row[0]: Known(*row[1:]) for row in rows}
         except sqlite3.OperationalError as error:
             if "no such table" not in str(error):
                 raise
             return {}
-        return {row[0]: Known(*tuple(row)[1:]) for row in rows}
 
-    def _shelf(self, connection, place, seen):
+    def _shelf(self, connection, place, seen, version):
         """What the index knows about the files of this place, kept until the place or one of its files changes."""
-        version, records = self._inventory_versions(connection).get(place), self.file_records
+        records = self.file_records
         kept = self.shelves.get(place)
         if kept and version is not None and (kept.version, kept.records) == (version, records) and kept.seen is seen:
             return kept
@@ -306,14 +309,20 @@ class FileSearch:
             total = connection.execute("SELECT count(*) FROM search_docsize").fetchone()[0]
             if total != connection.execute("SELECT count(*) FROM scripts").fetchone()[0]:
                 return None
-            rows = connection.execute("SELECT rowid FROM search WHERE search MATCH ?", (query,)).fetchall()
-            if len(rows) * DENSE > total:
+            limit = total // DENSE + 1
+            ids = [row[0] for row in connection.execute("SELECT rowid FROM search WHERE search MATCH ? LIMIT ?",
+                                                       (query, limit))]
+            if len(ids) == limit:
                 return None
             hits = {place: set() for place in places}
-            for row in rows:
-                place, path = connection.execute("SELECT place,path FROM search WHERE rowid=?", (row[0],)).fetchone()
-                if place in hits:
-                    hits[place].add(path)
+            for start in range(0, len(ids), 128):
+                batch = ids[start:start + 128]
+                values = ",".join(["(?)"] * len(batch))
+                # Keep the rowid lookup on the inside. Reading a column of the word index opens its content.
+                for place, path in connection.execute(f"""WITH wanted(id) AS (VALUES {values})
+                        SELECT place,path FROM wanted CROSS JOIN search WHERE search.rowid=wanted.id""", batch):
+                    if place in hits:
+                        hits[place].add(path)
             return hits
         except sqlite3.OperationalError as error:
             if "locked" in str(error) or "busy" in str(error):
@@ -322,7 +331,7 @@ class FileSearch:
         except sqlite3.DatabaseError:
             return None
 
-    def _texts(self, pool, identities):
+    def _texts(self, pool, identities, *, window=64):
         """The text of each file in order, None when it is not there and False when it cannot be read. Without a pool
         they are read here, one by one."""
         def read(path):
@@ -352,7 +361,7 @@ class FileSearch:
         ahead = collections.deque()
         identities = iter(identities)
         while True:
-            ahead.extend(map(start, itertools.islice(identities, 64 - len(ahead))))
+            ahead.extend(map(start, itertools.islice(identities, window - len(ahead))))
             if not ahead:
                 return
             first = ahead.popleft()
@@ -365,13 +374,17 @@ class FileSearch:
         seen = self.local_files.look(places)
         doubtful = self.local_files.read_again()
         connection.execute("BEGIN")  # one moment of the index: a place can be refreshed while this reads
-        shelves = {place: self._shelf(connection, place, seen[place]) for place in sorted(places)}
-        hits = self._hits(connection, terms, places)
+        versions = self._inventory_versions(connection)
+        shelves = {place: self._shelf(connection, place, seen[place], versions.get(place)) for place in sorted(places)}
+        indexed = any(len(shelf.stale) + len(shelf.uneven) < len(shelf.paths) for shelf in shelves.values())
+        hits = self._hits(connection, terms, places) if indexed else None
 
         def wanted():
             """((place, path), whether the file has to be opened)"""
             for place, shelf in shelves.items():
-                stale = shelf.stale.union(path for name, path in doubtful if name == place and path in shelf.paths)
+                stale = shelf.stale
+                if doubtful:
+                    stale = stale.union(path for name, path in doubtful if name == place and path in shelf.paths)
                 paths = shelf.paths if hits is None else sorted(stale | shelf.uneven | hits[place] & shelf.paths.keys())
                 for path in paths:
                     yield (place, path), path in stale
@@ -388,18 +401,25 @@ class FileSearch:
                 if pool is None and opened > FEW_FILES:
                     from concurrent.futures import ThreadPoolExecutor  # it loads logging, and few processes search
                     pool = ThreadPoolExecutor(max_workers=READERS)
-                texts = self._texts(pool, files)
+                # A search may stop at the first match. Keep two reads per worker in flight.
+                texts = self._texts(pool, files, window=2 * READERS)
                 for identity, disk in batch:
-                    text = next(texts) if disk else None
-                    if disk and text is None:
-                        continue
+                    if disk:
+                        text = next(texts)
+                        if text is None:
+                            continue
+                        found = False if text is False else matched(identity[1], text)
+                        if found is None:
+                            continue
                     row = connection.execute(
                         f"""SELECT place,path,instance_path,hash,native_path,metadata,{'NULL' if disk else 'source'} AS source
                         FROM scripts WHERE place=? AND path=?""", identity).fetchone()
-                    if text is False:
+                    if not disk:
+                        found = matched(identity[1], row["source"])
+                    if found is False:
                         unread.append((row, identity))
-                    elif (found := matched(identity[1], text if disk else row["source"])) is not None:
+                    elif found is not None:
                         yield row, found
         finally:
             if pool is not None:
-                pool.shutdown()
+                pool.shutdown(cancel_futures=True)

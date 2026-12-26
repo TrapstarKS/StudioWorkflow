@@ -30,6 +30,8 @@ REASONS = {
     "observer_silent": ("The bridge has not heard from the observer within the heartbeat timeout",
                         AGAIN + " Keep the observer running."),
     "observer_changed": ("The observer's record changed while it was being read", AGAIN),
+    "script_path_collision": ("Several scripts map to the same file",
+                              "Ask the editor to distinguish the colliding script or folder names, then wait for sync."),
     "bridge_unreachable": ("The observer runs but cannot reach the sync bridge",
                            "Call connect without take_over: it restores the bridge and keeps the observer."),
     "observer_read_only": ("The observer joined this place read-only", "Ask the user before joining again without read_only."),
@@ -47,6 +49,7 @@ REASONS = {
     "observer_lock_missing": ("The lock file of the last observer is missing, so its exit cannot be proven", LOOK),
     "observer_lock_invalid": ("The observer's lock is not a plain file", "Show the .studio-workflow folder to the user."),
     "observer_record_invalid": ("The observer's status file is missing, incomplete or of another place",
+                                "For an old stopped observer, preview studioworkflow recover-observer --place <place>. "
                                 "Show .studio-workflow/tc-<place>.json to the user. Do not delete it."),
     "session_mismatch": ("The index and the observer's record name different sessions", STAYS),
     "session_not_retired": ("The last session in the index was not closed, so it may still own Edit", STAYS),
@@ -278,6 +281,8 @@ def _unsettled(ws, place, record):
     """Why an observer that holds its lock is not the live one that the caller saw."""
     if record["state"] != "live":
         return "observer_joining" if record["state"] in JOINING else "observer_lock_held"
+    if record.get("bridge_error") == "script_path_collision":
+        return "script_path_collision"
     if record.get("bridge_error") is not None:
         return "bridge_unreachable"
     updated = record.get("updated")

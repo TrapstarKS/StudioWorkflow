@@ -326,8 +326,13 @@ impl Request {
             return Err("candidate_size");
         }
         let base = reference_dir(dir, &self.run)?;
-        let reader = bounded(&base, "report.json", MAX_REPORT, deadline)?;
-        let report: Report = serde_json::from_reader(reader).map_err(|_| "reference_metadata")?;
+        let report: Report = {
+            let mut reader = bounded(&base, "report.json", MAX_REPORT, deadline)?;
+            let mut bytes = vec![0; reader.len as usize];
+            reader.read_exact(&mut bytes).map_err(|_| "reference_metadata")?;
+            budget(deadline)?;
+            serde_json::from_slice(&bytes).map_err(|_| "reference_metadata")?
+        };
         budget(deadline)?;
         let visual = &report.visual;
         let shots = &visual.captures;
@@ -365,9 +370,10 @@ impl Request {
         {
             return Err("capture_schedule");
         }
+        drop(report);
         let name = format!("frame-{:03}.png", self.frame);
         let reader = bounded(&base, &name, MAX_PNG, deadline)?;
-        let reference = decode(reader, old, deadline)?;
+        let reference = decode(BufReader::new(reader), &current, deadline)?;
         self.difference(&current, pixels, &reference, deadline)
     }
 
@@ -376,22 +382,32 @@ impl Request {
         let mut changed = 0u32;
         let [mut left, mut top] = [frame.width, frame.height];
         let (mut right, mut bottom) = (0, 0);
+        const BLOCK_PIXELS: usize = 64;
         let stride = frame.width as usize * 4;
         for (y, (a, b)) in pixels.chunks_exact(stride).zip(reference.chunks_exact(stride)).enumerate() {
             budget(deadline)?;
-            for (x, (p, q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
-                let mut different = false;
-                for channel in 0..4 {
-                    let delta = p[channel].abs_diff(q[channel]);
-                    worst[channel] = worst[channel].max(delta);
-                    different |= delta > self.tolerance;
+            if stride > BLOCK_PIXELS * 4 && a == b {
+                continue;
+            }
+            for (block, (a, b)) in a.chunks(BLOCK_PIXELS * 4).zip(b.chunks(BLOCK_PIXELS * 4)).enumerate() {
+                if a == b {
+                    continue;
                 }
-                if different {
-                    changed += 1;
-                    left = left.min(x as u32);
-                    top = top.min(y as u32);
-                    right = right.max(x as u32 + 1);
-                    bottom = bottom.max(y as u32 + 1);
+                for (i, (p, q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                    let mut different = false;
+                    for channel in 0..4 {
+                        let delta = p[channel].abs_diff(q[channel]);
+                        worst[channel] = worst[channel].max(delta);
+                        different |= delta > self.tolerance;
+                    }
+                    if different {
+                        let x = (block * BLOCK_PIXELS + i) as u32;
+                        changed += 1;
+                        left = left.min(x);
+                        top = top.min(y as u32);
+                        right = right.max(x + 1);
+                        bottom = bottom.max(y as u32 + 1);
+                    }
                 }
             }
         }
@@ -454,6 +470,13 @@ pub(super) fn guest_markers(dir: &Path, root: &Path, shots: &[Value]) -> Option<
 }
 
 fn marker_evidence(dir: &Path, root: &Path, shots: &[Value], deadline: Instant) -> Option<Value> {
+    const KINDS: [(&str, &str); 2] = [("meshes", "meshes_truncated"), ("textures", "textures_truncated")];
+    if !shots.iter().any(|shot| {
+        let missing = &shot["missing"];
+        KINDS.iter().any(|&(kind, flag)| missing[flag] == true || missing[kind].as_array().is_some_and(|ids| !ids.is_empty()))
+    }) {
+        return None;
+    }
     let mut cache = capture_parent(dir).ok()?;
     let relative = root.strip_prefix(cache.path.join("assets")).ok()?;
     cache.descend("assets").ok()?;
@@ -465,12 +488,15 @@ fn marker_evidence(dir: &Path, root: &Path, shots: &[Value], deadline: Instant) 
     let mut checked = std::collections::HashSet::new();
     let mut truncated = false;
     let mut examined = 0;
-    'folders: for kind in ["meshes", "textures"] {
-        let Ok(folder) = cache.open(kind, true) else { continue };
+    'folders: for (kind, flag) in KINDS {
+        let Ok(folder) = cache.open(kind, true) else {
+            truncated |= shots.iter().any(|shot| shot["missing"][flag] == true);
+            continue;
+        };
         let folder = Directory { path: cache.path.join(kind), handles: vec![folder] };
         for shot in shots {
             let missing = &shot["missing"];
-            truncated |= missing[format!("{kind}_truncated")] == true;
+            truncated |= missing[flag] == true;
             let Some(ids) = missing[kind].as_array() else { continue };
             for asset in ids {
                 examined += 1;
@@ -629,14 +655,14 @@ struct Input {
     deadline: Instant,
 }
 
-fn bounded(dir: &Directory, name: &str, cap: u64, deadline: Instant) -> Comparison<BufReader<Input>> {
+fn bounded(dir: &Directory, name: &str, cap: u64, deadline: Instant) -> Comparison<Input> {
     budget(deadline)?;
     let file = dir.open(name, false).map_err(|_| UNAVAILABLE)?;
     let len = file.metadata().map_err(|_| UNAVAILABLE)?.len();
     if len == 0 || len > cap {
         return Err("file_size");
     }
-    Ok(BufReader::new(Input { file, len, position: 0, deadline }))
+    Ok(Input { file, len, position: 0, deadline })
 }
 
 impl Read for Input {
@@ -694,14 +720,14 @@ fn decode(mut reader: BufReader<Input>, frame: &Frame, deadline: Instant) -> Com
         if &chunk[4..] != b"IDAT" || chunks > 4096 || position + 12 > len {
             return Err(BAD);
         }
-        reader.seek(SeekFrom::Start(position)).map_err(|_| BAD)?;
+        reader.seek_relative(size as i64 + 4).map_err(|_| BAD)?;
     }
     let mut end = [0; 12];
     reader.read_exact(&mut end).map_err(|_| BAD)?;
     if chunks == 0 || &end != b"\0\0\0\0IEND\xaeB\x60\x82" {
         return Err(BAD);
     }
-    reader.rewind().map_err(|_| BAD)?;
+    reader.seek_relative(-(len as i64)).map_err(|_| BAD)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(frame.width);
     limits.max_image_height = Some(frame.height);
@@ -812,6 +838,37 @@ mod tests {
             assert!(Shot::parse(&json!({"compare":arg})).is_err());
         }
         assert!(Request::parse(json!({"run":BASE,"frame":100,"tolerance":255,"max_changed_ratio":1})).is_ok());
+    }
+
+    #[test]
+    fn equal_rows_preserve_the_origin_and_denominator_of_the_difference() {
+        let case = Example::new();
+        let mut pixels = PIXELS;
+        pixels[15] = 0;
+        let result = case.result(&pixels);
+        assert_eq!(result["changed_pixels"], 1);
+        assert_eq!(result["changed_ratio"], 0.25);
+        assert_eq!(result["bounds"], json!([7, 9, 1, 1]));
+        assert_eq!(result["max_delta_rgba"], json!([0, 0, 0, 10]));
+    }
+
+    #[test]
+    fn sparse_changes_span_whole_blocks_and_a_partial_last_block() {
+        let mut case = Example::new();
+        case.request.tolerance = 4;
+        let mut frame = Frame::deserialize(&case.info).unwrap();
+        frame.width = 193;
+        frame.height = 3;
+        let old = vec![0u8; frame.bytes().unwrap()];
+        let mut pixels = old.clone();
+        pixels[4] = 4;
+        pixels[(193 + 64) * 4 + 1] = 5;
+        pixels[(193 + 192) * 4 + 3] = 255;
+        let result = case.request.difference(&frame, &pixels, &old, deadline()).unwrap();
+        assert_eq!(result["changed_pixels"], 2);
+        assert_eq!(result["total_pixels"], 579);
+        assert_eq!(result["bounds"], json!([70, 9, 129, 1]));
+        assert_eq!(result["max_delta_rgba"], json!([4, 5, 0, 255]));
     }
 
     #[test]
@@ -1048,6 +1105,21 @@ mod tests {
     }
 
     #[test]
+    fn reference_reads_cross_buffer_boundaries_and_require_the_whole_report() {
+        let mut case = Example::new();
+        case.report["output"] = json!(["a".repeat(32 * 1024)]);
+        case.save();
+        assert_eq!(case.result(&PIXELS)["status"], "pass");
+        let base = reference_dir(&case.dir, BASE).unwrap();
+        let frame = Frame::deserialize(&case.info).unwrap();
+        let reader = bounded(&base, "frame-001.png", MAX_PNG, deadline()).unwrap();
+        let tiny = BufReader::with_capacity(8, reader);
+        assert_eq!(decode(tiny, &frame, deadline()).unwrap(), PIXELS);
+        fs::write(case.base().join("report.json"), format!("{}0", case.report)).unwrap();
+        assert_eq!(case.result(&PIXELS)["reason"], "reference_metadata");
+    }
+
+    #[test]
     fn old_incomplete_or_unrelated_reports_are_not_baselines() {
         let mut case = Example::new();
         let original = case.report.clone();
@@ -1084,6 +1156,15 @@ mod tests {
         let expired = marker_evidence(&case.dir, &cache, &shots, Instant::now()).unwrap();
         assert_eq!(expired["truncated"], true);
         assert_eq!(expired["checked"], 0);
+        let mut counts = json!({"missing":{"meshes":2, "textures":[]}});
+        assert!(marker_evidence(&case.dir, &cache, std::slice::from_ref(&counts), deadline()).is_none());
+        for flag in ["meshes_truncated", "textures_truncated"] {
+            counts["missing"][flag] = json!(true);
+            let partial = marker_evidence(&case.dir, &cache, std::slice::from_ref(&counts), deadline()).unwrap();
+            assert_eq!(partial["truncated"], true);
+            assert_eq!(partial["checked"], 0);
+            counts["missing"][flag] = json!(false);
+        }
         assert!(guest_markers(&case.dir, &case.base(), &shots).is_none());
         assert_eq!(fs::read(meshes.join("2.fail")).unwrap(), b"http 403");
     }

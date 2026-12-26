@@ -2,6 +2,7 @@
 
 import atexit
 from contextlib import suppress
+from functools import cache
 import os
 import select
 import signal
@@ -25,8 +26,8 @@ class MissingReport(RuntimeError):
         self.exit_code = exit_code
 
 
-def _windows_job(process, *, memory_limit=None):
-    """Assign before writing stdin. Closing the last job handle terminates the tree."""
+@cache
+def _windows_job_api():
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -45,6 +46,16 @@ def _windows_job(process, *, memory_limit=None):
     kernel.SetInformationJobObject.argtypes = (w.HANDLE, c.c_int, w.LPVOID, w.DWORD)
     kernel.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
     kernel.CloseHandle.argtypes = (w.HANDLE,)
+    with suppress(AttributeError):
+        kernel.QueryInformationJobObject.argtypes = (w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPDWORD)
+    return kernel, Extended
+
+
+def _windows_job(process, *, memory_limit=None, report_to=None):
+    """Assign before writing stdin. Closing the last job handle terminates the tree."""
+    import ctypes as c
+
+    kernel, Extended = _windows_job_api()
     handle = kernel.CreateJobObjectW(None, None)
     if not handle:
         raise c.WinError(c.get_last_error())
@@ -61,7 +72,19 @@ def _windows_job(process, *, memory_limit=None):
     except BaseException:
         kernel.CloseHandle(handle)
         raise
-    return lambda: kernel.CloseHandle(handle)
+
+    def close():
+        try:
+            if report_to is not None:
+                # PeakJobMemoryUsed is committed memory across this one Play's process tree.
+                with suppress(OSError, AttributeError, c.ArgumentError):
+                    query = kernel.QueryInformationJobObject
+                    if query(handle, 9, c.byref(config), c.sizeof(config), None) and config.memory[3]:
+                        report_to.worker_peak_bytes = config.memory[3]
+        finally:
+            kernel.CloseHandle(handle)
+
+    return close
 
 
 def _kill_group(process):
@@ -147,25 +170,47 @@ def _pipe_ready(stream, writing, wake):
     poll = select.poll()
     poll.register(wake, select.POLLIN)
     poll.register(stream, select.POLLOUT if writing else select.POLLIN)
-    return lambda: all(fd != wake for fd, _ in poll.poll())
+
+    def ready():
+        for fd, _ in poll.poll():
+            if fd == wake:
+                return False
+        return True
+
+    return ready
 
 
 def _transfer(stream, channel, payload, output, stop, wake, stdout_limit=None, fail_on_stderr=False):
     writing = channel == "stdin"
     ready = _pipe_ready(stream, writing, wake)
     if writing:
-        # A POSIX writable pipe guarantees space for PIPE_BUF bytes only.
+        single = isinstance(payload, (bytes, bytearray, memoryview))
+        blocks = (payload,) if single else payload
         size = select.PIPE_BUF if wake is not None else BLOCK
-        blocks = (payload,) if isinstance(payload, (bytes, bytearray, memoryview)) else payload
+        nonblocking = False
+        if wake is not None and (not single or len(payload) > size):
+            # poll guarantees only PIPE_BUF bytes. A larger write must still be interruptible.
+            with suppress(OSError):
+                os.set_blocking(stream.fileno(), False)
+                size = BLOCK
+                nonblocking = True
+        if stop.is_set():
+            return
         for block in blocks:
             pending = memoryview(block)
-            while pending:
-                if stop.is_set() or not ready():
+            while pending and not stop.is_set():
+                if not ready() or stop.is_set():
                     return
-                sent = stream.write(pending[:size])
+                sent = stream.write(pending if len(pending) <= size else pending[:size])
+                if sent is None and nonblocking:
+                    continue
                 if not sent:
                     raise BrokenPipeError
+                if sent == len(pending):
+                    break
                 pending = pending[sent:]
+            if stop.is_set():
+                return
         return
 
     limit = min(MAX_STDOUT, stdout_limit or MAX_STDOUT) if channel == "stdout" else MAX_STDERR
@@ -185,6 +230,7 @@ def _transfer(stream, channel, payload, output, stop, wake, stdout_limit=None, f
 
 def _cleanup(process, workers, stop, wake, close_tree):
     deadline = time.monotonic() + CLEANUP_SECONDS
+    threads = tuple(dict.fromkeys(workers.values()))
     stop.set()
     if wake:
         with suppress(OSError):
@@ -198,14 +244,14 @@ def _cleanup(process, workers, stop, wake, close_tree):
             process.wait(timeout=CLEANUP_SECONDS / 2)
     if os.name == "nt":
         # Let normal EOF finish first. Interrupt only our own pending synchronous I/O.
-        for thread in workers.values():
+        for thread in threads:
             if thread.is_alive():
                 thread.join(0.02)
             if thread.is_alive():
                 from .studio import _cancel_windows_io
                 with suppress(OSError, AttributeError):
                     _cancel_windows_io(thread)
-    for thread in workers.values():
+    for thread in threads:
         if thread.ident is not None:
             thread.join(max(0, deadline - time.monotonic()))
     if wake:
@@ -220,7 +266,7 @@ def _cleanup(process, workers, stop, wake, close_tree):
     if process.returncode is None:
         with suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=max(0, deadline - time.monotonic()))
-    if process.returncode is None or any(t.is_alive() for t in workers.values()):
+    if process.returncode is None or any(t.is_alive() for t in threads):
         raise RuntimeError("play_test did not finish cleanup. Check the binary before retrying.")
 
 
@@ -270,7 +316,11 @@ def run(command, *, input, timeout, env, creationflags, job=None, stdout_limit=N
         if scratch:
             try:
                 if os.name == "nt":
-                    close_tree = _windows_job(process)
+                    # Exclude the capability probe and subsequent media encoder.
+                    if getattr(job, "worker_mode", None) == "dedicated" and not fail_on_stderr:
+                        close_tree = _windows_job(process, report_to=job)
+                    else:
+                        close_tree = _windows_job(process)
                 else:
                     close_tree = own_group(process)
             except OSError:
@@ -286,6 +336,10 @@ def run(command, *, input, timeout, env, creationflags, job=None, stdout_limit=N
         for channel in ("stdout", "stderr", "stdin"):
             if ready.is_set():
                 break
+            if channel == "stdin" and isinstance(payload, bytes) and not payload:
+                # Codec discovery and MP4 verification only need EOF on this unbuffered pipe.
+                pump(channel, process.stdin)
+                continue
             thread = threading.Thread(target=pump, args=(channel, getattr(process, channel)),
                                       name=f"play_test {channel}", daemon=True)
             workers[channel] = thread

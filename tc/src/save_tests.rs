@@ -67,6 +67,66 @@ fn exact_wire_fields_and_types_only() {
 }
 
 #[test]
+fn sync_details_require_explicit_save_opt_in() {
+    let mut body = json!({"op":"save_version", "place_id":20, "session":"tc12-s1", "epoch":0,
+                         "request_id":"0123456789abcdef0123456789abcdef", "sync_details":true});
+    assert!(Ticket::parse(&body).unwrap().unwrap().sync_details);
+    body["op"] = json!("save_settled");
+    assert!(Ticket::parse(&body).is_err());
+    body["op"] = json!("save_version");
+    for invalid in [Value::Null, json!(false), json!(1), json!("true")] {
+        body["sync_details"] = invalid;
+        assert!(Ticket::parse(&body).is_err());
+    }
+    let mut saves = Saves::default();
+    let rx = enqueue(&mut saves, 1);
+    saves.interrupt_sync(&json!({"sync_pending":3}));
+    let body = rx.try_recv().unwrap().1;
+    assert_eq!(body, ticket(1).response(Outcome::Blocked("sync_pending")).1);
+}
+
+#[test]
+fn sync_interruption_reports_only_counts_and_observed_dispatch() {
+    let heartbeat = json!({"operations":[{"source":"private"}, {"path":"private"}], "sync_pending":4});
+    for (stage, dispatch) in ["not_sent", "unknown", "sent"].into_iter().enumerate() {
+        let mut saves = Saves::default();
+        let rx = enqueue(&mut saves, 1);
+        let call = saves.pending.as_mut().unwrap();
+        call.ticket.sync_details = true;
+        if stage > 0 {
+            let a = call.attempt.insert(attempt());
+            if stage == 2 {
+                assert_eq!(a.submitted(true, &pending(Instant::now())), None);
+            }
+        }
+        saves.interrupt_sync(&heartbeat);
+        let body = rx.try_recv().unwrap().1;
+        let mut expected = ticket(1).response(if stage == 0 {
+            Outcome::Blocked("sync_pending")
+        } else {
+            Outcome::Unconfirmed("sync_pending")
+        }).1;
+        expected["sync"] = json!({"reason":"bridge_operations", "count":2, "dispatch":dispatch});
+        assert_eq!(body, expected);
+        assert_eq!(saves.uncertain, stage != 0);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn heartbeat_diagnostics_never_echo_malformed_data() {
+    for (reply, block) in [
+        (json!({"sync_pending":5}), SyncBlock("bridge_pending", Some(5))),
+        (json!({"sync_issues":[{"path":"private"}]}), SyncBlock("sync_issues", Some(1))),
+        (json!({"package_exports":[{}, {}]}), SyncBlock("package_exports", Some(2))),
+        (json!({"operations":"private", "sync_pending":-1}), SyncBlock("heartbeat_not_ready", None)),
+        (json!({"sync_pending":false}), SyncBlock("heartbeat_not_ready", None)),
+    ] {
+        assert_eq!(SyncBlock::heartbeat(&reply), block);
+    }
+}
+
+#[test]
 fn only_a_receipt_has_a_version() {
     for (outcome, state) in [
         (Outcome::Saved(43), "saved"), (Outcome::Blocked("expired"), "blocked"),
@@ -343,7 +403,7 @@ fn explicit_foreign_owner_or_play_never_completes_a_save() {
     for (key, value) in [
         ("place_id", json!(21)), ("session", json!("tc12-s2")), ("session", json!("plugin")),
         ("epoch", json!(1)), ("epoch", json!(false)), ("mode", json!("Play")),
-        ("plugin_version", json!("1.8.5")),
+        ("plugin_version", json!("1.8.6")),
     ] {
         let mut changed = bound.clone();
         changed[key] = value;
