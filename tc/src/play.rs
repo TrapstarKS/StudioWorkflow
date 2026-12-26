@@ -3816,8 +3816,8 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
         "replication: server and clients share one DataModel (what a client must not see or change, lag, network ownership)".to_string(),
         "Roblox services: real DataStores (local here), purchases, badges, teleports, chat filter".to_string(),
     ];
-    out.push("os.clock(): same-frame UI changes may share a timestamp. Use separate ticks for clock-dependent assertions".into());
-    out.push("PreloadAsync: completion is not guaranteed by a warm asset cache. Step timeouts use simulation time".into());
+    out.push("os.clock(): UI changes in one frame can share a timestamp. Check on separate ticks".into());
+    out.push("PreloadAsync: a warm cache can still time out. Steps use simulation time".into());
     let assets: usize = runs.iter().map(|r| r.log.assets).sum();
     if assets > 0 {
         out.push(format!("assets: {assets} did not load (see assets_failed): code that reads a mesh's size or a sound's length may act differently"));
