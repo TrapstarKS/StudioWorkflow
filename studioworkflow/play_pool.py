@@ -259,7 +259,7 @@ class _Worker:
         self.born = time.monotonic()
         self.used = self.born
         self.count = 0
-        self.timer = self.process = self.close_tree = self.scratch = self.io = self.slot = None
+        self.timer = self.process = self.close_tree = self.scratch = self.io = self.slot = self.failed = None
         self.killed = self.settling = False
         self.stop = threading.Event()
         self.inbox = SimpleQueue()
@@ -274,6 +274,10 @@ class _Worker:
         if close_tree is not None:
             self.killed = True
             close_tree()
+            # Only the Play it died in: the peak covers every run of this process.
+            if self.failed is not None and (peak := getattr(self, "worker_peak_bytes", None)):
+                self.failed.worker_peak_bytes = peak
+                self.failed.worker_limit_bytes = self.worker_limit_bytes
 
     def close(self):
         """RuntimeError when the process has not ended yet, OSError when only its folder is still held. Call again."""
@@ -351,6 +355,7 @@ class _Worker:
                 raise play_process.MissingReport("Invalid play_test worker response.", self.process.poll())
             return output[0]
         except BaseException:
+            self.failed = job
             self._stop_io()
             raise
         finally:
@@ -386,7 +391,7 @@ class _Worker:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if os.name == "nt":
-            self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30)
+            self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30, report_to=self)
         else:
             self.close_tree = play_process.own_group(self.process)
         handshake = time.monotonic() + HANDSHAKE_SECONDS

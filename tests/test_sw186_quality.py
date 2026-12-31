@@ -102,6 +102,23 @@ class FrameQuality(unittest.TestCase):
         self.assertEqual(quality["assets"]["unknown"][0]["id"], 8)
         self.assertTrue(quality["assets"]["truncated"])
 
+    def test_each_failed_asset_is_counted_once_and_told_apart_from_what_no_picture_shows(self):
+        failed = [{"id": 11, "reason": "HTTP 403", "tries": 900}, {"id": 501, "reason": "HTTP 403", "tries": 970},
+                  {"id": 502, "reason": "HTTP 403"}, {"id": 503, "reason": "request failed", "tries": 7}]
+        shots = [frame(1), frame(2, complete=False, missing={"meshes": 1, "assets": {"mesh": {"http_403": [11]}}})]
+        report = {"assets_failed": 1878, "asset_failure_count": 4, "asset_failures_truncated": False,
+                  "steps": [{"frames": 1}, {"frames": 1}, {"frames": 2}], "visual": {"frames": 2, "captures": shots}}
+        assets = play_quality.describe(report, failed)["assets"]
+        self.assertEqual(assets, {
+            "visible": [{"id": 11, "kind": "mesh", "reason": "http_403", "tries": 900, "steps": [3]}],
+            "background": [{"reason": "HTTP 403", "assets": 2, "tries": 971},
+                           {"reason": "request failed", "assets": 1, "tries": 7}],
+            "unknown": [], "truncated": False})
+        # A frame that could not list all it lacks proves nothing about the rest.
+        shots[0]["missing"] = {"tracking_limit": True}
+        assets = play_quality.describe(report, failed)["assets"]
+        self.assertEqual((assets["background"], sum(row.get("assets", 0) for row in assets["unknown"])), ([], 3))
+
     def test_preview_keeps_late_failure_status_without_copying_private_rows(self):
         shots = [frame(1), frame(2), frame(3), frame(4, complete=False, assets_pending=1)]
         failures = [refused(n) for n in range(1, 5)]

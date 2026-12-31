@@ -23,6 +23,9 @@ WINDOWS_STATUS = {
 }
 
 
+OUT_OF_MEMORY = ("STATUS_NO_MEMORY", "STATUS_COMMITMENT_LIMIT")
+
+
 def require_new(folder):
     try:
         (folder / NAME).lstat()
@@ -47,7 +50,8 @@ def _finite(token):
 
 def _step(data, previous, index, folder, action, captures):
     row = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite)
-    if (not isinstance(row, dict) or not KEYS <= row.keys() or row.keys() - KEYS - {"value", "value_omitted"}
+    if (not isinstance(row, dict) or not KEYS <= row.keys() or row.keys() - KEYS - {"value", "value_omitted", "memory_mb"}
+            or "memory_mb" in row and (type(row["memory_mb"]) is not int or not 0 < row["memory_mb"] < 2**32)
             or "value_omitted" in row and (row["value_omitted"] is not True or "value" in row)
             or any(type(row[k]) is not int for k in ("schema", "i", "frames", "simulation_tick"))
             or row["schema"] != 1 or row["run"] != folder.name or row["partial"] is not True
@@ -64,6 +68,8 @@ def _step(data, previous, index, folder, action, captures):
     item = {key: row[key] for key in ("i", "action", "step_ok", "frames", "simulation_tick")}
     if row.keys() & {"value", "value_omitted"}:
         item["value_omitted"] = True
+    if "memory_mb" in row:
+        item["memory_mb"] = row["memory_mb"]
     return item
 
 
@@ -116,6 +122,17 @@ def _os_diagnostic(code):
             return None
 
 
+def memory_note(job, code=None):
+    """What proves that the process ended at its memory limit, or an empty text."""
+    peak, limit = getattr(job, "worker_peak_bytes", None), getattr(job, "worker_limit_bytes", None)
+    # The allocation that was refused is not in the peak.
+    if type(peak) is int and type(limit) is int and peak >= limit // 16 * 15:
+        return f" Its memory was at the limit: {peak >> 20} of {limit >> 20} MB."
+    if os.name == "nt" and code is not None and (status := _os_diagnostic(code)) in OUT_OF_MEMORY:
+        return f" Windows gave it no more memory ({status})."
+    return ""
+
+
 def recover(area, actions, captures, job, exit_code, *, full, video, asset_error=None,
             timed_out=False, started=None, timeout=None):
     elapsed = time.monotonic() - started if started is not None else None
@@ -129,22 +146,29 @@ def recover(area, actions, captures, job, exit_code, *, full, video, asset_error
     if asset_error:
         if not last or not last["frames"]:
             raise ValueError(asset_error)
-        failure, stopped = "asset_authorization", "asset authorization failed"
+        failure, stopped, reason = "asset_authorization", "asset authorization failed", "asset_authorization"
         summary = "Studio access could not be confirmed. PNGs kept."
     elif timed_out:
-        failure, stopped = "timeout", "time cap"
-        summary = "The Play host deadline expired before a complete report arrived."
+        # Not the time cap of the game: play_test itself never answered.
+        failure, stopped, reason = "timeout", "host deadline", "real_time"
+        summary = "The host ended Play at its deadline, before a complete report arrived."
     elif exit_code not in (None, 0):
-        failure, stopped = "abnormal_exit", "abnormal exit"
+        failure, stopped, reason = "abnormal_exit", "abnormal exit", "process_died"
         summary = "Play exited abnormally without a complete report. Cause unknown."
     else:
         # A worker can return a bad frame while poll() still has no exit status.
-        failure, stopped = "missing_report", "incomplete report"
+        failure, stopped, reason = "missing_report", "incomplete report", "unknown"
         summary = "Missing or invalid Play report. Cause unknown."
+    if not asset_error and (note := memory_note(job, exit_code)):
+        if not timed_out:
+            stopped, reason, summary = "memory limit", "memory", "Play ended without a complete report."
+        summary += note
+    peak = getattr(job, "worker_peak_bytes", None)
+    memory = max([peak >> 20 if type(peak) is int else 0, *(entry.get("memory_mb", 0) for entry in entries)])
     report = {
         "ok": False, "partial": True, "crashed": failure == "abnormal_exit", "exit_code": exit_code,
         "failure_kind": failure,
-        "stopped": stopped, "timed_out": failure == "timeout", "last_step": last["i"] if last else None,
+        "stopped": stopped, "stop_reason": reason, "timed_out": failure == "timeout", "last_step": last["i"] if last else None,
         "summary": f"{summary} Only complete step records are shown. No actions retried.",
         "log_incomplete": True, "journal": {**journal, "steps_recovered": len(entries)}, "steps": entries,
         "visual": {"directory": str(area.run), "png_pattern": "frame-%03d.png",
@@ -160,6 +184,8 @@ def recover(area, actions, captures, job, exit_code, *, full, video, asset_error
         report["worker_fallback"] = reason
     if type(peak := getattr(job, "worker_peak_bytes", None)) is int and peak > 0:
         report["worker_peak_bytes"] = peak
+    if memory:
+        report["memory_mb"] = memory
     if exit_code is not None:
         report["exit_code_hex"] = f"0x{exit_code & 0xffffffff:08X}"
         if failure == "abnormal_exit" and (diagnostic := _os_diagnostic(exit_code)):

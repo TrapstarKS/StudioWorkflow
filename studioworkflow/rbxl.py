@@ -216,8 +216,7 @@ def rbxl_query(request: dict, *, keep_open=None) -> dict:
         details = {key: result[key] for key in ("output", "output_chars", "next_offset") if key in result}
         if not result.get("output"):
             details = {}
-        if isinstance(result.get("stopped"), dict):
-            details["stopped"] = result["stopped"]
+        details.update({key: result[key] for key in ("stopped", "missing") if result.get(key)})
         if details:
             error.details = details
         raise error

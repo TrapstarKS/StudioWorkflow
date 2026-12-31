@@ -605,7 +605,10 @@ impl Problems {
             .collect();
         let mut result = json!({ "errors": self.errors, "warnings": self.warnings, "distinct": distinct, "groups": list });
         if distinct > self.limit {
-            result["more"] = json!(distinct - self.limit);
+            let more = distinct - self.limit;
+            result["more"] = json!(more);
+            let how = if self.limit < 500 { format!(". Run again with a higher limit: it was {}, and goes up to 500", self.limit) } else { String::new() };
+            result["note"] = json!(format!("{more} more distinct messages are not listed{how}"));
         }
         if self.ungrouped() != 0 {
             result["distinct_is_lower_bound"] = json!(true);
@@ -662,6 +665,7 @@ mod log_tests {
         assert_eq!(report["groups"].as_array().unwrap().len(), 1);
         assert_eq!(report["groups"][0]["message"], "late");
         assert_eq!(report["more"], 3);
+        assert_eq!(report["note"], "3 more distinct messages are not listed. Run again with a higher limit: it was 1, and goes up to 500");
         assert_eq!(problems.distinct_errors(), 2);
         assert_eq!(problems.ungrouped(), 0);
         assert!(report.get("distinct_is_lower_bound").is_none());

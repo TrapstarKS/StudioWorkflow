@@ -154,12 +154,12 @@ def _valid_failure(asset_id, reason):
             and (reason in ACCESS_REASONS or FAILURE_REASON.fullmatch(reason) is not None))
 
 
-def _validate_rows(rows, truncated):
+def _validate_rows(rows, truncated, *, tries=False):
     if not isinstance(rows, list) or len(rows) > MAX_ASSETS or type(truncated) is not bool:
         raise ValueError("Invalid asset failure list")
     for row in rows:
-        if (not isinstance(row, dict) or row.keys() != _FAILURE_KEYS
-                or not _valid_failure(row["id"], row["reason"])):
+        if (not isinstance(row, dict) or row.keys() - ({"tries"} if tries else set()) != _FAILURE_KEYS
+                or not _valid_failure(row["id"], row["reason"]) or not positive_id(row.get("tries", 1))):
             raise ValueError("Invalid asset failure entry")
 
 
@@ -749,7 +749,7 @@ def selection(root, options):
 
 
 def collect(result, job, *, captures=None):
-    """Remove private rows before a full, short or paged report can escape."""
+    """Remove private rows before a full, short or paged report can escape. Returns them for the picture summary."""
     fields = {"asset_failures", "asset_failures_truncated", "asset_scope", "asset_failures_reset", "asset_report",
               "asset_access", "asset_auth", "asset_failure_run", "asset_retry_count", "asset_failure_count"}
     if isinstance(result.get("runs"), list) and any(
@@ -761,13 +761,14 @@ def collect(result, job, *, captures=None):
     report = result.get("asset_report", {})
     details = report.pop("additional_failures", []) if isinstance(report, dict) else []
     if not details and not result.keys() & {"asset_failures", "asset_failures_truncated"}:
-        return
+        return []
     if not result.keys() & {"asset_failures", "asset_failures_truncated"}:
         rows, truncated = [], False
     else:
         rows = result.pop("asset_failures", None)
         truncated = result.pop("asset_failures_truncated", None)
-    _validate_rows(rows, truncated)
+    _validate_rows(rows, truncated, tries=True)
+    failed, rows = rows, [{"id": row["id"], "reason": row["reason"]} for row in rows]
     result.update(asset_failure_count=len(rows), asset_retry_count=sum(_retry_decisions(rows).values()),
                   asset_failures_truncated=truncated)
     if rows or details:
@@ -776,7 +777,7 @@ def collect(result, job, *, captures=None):
             root = captures.root
         if root is not None:
             run = "run-" + os.urandom(12).hex()
-            private = []
+            private = [row for row in failed if "tries" in row]
             if details:
                 for group in (report.get("failed", []), details):
                     for detail in group:
@@ -784,3 +785,4 @@ def collect(result, job, *, captures=None):
                         private.append({k: detail[k] for k in ("id", "reason", "related_id", "where") if k in detail})
             _save(root, run, rows, truncated, job, private)
             result["asset_failure_run"] = run
+    return failed

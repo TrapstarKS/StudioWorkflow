@@ -20,6 +20,18 @@ BLOCK = 64 * 1024
 CLEANUP_SECONDS = 2
 
 
+class HostDeadline(subprocess.TimeoutExpired):
+    """The text of TimeoutExpired reads like a command that failed."""
+
+    def __init__(self, seconds, note=""):
+        super().__init__("play_test", seconds)
+        self.note = note
+
+    def __str__(self):
+        return (f"The host ended Play at its deadline of {self.timeout:.0f} s of real time, before a report arrived."
+                f"{self.note} Ask for less in one run or raise real_seconds.")
+
+
 class MissingReport(RuntimeError):
     def __init__(self, message, exit_code):
         super().__init__(message)
@@ -81,6 +93,7 @@ def _windows_job(process, *, memory_limit=None, report_to=None):
                     query = kernel.QueryInformationJobObject
                     if query(handle, 9, c.byref(config), c.sizeof(config), None) and config.memory[3]:
                         report_to.worker_peak_bytes = config.memory[3]
+                        report_to.worker_limit_bytes = memory_limit
         finally:
             kernel.CloseHandle(handle)
 

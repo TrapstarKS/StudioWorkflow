@@ -17,6 +17,9 @@ struct Record<'a> {
     step_ok: bool,
     frames: usize,
     simulation_tick: u64,
+    // Held after this step. The step before it has what a picture started with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_mb: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,7 +65,8 @@ impl Journal {
         }
         let record = Record {
             schema: 1, run: &self.run, partial: true, i, action, step_ok,
-            frames, simulation_tick: tick, value, value_omitted: None,
+            frames, simulation_tick: tick, memory_mb: Some(crate::play_serve::held_mb()[0]).filter(|&mb| mb > 0),
+            value, value_omitted: None,
         };
         let Some(len) = encode(&mut self.buffer, record) else { return };
         if file.write_all(&self.buffer[..len]).and_then(|_| file.flush()).is_ok() {
@@ -86,7 +90,7 @@ mod tests {
         for (value, omitted) in [(json!("a\nb"), false), (json!("x".repeat(MAX_LINE)), true)] {
             let len = encode(&mut bytes, Record {
                 schema:1, run:"run-xxxxxxxx", partial:true, i:1, action:"run", step_ok:true,
-                frames:0, simulation_tick:30, value:Some(&value), value_omitted:None,
+                frames:0, simulation_tick:30, memory_mb:Some(512), value:Some(&value), value_omitted:None,
             }).unwrap();
             assert_eq!(bytes[len-1], b'\n');
             assert!(!bytes[..len-1].contains(&b'\n'));
