@@ -17,13 +17,13 @@ An open Studio no longer stops `connect`. Edits, saves and waits say what really
 
 ## Scripts and saves
 
-- `wait_synced` takes up to 10,000 paths, keeps one inventory revision and always answers `place_in_sync`. While scripts still arrive, `status`, `changes` and `verify_sync` say `updating` instead of complete.
+- `wait_synced` takes up to 20,000 paths, keeps one inventory revision and always answers `place_in_sync`. While scripts still arrive, `status`, `changes` and `verify_sync` say `updating` instead of complete.
 - `studio action=resolve_save` settles a save without a receipt on both routes, also without an Open Cloud key. It never saves again.
 - `recover-observer` settles a damaged observer record, such as one full of zeros after a power cut, and only with every proof.
 
 ## Place files and Play
 
-- `rbxl_query` `run` can use up to 1,024 MB with `memory_mb`. It names what stopped a script, in which phase, and every missing file at once.
+- `rbxl_query` `run` can use up to 1,024 MB with `memory`. It names what stopped a script, in which phase, and every missing file at once.
 - A Play report tells a stop by memory from one by time, and lists each failed asset once.
 
 ## Updating

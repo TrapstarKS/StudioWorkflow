@@ -6,7 +6,7 @@ See [what 1.8.7 changes](docs/release-1.8.7.md).
 
 - An open Studio no longer stops `connect`: it joins, uses the plugin, or waits and joins by itself.
 - Attributes reach the server one per frame, and `disconnect` waits for the last edits.
-- `wait_synced` takes up to 10,000 paths and never calls a list of scripts complete while it grows.
+- `wait_synced` takes up to 20,000 paths and never calls a list of scripts complete while it grows.
 - A save without a receipt is settled on both routes, and a damaged observer record can be recovered.
 - `rbxl_query` `run` can use more memory, and a stopped script or Play names the real reason.
 
