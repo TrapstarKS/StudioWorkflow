@@ -286,7 +286,7 @@ class ResolveTests(base.ObserverCase):
 
     def local_edit(self):
         file = self.ws.work_file("main", self.path)
-        file.write_text(self.after, encoding="utf-8")
+        file.write_text(self.after, encoding="utf-8", newline="")
         return bridge.digest(self.after)
 
     def queued(self):

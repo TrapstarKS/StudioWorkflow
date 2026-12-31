@@ -466,7 +466,7 @@ class Wait(LiveCase):
     def test_files_of_an_earlier_process_are_read_once_for_the_others(self):
         other = "ReplicatedStorage/Other.luau"
         self.open(self.record(), self.record("return 5\n", other))
-        self.enterContext(patch.object(bridge_files, "RACY_NS", 0))
+        self.enterContext(patch.object(bridge_files, "RACY_NS", -10 ** 9))  # the clock of Windows is coarser than its file times
         self.ws.archive_local_changes({})
         self.ws.inherited.extend([("main", self.path), ("main", other)])
         self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
