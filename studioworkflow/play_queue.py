@@ -181,6 +181,17 @@ def _blocked(path, policy, owners):
     return own is not None and own["started"] is None and own["project"] == policy["project"]
 
 
+def _reason(policy, owners):
+    if policy["paused"]:
+        return "paused"
+    if len(owners) >= policy["limit"]:
+        return f"computer limit of {policy['limit']}"
+    limits = [item["max_project_plays"] for item in owners if item["project"] == policy["project"]]
+    if len(limits) >= (limit := min([policy["max_project_plays"], *limits])):
+        return f"project limit of {limit}"
+    return "earlier requests"
+
+
 def _admission(folder, policy, name):
     owners, waiting = _live(folder)
     ahead = waiting if name is None else _ahead(waiting, name, policy["project"])
@@ -204,6 +215,7 @@ def reserve(job):
     wake = getattr(job, "_io_ready", None)
     ticket = None
     published_limit = None
+    reason = None
     owners = ()
     previous = {} if wait else None
     with ExitStack() as held:
@@ -235,9 +247,11 @@ def reserve(job):
                 now = time.monotonic()
                 if wait and now >= deadline:
                     raise TimeoutError("Play queue wait expired. Check play-control --action status.")
+                if not admitted:
+                    reason = _reason(policy, owners)
                 if not admitted and not wait:
-                    reason = "paused" if policy["paused"] else "busy"
-                    raise TimeoutError(f"Play queue is {reason}. Check play-control --action status or use queue_wait.")
+                    state = "paused" if policy["paused"] else f"busy ({reason})"
+                    raise TimeoutError(f"Play queue is {state}. Check play-control --action status or use queue_wait.")
                 if ticket is None:
                     ticket = held.enter_context(path.open("x+b"))
                     lock_file(ticket, blocking=False)
@@ -251,14 +265,15 @@ def reserve(job):
                 if admitted:
                     if wait:
                         job._queue_scan = None
-                    job.queue_status = {"queue_ms": queue_ms}
+                    job.queue_status = {"queue_ms": queue_ms, **({"reason": reason} if reason else {})}
                     job.raise_if_cancelled()
                     if policy["remaining"] is not None:
                         play_budget.consume(job.workspace, task, project_id=policy["project"])
                     break
                 if scanned:
                     job._queue_scan = (path, now)
-                job.queue_status = {"queue_ms": queue_ms, "position": position, "paused": policy["paused"]}
+                job.queue_status = {"queue_ms": queue_ms, "position": position, "paused": policy["paused"],
+                                    "reason": reason}
             pause = min(delay, max(0, deadline - time.monotonic()))
             if wake is None:
                 time.sleep(pause)
