@@ -982,6 +982,25 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                (place or "", int(paused), reason, time.time()))
         return {"scope": place, "outbound_paused": paused, "reason": reason}
 
+    def resume_outbound(self, place: str | None = None, reason: str = "", send: bool = False):
+        """Ends a pause. Saved files that would leave with it are named first: without `send` the pause stays."""
+        waiting = []
+        for name in ([place] if place is not None else self.config["places"]) if self.config.get("auto_sync") and not send else ():
+            with self.connect() as connection:
+                paused = {row["scope"] for row in connection.execute(
+                    "SELECT scope FROM outbound_control WHERE scope IN ('',?) AND paused=1", (name,))}
+                held = {row["path"] for row in connection.execute("SELECT path FROM leases WHERE place=?", (name,))}
+            if paused == {place or ""}:  # else no pause ends here, or another one goes on
+                waiting += [f"{name}/{change['path']}" for change in self.differing_files(name)[1]
+                            if change["state"] == "modified" and change["local_hash"] and change["studio_changed"] is not True
+                            and "line_endings_only" not in change and change["path"] not in held]
+        if waiting:
+            more = f" and {len(waiting) - 5} more" if len(waiting) > 5 else ""
+            raise ValueError(f"The pause stays: {len(waiting)} saved file(s) would be sent as it ends ({', '.join(waiting[:5])}{more}). "
+                             "Once the user releases them, repeat with confirm=true (--send in the CLI). A file on hold "
+                             "(hold action=checkout) stays here.")
+        return self.set_outbound_paused(False, reason, place)
+
     def invalidate_sessions(self, place: str | None = None, reason: str = "Fresh snapshot required"):
         """Call set_outbound_paused(True) first. The next /snapshot/start, batch and finish build a
         new inventory while delivery stays paused. Source files are not touched. Operations already
@@ -4091,7 +4110,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         base, whose edits would not be sent, is listed."""
         inventory, changes = self.differing_files(place)
         listed = [change for change in changes if "line_endings_only" not in change or change["state"] == "unbased"]
-        return {"status": self.status(place), "inventory": inventory, "changes": listed,
+        with self.connect() as connection:
+            paused = self.outbound_pause(connection, place)["paused"]
+        return {"status": self.status(place), "inventory": inventory, "changes": listed, "outbound_paused": paused,
                 "line_endings_only": sum("line_endings_only" in change for change in changes)}
 
     @batch_paths
@@ -4263,6 +4284,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                       "in Studio after checking their references. Ordinal paths cannot receive edits."})
         return {
             "place": place, "state": status.get("state"), "inventory": inventory,
+            **({"outbound_paused": True} if status.get("outbound_paused") else {}),
             "in_sync": (inventory["state"] == "current" and not differing and not local_only and not missing_local
                         and not unsent and not pending),
             "scripts": len(rows), "matching": matching, "spent_ms": {"proof": round((time.monotonic() - began) * 1000)},
@@ -4279,6 +4301,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                              "contain live dependencies as well as possible backups.",
             "note": ("The list of scripts is still arriving: these counts are of the part received so far. "
                      if "updating" in inventory else "") +
+                    ("The sync is paused: nothing listed here leaves the files. " if status.get("outbound_paused") else "") +
                     "Compared with the last observed place source; differing files that are waiting or pending are "
                     "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
                     "sent until a rebase binds them, and local_only files are not in the place at all. "

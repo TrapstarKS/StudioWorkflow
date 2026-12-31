@@ -620,7 +620,7 @@ def is_number(value):
 
 INSTANCE_WRITES = ("set_properties", "create_instance", "undo")
 # The rest that changes something without a confirm field. An ignored field could be the one that names the place.
-UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint")
+UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "checkpoint")
 
 
 def call_tool(target, name, arguments):
@@ -2160,6 +2160,8 @@ def tool_changes(game, a):
     result = {"inventory": inventory, **listed}
     if endings := reply.get("line_endings_only"):  # no change, and nothing to send
         result["line_endings_only"] = endings
+    if reply.get("outbound_paused"):
+        result["outbound_paused"] = True
     if inventory.get("state") != "current":
         result["note"] = inventory_note(inventory)
     return result
@@ -3062,6 +3064,8 @@ def tool_pause_sync(game, a):
     command = "pause-outbound" if a.get("paused", True) else "unpause-outbound"
     # Only a call without place means every place. A blank one is a place that got lost on the way.
     arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") is not None else [])
+    if command == "unpause-outbound" and flag(a, "confirm"):
+        arguments.append("--send")
     return game.cli(*arguments, *(["--reason", a["reason"]] if a.get("reason") else []))
 
 
@@ -6075,7 +6079,8 @@ TOOLS = {
                     "overwrite": {**B, "description": "export: replace an existing out file"},
                     **PLACE}),
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
-    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync.", {**PLACE, "paused": B, "reason": S}),
+    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync. Files saved meanwhile leave with "
+                   "confirm=true only.", {**PLACE, "paused": B, "reason": S, **CONFIRM}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
     "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Works "
                                 "with the place in the observer, open in Studio or closed: source says who answered "
