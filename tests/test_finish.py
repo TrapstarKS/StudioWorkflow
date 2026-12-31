@@ -565,10 +565,9 @@ class RealBridgeTests(live.LiveCase):
         def wait(**arguments):
             return mcp.call_tool(self.game, "wait_synced", {"place": "main", "paths": paths + paths[:3], "timeout": 0, **arguments})
 
+        self.ws.archive_local_changes({})  # a bridge lists the files as it starts
         self.ws.auto_sync()
-        until = time.monotonic() + 20
-        while (whole := wait())["place_in_sync"] is None and time.monotonic() < until:  # the bridge still lists the files
-            time.sleep(0.05)
+        whole = wait()
         self.assertEqual((whole["count"], whole["by_state"], whole["files"], whole["all_synced"], whole["place_in_sync"]),
                          (450, {"in_sync": 450}, [], True, True), whole)
         rows = wait(details=True)["files"]
