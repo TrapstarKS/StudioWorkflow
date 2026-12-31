@@ -434,7 +434,7 @@ mod observer {
     use kiu_net::live::{JoinStage, LiveEdit, LiveEvent, LiveSession, Mode};
     use kiu_net::replicator::{PropValue as P, RepOp};
     use serde_json::{Value, json};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -610,6 +610,63 @@ mod observer {
         let mut status = crate::Status::new(&root, "test", 20, false);
         let free = crate::studio_verdict(&health, "main", 20, || StudioLook::Free);
         assert_eq!(status.finish_if_studio_blocks(free), None);
+    }
+
+    #[test]
+    fn a_verdict_leaves_its_evidence_for_the_user() {
+        use kiu_net::guard::{OpenInStudio, SeenStudio};
+        let started = std::time::SystemTime::now() - Duration::from_secs(300);
+        let start_page = SeenStudio { pid: Some(7), started: Some(started), elsewhere: true, document: Some(0), named: Vec::new() };
+        let with_place = SeenStudio {
+            pid: Some(8), started: Some(started), document: Some(20),
+            named: vec![("own_log", OpenInStudio { places: HashSet::from([20]), ..Default::default() })], ..Default::default()
+        };
+        let unclear = SeenStudio { pid: Some(9), started: Some(started), ..Default::default() };
+        let look = |studios: &[&SeenStudio]| OpenInStudio {
+            places: studios.iter().flat_map(|studio| &studio.named).flat_map(|(_, ids)| ids.places.clone()).collect(),
+            unknown: studios.iter().filter(|studio| !studio.elsewhere).count(),
+            studios: studios.iter().map(|&studio| studio.clone()).collect(), ..Default::default()
+        };
+        let mut health = json!({"ok":true, "status":{"main":{
+            "place":"main", "place_id":20, "state":"ready", "heartbeat_age_seconds":14.0,
+            "plugin_version":"1.8.6", "protocol_version":3, "studio_process":{"pid":7, "started":1.0}
+        }}});
+        let check = |health: &Value, studios: &[&SeenStudio]| crate::checked(health, "main", 10, 20, || look(studios));
+
+        // The plugin still counts while its last sign is recent, and that sign is the whole reason.
+        let (found, told) = check(&health, &[&start_page]);
+        assert_eq!((found, &told["by"]), (StudioLook::Open, &json!("plugin")));
+        assert_eq!(told["plugin"], json!({"pid":7, "state":"ready", "version":"1.8.6", "heartbeat_age_seconds":14.0}));
+        assert!(told["studios"].is_null());
+        // Once that sign is old, a Studio on its start page does not hold the place.
+        health["status"]["main"]["state"] = json!("offline");
+        let (found, told) = check(&health, &[&start_page]);
+        assert_eq!((found, &told["by"]), (StudioLook::Free, &json!("processes")));
+        assert_eq!(told["studios"][0]["matched"], "nothing");
+        // Of two Studios only the one with the place is the reason, and a doubt names its Studio.
+        let (found, told) = check(&health, &[&start_page, &with_place]);
+        assert_eq!(found, StudioLook::Open);
+        let reason = &told["studios"][1];
+        assert_eq!((&reason["pid"], &reason["matched"], &reason["from"], &reason["showing"]),
+                   (&json!(8), &json!("place"), &json!("own_log"), &json!("place")));
+        assert!((300..310).contains(&reason["age_seconds"].as_u64().unwrap()));
+        let (found, told) = check(&health, &[&start_page, &unclear]);
+        assert_eq!((found, &told["studios"][1]["matched"]), (StudioLook::Unknown, &json!("unknown")));
+
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-evidence-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Free);
+        *checks.seen.lock().unwrap() = told.clone();
+        status.studio_check(&checks, StudioLook::Unknown);
+        assert_eq!(status.finish_if_studio_blocks(StudioLook::Unknown), Some(5));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&status.file).unwrap()).unwrap();
+        assert_eq!(saved["studio_check"], told);
+        // An answer that never came is not explained by the one before it.
+        status.studio_check(&checks, StudioLook::Open);
+        assert!(status.value["studio_check"]["studios"].is_null());
+        status.studio_check(&checks, StudioLook::Free);
+        assert!(status.value["studio_check"].is_null());
     }
 
     /// Answers each look in turn, starting with `spent` of the wait already used.

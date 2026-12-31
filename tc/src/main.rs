@@ -210,6 +210,20 @@ impl Status {
         }
     }
 
+    /// Record what the last look at the open Studios rests on. A free place needs no explanation.
+    fn studio_check(&mut self, checks: &StudioChecks, found: StudioLook) {
+        let mut check = checks.seen.lock().unwrap().clone();
+        if found == StudioLook::Free {
+            check = Value::Null;
+        } else if check["verdict"] != verdict_name(found) {
+            check = json!({"verdict": verdict_name(found), "at": now()});
+            if found == StudioLook::Unknown {
+                check["by"] = json!("timeout");
+            }
+        }
+        self.set("studio_check", check);
+    }
+
     fn finish_if_studio_blocks(&mut self, verdict: StudioLook) -> Option<i32> {
         match verdict {
             StudioLook::Free => None,
@@ -390,6 +404,8 @@ struct Query {
 struct StudioChecks {
     requests: mpsc::SyncSender<Query>,
     doubt: Arc<Mutex<Doubt>>,
+    /// What the last finished look saw, from `checked`.
+    seen: Arc<Mutex<Value>>,
     stop: PathBuf,
     guarded: bool,
 }
@@ -410,7 +426,7 @@ impl StudioChecks {
                 }
             }
         });
-        Self { requests, stop, doubt: Arc::default(), guarded: true }
+        Self { requests, stop, doubt: Arc::default(), seen: Arc::default(), guarded: true }
     }
 
     fn limit(&self, until: Instant) -> Instant {
@@ -483,6 +499,7 @@ impl StudioChecks {
 fn settle(checks: &StudioChecks, status: &mut Status) -> StudioLook {
     loop {
         let found = checks.look();
+        status.studio_check(checks, found);
         let waiting = status.value["last_error"] == UNIDENTIFIED;
         if found != StudioLook::Unknown {
             if waiting {
@@ -1253,6 +1270,35 @@ fn studio_verdict(health: &Value, alias: &str, place: u64, lookup: impl FnOnce()
     found
 }
 
+fn verdict_name(found: StudioLook) -> &'static str {
+    match found {
+        StudioLook::Free => "free",
+        StudioLook::Open => "open",
+        StudioLook::Unknown => "unknown",
+    }
+}
+
+/// The verdict on the open Studios and what it rests on, without a title, a path or the ID of another place.
+fn checked(health: &Value, alias: &str, universe: u64, place: u64,
+           look: impl FnOnce() -> kiu_net::guard::OpenInStudio) -> (StudioLook, Value) {
+    let mut open = None;
+    let found = place_in_studio(health, alias, universe, place, || open.insert(look()).clone());
+    let mut check = json!({"verdict": verdict_name(found), "at": now(), "by": if open.is_some() { "processes" } else { "plugin" }});
+    let row = &health["status"][alias];
+    if row["plugin_version"].is_string() && row["observer_version"].is_null() && row["heartbeat_age_seconds"].is_number() {
+        check["plugin"] = json!({"pid": row["studio_process"]["pid"], "state": row["state"], "version": row["plugin_version"],
+                                 "heartbeat_age_seconds": row["heartbeat_age_seconds"]});
+    }
+    if let Some(open) = open {
+        let studio = |seen: kiu_net::guard::Evidence| {
+            let age = seen.started.and_then(|at| SystemTime::now().duration_since(at).ok()).map(|age| age.as_secs());
+            json!({"pid": seen.pid, "age_seconds": age, "matched": seen.matched, "from": seen.from, "showing": seen.showing})
+        };
+        check["studios"] = kiu_net::guard::evidence(universe, place, &open).into_iter().map(studio).collect();
+    }
+    (found, check)
+}
+
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
     status.set("session", json!(bridge.session()));
     status.set("epoch", json!(bridge.epoch()));
@@ -1302,9 +1348,14 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
     let drafts = workspace.state.join("tc-drafts").join(workspace.place_id.to_string());
     let mut retry = 0u32;
     let (health, alias, place) = (observer.bridge.health(), options.alias.clone(), workspace.place_id);
+    let seen = Arc::<Mutex<Value>>::default();
+    let last = seen.clone();
     let mut checks = StudioChecks::new(stop.clone(), move || {
-        place_in_studio(&health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio)
+        let (found, check) = checked(&health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio);
+        *last.lock().unwrap() = check;
+        found
     });
+    checks.seen = seen;
     checks.guarded = !options.take_over;
     let mut saves = save::Saves::default();
 
@@ -1341,9 +1392,13 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 observer.bridge.release();
                 break 0;
             }
-            Ended::StudioOpen => return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN),
+            Ended::StudioOpen => {
+                status.studio_check(&checks, StudioLook::Open);
+                return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN);
+            }
             Ended::StudioUnknown => {
                 observer.bridge.release();
+                status.studio_check(&checks, StudioLook::Unknown);
                 status.set("last_error", json!(UNIDENTIFIED));
                 status.write(true);
                 checks.pause(STUDIO_LOOK);
