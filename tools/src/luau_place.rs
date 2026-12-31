@@ -1701,7 +1701,8 @@ mod tests {
             ("local t = {} for _ = 1, 40 do t = {t, t} end return t", "output", "write"),
             ("local ok, problem = pcall(function() while true do end end) error(problem)", "time", "run"),
         ] {
-            let answer = ask("map.rbxl", json!({"code": code, "timeout": 5}));
+            // a slow computer needs more than 5 s to reach the other limits
+            let answer = ask("map.rbxl", json!({"code": code, "timeout": if reason == "time" { 5 } else { 50 }}));
             let stopped = &answer["stopped"];
             assert_eq!((&stopped["reason"], &stopped["phase"]), (&json!(reason), &json!(phase)), "{code}: {answer}");
             assert!(stopped["seconds"][phase].is_number() && stopped["limit_mb"] == 256, "{answer}");
