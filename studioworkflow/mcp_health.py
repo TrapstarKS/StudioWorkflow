@@ -152,6 +152,91 @@ def release_warnings(game, health):
     return warnings
 
 
+MIXED_SECONDS = 5
+_MATCHED = {}  # workspace root -> when its bridge last answered with the code of this process
+
+
+def mixed(game):
+    """(code, what differs, the way out) when a write would cross two versions of StudioWorkflow, or None. A bridge that
+    gives no answer here is left to the write itself, which waits for it or queues."""
+    from . import installation
+    disk = fingerprint()
+    if disk and LOADED and disk != LOADED:
+        return ("server_outdated", f"This MCP server still runs StudioWorkflow {__version__} and the files of that copy were "
+                f"replaced (now {installed_version() or 'unknown'})", "Restart this session's MCP connector, then call status.")
+    if time.monotonic() - _MATCHED.get(game.root, float("-inf")) < MIXED_SECONDS:
+        return None
+    health, _ = installation.probe_bridge(game, 2, connect_timeout=0.3, include_status=False)
+    if health is None:
+        older = older_server(game)
+        return ("server_older", *older) if older else None
+    code = health.get("code") if isinstance(health.get("code"), dict) else {}
+    if LOADED and code.get("fingerprint") == LOADED:
+        _MATCHED[game.root] = time.monotonic()
+        return None
+    there = code.get("version")
+    differs = f"The sync bridge of this game runs StudioWorkflow {there or 'of an unknown version'} and this MCP server is {__version__}"
+    if _newer(there):
+        return "server_older", differs, _use(code["python"]) if code.get("python") else "Use the newer copy in this session."
+    same = " with other code" if there == __version__ else ""
+    return "bridge_differs", differs + same, f"When authorized and outside Play call {_update(game)}. Then repeat this call."
+
+
+def _tool_part(name, row):
+    from . import binaries, prebuilt
+    digest, target = row.get("sha256"), prebuilt.host_target()
+    version = max((version for (version, platform), release in prebuilt.RELEASES.items() if digest and platform == target
+                   and (release.files or {}).get(binaries.file_name(name)) == digest), key=_release, default=None)
+    state = ("missing" if row.get("reason") == "missing" else "differs" if row.get("stale")
+             else "same" if row.get("available") and row.get("stale") is False else "unknown")
+    return {"version": version, "source": row.get("source"), "sha": (digest or "")[:12] or None, "state": state,
+            **({"reason": row["reason"]} if state in ("differs", "unknown") and row.get("reason") else {})}
+
+
+def parts(game, health, places, tools=None):
+    """What runs here and what is selected to run: version, source, short hash, whether it is the version of this copy, and
+    the writes that a difference stops. A part that does not tell is unknown, never the same."""
+    from . import binaries, installation
+    from .bridge import _observer_record, _observer_version
+    disk = fingerprint()
+    client = "same" if disk and disk == LOADED else "differs" if disk and LOADED else "unknown"
+    checkout = (PACKAGE_ROOT.parent / ".git").exists()
+    found = [{"part": "package", "version": __version__, "source": "checkout" if checkout else "wheel", "sha": LOADED,
+              "state": client, **({"stops": "edits and saves of this process"} if client != "same" else {})}]
+    code = (health or {}).get("code") or {}
+    state = "not_running" if health is None else "same" if LOADED and code.get("fingerprint") == LOADED else "differs"
+    here = code.get("module_directory") == str(PACKAGE_ROOT.parent)
+    found.append({"part": "bridge", "version": code.get("version"), "sha": code.get("fingerprint"), "state": state,
+                  **({"source": "this copy" if here else "another copy"} if health else {}),
+                  **({"stops": "edits and saves of an MCP server with other code"} if state == "differs" else {})})
+    try:
+        plugin = installation.plugin_state(game.root)
+        state = "missing" if not plugin["installed"] else "same" if plugin["current"] else "differs"
+        found.append({"part": "plugin", "version": plugin.get("version"), "source": "installed file", "state": state})
+    except (OSError, ValueError, KeyError, TypeError):
+        found.append({"part": "plugin", "version": None, "source": "installed file", "state": "unknown"})
+    status = (health or {}).get("status") or {}
+    for place in places:
+        row = status.get(place) if isinstance(status.get(place), dict) else {}
+        if version := row.get("plugin_version"):
+            found.append({"part": "plugin", "place": place, "version": version, "source": "open in Studio",
+                          "state": "same" if version == __version__ else "differs",
+                          **({"stops": "edits through Studio"} if row.get("restart_required") else {})})
+        try:
+            record = (_observer_record(game.state, place, game.config["places"][place]["place_id"]) or (0, 0, {}))[2]
+        except (AttributeError, OSError, ValueError, KeyError, RecursionError):
+            record = {}
+        if record.get("state") == "live":
+            version = record["version"] if _observer_version(record) else None
+            found.append({"part": "observer", "place": place, "version": version, "source": "running",
+                          "state": "same" if version == __version__ else "differs" if version else "unknown",
+                          **({"stops": "save"} if record.get("save_version") is not True else {})})
+    tools = tools or binaries.binary_status(game.root)
+    for name, row in (*tools.items(), ("rbx_query", binaries.query_status())):
+        found.append({"part": name, **_tool_part(name, row)})
+    return found
+
+
 def supervisor(state):
     try:
         path = state / "supervisor.heartbeat"

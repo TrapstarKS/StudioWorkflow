@@ -219,6 +219,8 @@ def doctor(root):
         else:
             check("studio", ready, "Open a configured place in Edit mode and accept the plugin's localhost/script permissions; ready means an inventory is complete",
                   studio_fix(root, places))
+    from .mcp_health import parts
+    result["parts"] = parts(target, health if problem is None else None, config["places"])
     result["latency"] = {"health_round_trip_ms": round_trip,
                          "heartbeat_age_seconds": {name: item.get("heartbeat_age_seconds")
                                                    for name, item in places.items()}}

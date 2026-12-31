@@ -111,6 +111,84 @@ class ServerVersionTests(unittest.TestCase):
         self.assertIn("outside Play", warning)
         self.assertNotIn("warnings", self.health(HERE))
 
+    def write(self, health, name="apply", **arguments):
+        """The refusal of a write while the bridge of the game answers this, or None when it went on."""
+        ran = mock.Mock(return_value={"state": "applied"})
+        mcp_health._MATCHED.clear()
+        with (mock.patch.object(installation, "probe_bridge", return_value=(health, None)) as self.probe,
+              mock.patch.dict(mcp.TOOLS, {name: (ran, *mcp.TOOLS[name][1:])})):
+            try:
+                mcp.call_tool(self.game, name, {"place": "main", **arguments})
+            except mcp.ToolError as error:
+                ran.assert_not_called()
+                self.assertIn("Nothing was sent", str(error))
+                return error.details["code"]
+        ran.assert_called_once()
+
+    def test_a_write_never_crosses_two_versions(self):
+        for code, refused in ((HERE, None), ({**HERE, "version": OLDER, "fingerprint": "old"}, "bridge_differs"),
+                              ({**HERE, "fingerprint": "patched"}, "bridge_differs"), ({}, "bridge_differs"), (None, "bridge_differs"),
+                              ({"version": NEWER, "fingerprint": "new", "python": "D:/new/python"}, "server_older")):
+            with self.subTest(code=code):
+                self.assertEqual(self.write({"ok": True, "code": code}), refused)
+        other = {"ok": True, "code": {"version": OLDER, "fingerprint": "old"}}
+        for name, arguments in (("change", {}), ("set_properties", {}), ("finish", {"save": True}), ("studio", {"action": "save"}),
+                                ("studio", {"action": "close"}), ("studio_call", {"tool": "execute_luau"}), ("live_luau", {}), ("undo", {})):
+            with self.subTest(name=name):
+                self.assertEqual(self.write(other, name, **arguments), "bridge_differs")
+        # What only reads, and what brings the versions together, goes on.
+        for name, arguments in (("explorer", {}), ("finish", {}), ("studio", {"action": "saved"}), ("undo", {"action": "history"}),
+                                ("studio_call", {"tool": "script_read"}), ("update", {}), ("connect", {})):
+            with self.subTest(name=name):
+                self.assertIsNone(self.write(other, name, **arguments))
+
+    def test_a_server_whose_files_were_replaced_writes_nothing(self):
+        with mock.patch.object(mcp_health, "LOADED", "old"):
+            self.assertEqual(self.write({"ok": True, "code": HERE}), "server_outdated")
+            self.probe.assert_not_called()
+            self.assertIsNone(self.write({"ok": True, "code": HERE}, "explorer"))
+
+    def test_without_an_answer_only_a_newer_copy_stops_a_write(self):
+        self.assertIsNone(self.write(None))
+        self.set_up_by(NEWER)
+        self.assertEqual(self.write(None), "server_older")
+
+    def test_each_project_is_checked_against_its_own_bridge(self):
+        other = self.root.parent / "second"
+        (other / ".studio-workflow").mkdir(parents=True)
+        (other / config.CONFIG_NAME).write_text((self.root / config.CONFIG_NAME).read_text(encoding="utf-8"), encoding="utf-8")
+        second = mcp.Game(other)
+        self.addCleanup(second.close)
+        answers = {self.game.root: {"ok": True, "code": HERE}, second.root: {"ok": True, "code": {"version": OLDER, "fingerprint": "old"}}}
+        with mock.patch.object(installation, "probe_bridge", side_effect=lambda game, *_, **__: (answers[game.root], None)) as probe:
+            mcp_health._MATCHED.clear()
+            for _ in range(2):
+                self.assertIsNone(mcp_health.mixed(self.game))  # the second time from memory
+                self.assertEqual(mcp_health.mixed(second)[0], "bridge_differs")
+            self.assertEqual(probe.call_count, 3)
+
+    def test_the_parts_are_listed_with_version_hash_and_what_a_difference_stops(self):
+        (self.game.state / "tc-main.json").write_text(json.dumps(
+            {"alias": "main", "place_id": 1, "state": "live", "pid": 42, "started": 1, "epoch": 1, "session": "tc2a1234-s1",
+             "lifetime_lock": True, "version": OLDER}), encoding="utf-8")
+        health = {"ok": True, "code": {"version": OLDER, "fingerprint": "old", "module_directory": "D:/private/old"},
+                  "status": {"main": {"plugin_version": OLDER, "restart_required": True}}}
+        tool = {"path": "D:/private/tool", "source": "cargo", "stale": True, "available": True, "sha256": "ab" * 32, "reason": "older_release"}
+        with (mock.patch("studioworkflow.binaries.binary_status", return_value={"play_test": tool}),
+              mock.patch("studioworkflow.binaries.query_status", return_value={**tool, "stale": None}),
+              mock.patch.object(installation, "plugin_state", return_value={"installed": True, "current": True, "version": __version__})):
+            found = {(row["part"], row["source"]): row for row in mcp_health.parts(self.game, health, ["main"])}
+            alone = {row["part"]: row for row in mcp_health.parts(self.game, None, [])}
+        self.assertEqual({key: (row["version"], row["state"], row.get("stops")) for key, row in found.items() if key[0] != "package"}, {
+            ("bridge", "another copy"): (OLDER, "differs", "edits and saves of an MCP server with other code"),
+            ("plugin", "installed file"): (__version__, "same", None), ("plugin", "open in Studio"): (OLDER, "differs", "edits through Studio"),
+            ("observer", "running"): (OLDER, "differs", "save"), ("play_test", "cargo"): (None, "differs", None),
+            ("rbx_query", "cargo"): (None, "unknown", None)})
+        self.assertEqual((found["play_test", "cargo"]["sha"], alone["package"]["state"], alone["package"]["sha"]),
+                         ("ab" * 6, "same", code_fingerprint()))
+        self.assertEqual(alone["bridge"]["state"], "not_running")
+        self.assertNotIn("private", json.dumps(list(found.values())))
+
     def test_the_same_number_with_other_code_leaves_the_choice_to_the_user(self):
         warning, = self.health({**HERE, "fingerprint": "other", "module_directory": "D:/patched"})["warnings"]
         self.assertIn("Same number, other code: ask the user which copy should stay", warning)

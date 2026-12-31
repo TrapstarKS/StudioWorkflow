@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, change, edit_owner, mcp, mcp_bridge, observer_save, studio, studio_lifecycle, syntax
+from studioworkflow import bridge, change, edit_owner, mcp, mcp_bridge, mcp_health, observer_save, studio, studio_lifecycle, syntax
 
 if __package__:
     from . import test_mcp_studio_session as sessions
@@ -126,6 +126,7 @@ class ObserverCase(unittest.TestCase):
         self.enterContext(patch.object(studio.packages, "call", side_effect=AssertionError))
         self.process = self.enterContext(patch.object(studio, "_observer_started", return_value=1.0))
         self.held = self.enterContext(patch.object(observer_save, "_held", return_value=True))
+        self.enterContext(patch.object(mcp_health, "mixed", return_value=None))  # these answers name no version
         self.health = self.enterContext(patch.object(observer_save.installation, "probe_bridge"))
         self.connection = self.enterContext(patch.object(observer_save.http.client, "HTTPConnection"))
         self.transport = self.connection.return_value
