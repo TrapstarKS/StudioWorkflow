@@ -88,7 +88,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(mcp.tool_studio(game, inspect)["script_edits"], "none")
         self.assertEqual(game.cli.call_args_list, [
             mock.call("studio-save", "--place", "demo"),
-            mock.call("studio-saved", "--place", "demo"),
+            mock.call("studio-saved", "--place", "demo", "--timeout", 40),
         ])
 
     def test_saved_content_example_pins_the_intended_version_and_local_source(self):
