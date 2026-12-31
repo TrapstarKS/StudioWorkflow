@@ -1679,7 +1679,9 @@ def connect_locked(game, a):
         stamp = observer_stamp(status_path)
         current = game.observer_status(place)
     owner = edit_owner.read(game, place, observer=current, for_connect=True)
-    if owner.source == edit_owner.PLUGIN and not owner.vacant:
+    # After a goodbye that Studio can be on its start page. The observer looks at it, and waits while it has the place.
+    settled = owner.vacant or owner.why == "studio_exit_unproven"
+    if owner.source == edit_owner.PLUGIN and not settled:
         if current["state"] in LIVE_STATES:
             raise edit_owner.refusal(owner, ToolError)
         started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
@@ -1709,8 +1711,6 @@ def connect_locked(game, a):
         return result
     with edit_owner.PROBE:
         lifecycle = studio_lifecycle.status(game, place)
-    # After a goodbye that Studio can be on its start page. The observer looks at it, and waits while it has the place.
-    settled = owner.vacant or owner.why == "studio_exit_unproven"
     if not settled or not join_can_settle(lifecycle):
         raise edit_owner.refusal(owner, ToolError, code="receipt_unconfirmed")
     began = time.monotonic()
