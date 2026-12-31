@@ -188,6 +188,8 @@ class Game:
         except FileNotFoundError:
             return {"state": "not-started"}
         except (OSError, ValueError, RecursionError) as error:
+            if edit_owner.bridge.observer_record_damaged(path):
+                raise edit_owner.refusal(kind=ToolError, code="observer_record_damaged") from error
             raise ToolError("Cannot read observer status. Check its state file and permissions before reconnecting.") from error
         if (not isinstance(status, dict) or status.get("state") not in LIVE_STATES + STOPPED_STATES
                 or status.get("alias", place) != place

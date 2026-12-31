@@ -80,6 +80,16 @@ class ResolveTests(base.ObserverCase):
         self.assertEqual(self.resolve()["state"], "nothing_to_resolve")
         self.reader.assert_called_once()
 
+    def test_a_damaged_observer_record_does_not_keep_the_receipt_open(self):
+        """recover-observer asks for the receipt first, so the receipt cannot ask for the record."""
+        (self.ws.state / "tc-main.json").write_bytes(bytes(670))
+        with patch.object(observer_save, "_held", return_value=True):  # the process that waits for that receipt runs
+            self.assertEqual(observer_save._settle_observer(self.ws, "main", studio._observer_started), "restart_required")
+        with patch.object(observer_save, "_held", return_value=False):
+            result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["observer"]), ("saved", 18, "not_running"))
+        self.assertFalse(self.waiting())
+
     def test_no_version_since_the_request_allows_a_new_save_without_the_content(self):
         del self.versions[18]  # Same scripts, but an instance edit may be what was never saved.
         result = self.resolve()

@@ -650,11 +650,14 @@ def asked_scripts(ws, place):
 
 def _settle_observer(ws, place, process_started):
     """The process that sent the save refuses another one until it is told."""
+    held = _held(ws.state / f"tc-{place}.observer.lock")
     try:
         found = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
     except FileNotFoundError:
         found = None
-    if not found or found[2]["state"] in _TERMINAL or not _held(ws.state / f"tc-{place}.observer.lock"):
+    except ValueError:  # A damaged record. Recovering it asks for this receipt first.
+        return "restart_required" if held else "not_running"
+    if not found or found[2]["state"] in _TERMINAL or not held:
         return "not_running"
     record = found[2]
     port = observer_port(record, ws.config["port"])

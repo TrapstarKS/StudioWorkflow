@@ -468,6 +468,18 @@ def _observer_record(state, alias, place_id):
     return path, raw, record
 
 
+def observer_record_damaged(path):
+    """Cut, empty or NUL bytes: a plain file that holds no JSON object. A field that is wrong is another problem."""
+    try:
+        if is_link(path) or not path.is_file() or path.stat().st_size > 1_048_576:
+            return False
+        return not isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+    except OSError:
+        return False
+    except (ValueError, RecursionError):
+        return True
+
+
 def _observer_pid_absent(pid):
     from .mcp import process_identity
     if sys.platform == "win32":
@@ -478,6 +490,12 @@ def _observer_pid_absent(pid):
         except studio._StudioUnsafe:
             return False
     return process_identity(pid) is None
+
+
+def _observer_gone(record):
+    """Nothing has its PID, or a process with another image or a later start got that number."""
+    from .mcp import process_matches
+    return _observer_pid_absent(record["pid"]) or not process_matches(record)
 
 
 def _observer_diagnostics(state, alias, place_id, session):
