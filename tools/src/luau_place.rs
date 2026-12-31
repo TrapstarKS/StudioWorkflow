@@ -1,7 +1,7 @@
 //! `run`: a read-only Luau script over a place file. The API that the script sees is in place_api.luau.
 use crate::tree::{Id, Tree};
 use mlua::chunk::Compiler;
-use mlua::{Error, LightUserData, Lua, LuaString, MultiValue, Table, Value, Vector, VmState};
+use mlua::{Error, ErrorContext, LightUserData, Lua, LuaString, MultiValue, Table, Value, Vector, VmState};
 use rbx_dom_weak::types::{Attributes, BrickColor, ContentType, PhysicalProperties, Variant, VariantType};
 use rbx_dom_weak::{Ustr, ustr};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
@@ -13,15 +13,21 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const API: &str = include_str!("place_api.luau");
 const EXIT: &str = "the script called process.exit";
-const MEMORY: usize = 256 * 1024 * 1024;
+const MB: usize = 1024 * 1024;
+const MEMORY: usize = 256;
+const MAX_MEMORY: usize = 1024;
+// A value as JSON lives outside the VM, so a higher `memory` does not raise this.
+const JSON: usize = 256 * MB;
 const SECONDS: u64 = 20;
 const MAX_SECONDS: usize = 50;
 const MAX_SCRIPT: u64 = 2 * 1024 * 1024;
+const MAX_FILES: usize = 64;
 const DEPTH: usize = 64;
 // Approximate heap cost per node, before strings.
 const JSON_VALUE: usize = 64;
@@ -32,10 +38,56 @@ const TICK: Duration = Duration::from_millis(20);
 
 pub struct Options {
     code: String,
+    // the file that the code came from, which its require("./x") starts at
+    path: Option<String>,
     args: Vec<String>,
+    files: Vec<Given>,
     limit: Duration,
+    memory: usize,
     offset: usize,
     max_chars: usize,
+}
+
+/// A text file that the caller named, for `require` and `fs.readFile`.
+struct Given {
+    path: String,
+    // what its errors are called: the name without the folder
+    name: String,
+    text: String,
+}
+
+const PLACE_FILES: [&str; 4] = [".rbxl", ".rbxm", ".rbxlx", ".rbxmx"];
+
+fn is_place_file(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    PLACE_FILES.iter().any(|end| path.ends_with(end))
+}
+
+/// `a/./b/../c.luau` as [a, c.luau]. By the text alone, like same_file.
+fn segments(path: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for part in path.replace('\\', "/").split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(if cfg!(windows) { part.to_lowercase() } else { part.to_owned() }),
+        }
+    }
+    parts
+}
+
+fn without_mark(text: String) -> String {
+    // Luau refuses the mark that Windows PowerShell writes at the start of a UTF-8 file
+    text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text)
+}
+
+fn open_script(path: &str) -> Result<String, String> {
+    let error = |e| format!("cannot open {path}: {e}");
+    let file = File::open(path).map_err(error)?;
+    let size = file.metadata().map_err(error)?.len();
+    read_script(path, file, size).map(without_mark)
 }
 
 fn read_script(path: &str, file: impl Read, size: u64) -> Result<String, String> {
@@ -59,30 +111,177 @@ impl Options {
             None => Ok(None),
             Some(value) => value.as_str().filter(|s| !s.is_empty()).map(Some).ok_or(format!("{key} must be a text")),
         };
-        let code = match (text("code")?, text("script")?) {
-            (Some(code), None) => code.to_owned(),
-            (None, Some(path)) => {
-                let error = |e| format!("cannot open {path}: {e}");
-                let file = File::open(path).map_err(error)?;
-                let size = file.metadata().map_err(error)?.len();
-                read_script(path, file, size)?
+        let list = |key: &str| -> Result<Vec<String>, String> {
+            match request.get(key) {
+                None => Ok(Vec::new()),
+                Some(list) => list.as_array().and_then(|list| list.iter().map(|v| v.as_str().map(str::to_owned)).collect())
+                    .ok_or(format!("{key} must be a list of texts")),
             }
+        };
+        let (code, path) = match (text("code")?, text("script")?) {
+            (Some(code), None) => (Ok(without_mark(code.to_owned())), None),
+            (None, Some(path)) => (open_script(path), Some(path.to_owned())),
             _ => return Err("run needs code (Luau text) or script (a .luau file), one of them".into()),
         };
-        let args = match request.get("args") {
-            None => Vec::new(),
-            Some(list) => list.as_array().and_then(|list| list.iter().map(|v| v.as_str().map(str::to_owned)).collect())
-                .ok_or("args must be a list of texts")?,
-        };
+        let (args, asked) = (list("args")?, list("files")?);
+        if asked.len() > MAX_FILES {
+            return Err(format!("files takes {MAX_FILES} at most, not {}", asked.len()));
+        }
+        // Name every file that cannot be read in one answer.
+        let (mut files, mut problems) = (Vec::<Given>::new(), Vec::new());
+        let code = code.unwrap_or_else(|problem| {
+            problems.push(problem);
+            String::new()
+        });
+        for path in asked {
+            let read = if is_place_file(&path) {
+                Err(format!("files takes text files, and {path} is a place or model: run reads one of those per call"))
+            } else {
+                open_script(&path)
+            };
+            match read {
+                Ok(text) => {
+                    let short = segments(&path).pop().unwrap_or_default();
+                    let same = files.iter().filter(|file| file.name.split('#').next() == Some(&short)).count();
+                    let name = if same == 0 { short } else { format!("{short}#{}", same + 1) };
+                    files.push(Given { path, name, text });
+                }
+                Err(problem) => problems.push(problem),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
         Ok(Self {
-            // Luau refuses the mark that Windows PowerShell writes at the start of a UTF-8 file
-            code: code.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(code),
+            code,
+            path,
             args,
+            files,
             limit: Duration::from_secs(crate::bounded(request, "timeout", SECONDS as usize, 1, MAX_SECONDS)? as u64),
+            memory: crate::bounded(request, "memory", MEMORY, MEMORY, MAX_MEMORY)? * MB,
             offset: crate::bounded(request, "offset", 0, 0, crate::MAX_OFFSET)?,
             max_chars: crate::bounded(request, "max_chars", crate::MAX_CHARS, 1, crate::MAX_CHARS)?,
         })
     }
+
+    /// The file in `files` that `asked` names: next to the file that asks, or else the only one that ends that way.
+    fn given(&self, asked: &str, from: Option<&str>, module: bool) -> mlua::Result<Option<usize>> {
+        let fits = |file: &[String], wanted: &[String], whole: bool| {
+            let ends = |file: &[String]| if whole { file == wanted } else { file.ends_with(wanted) };
+            let Some((last, folder)) = file.split_last() else { return false };
+            let stem = last.strip_suffix(".luau").or_else(|| last.strip_suffix(".lua"));
+            ends(file) || module && stem.is_some_and(|stem| {
+                ends(&[folder, &[stem.to_owned()]].concat()) || stem == "init" && ends(folder)
+            })
+        };
+        let files: Vec<_> = self.files.iter().map(|file| segments(&file.path)).collect();
+        if let Some(from) = from {
+            let beside = segments(&format!("{from}/../{asked}"));
+            if let Some(index) = files.iter().position(|file| fits(file, &beside, true)) {
+                return Ok(Some(index));
+            }
+        }
+        // "@pkg/x" is an alias of the caller's own tools
+        let plain = asked.strip_prefix('@').and_then(|rest| rest.split_once('/')).map_or(asked, |(_, rest)| rest);
+        let wanted = segments(plain);
+        let mut found = files.iter().enumerate().filter(|(_, file)| !wanted.is_empty() && fits(file, &wanted, false)).map(|(index, _)| index);
+        match (found.next(), found.next()) {
+            (Some(_), Some(_)) => Err(Error::runtime(format!("more than one of the files given ends with {asked}: use a longer path"))),
+            (index, _) => Ok(index),
+        }
+    }
+
+    fn source_of(&self, chunk: Option<&str>) -> Option<&str> {
+        match chunk? {
+            "script" => self.path.as_deref(),
+            name => self.files.iter().find(|file| file.name == name).map(|file| file.path.as_str()),
+        }
+    }
+
+    /// Everything that the script and its modules ask for by a literal name and `files` does not have.
+    fn absent(&self, asked: &str) -> Vec<String> {
+        static ASKS: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r#"(?s)--\[\[.*?\]\]|--[^\n]*|\b(require|readFile)\s*\(?\s*(?:"([^"\n]+)"|'([^'\n]+)')"#).unwrap()
+        });
+        let mut absent = vec![asked.to_owned()];
+        let texts = self.files.iter().map(|file| (file.text.as_str(), Some(file.path.as_str())));
+        for (text, from) in std::iter::once((self.code.as_str(), self.path.as_deref())).chain(texts) {
+            for found in ASKS.captures_iter(text) {
+                let (Some(call), Some(name)) = (found.get(1), found.get(2).or(found.get(3))) else { continue };
+                let (module, name) = (call.as_str() == "require", name.as_str());
+                if !(module && name.starts_with("@lune/")) && !is_place_file(name) && !absent.iter().any(|known| known == name)
+                    && matches!(self.given(name, from.filter(|_| module), module), Ok(None))
+                {
+                    absent.push(name.to_owned());
+                }
+            }
+        }
+        absent
+    }
+
+    fn missing(&self, asked: &str, module: bool, file: &str) -> String {
+        if !module && is_place_file(asked) {
+            return format!("run reads only {file}. Another place or model file needs a call of its own: {asked}");
+        }
+        let mut absent = self.absent(asked);
+        let more = absent.len().saturating_sub(20);
+        absent.truncate(20);
+        let what = if module { format!("no module {asked}") } else { format!("run reads only {file} and the texts in files, not {asked}") };
+        let rest = if absent.len() > 1 { format!(". All that is missing: {}", absent.join(", ")) } else { String::new() };
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        format!("{what}: name the file in files{rest}{more}")
+    }
+}
+
+/// Why `run` itself ended a script. Kept as a type, since a script can catch the error and raise it again.
+#[derive(Debug)]
+struct Stop {
+    reason: &'static str,
+    said: String,
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+        to.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for Stop {}
+
+fn stop(reason: &'static str, said: String) -> Error {
+    Error::external(Stop { reason, said })
+}
+
+const PHASES: [&str; 4] = ["open", "load", "run", "write"];
+const LOAD: usize = 1;
+const RUN: usize = 2;
+const WRITE: usize = 3;
+const IN_MODULE: &str = "in a module";
+
+struct Clock {
+    phase: Cell<usize>,
+    since: Cell<Instant>,
+    spent: Cell<[Duration; 4]>,
+}
+
+impl Clock {
+    fn enter(&self, phase: usize) -> usize {
+        let now = Instant::now();
+        let mut spent = self.spent.get();
+        spent[self.phase.get()] += now - self.since.replace(now);
+        self.spent.set(spent);
+        self.phase.replace(phase)
+    }
+}
+
+fn seconds(time: Duration) -> f64 {
+    (time.as_secs_f64() * 1000.0).round() / 1000.0
+}
+
+/// The `stopped` field of an answer: what ended the script, in which phase, and the time in each phase so far.
+pub fn stopped(reason: &str, phase: usize, spent: &[Duration]) -> serde_json::Value {
+    let times: Map<_, _> = PHASES.iter().zip(spent).map(|(name, time)| ((*name).to_owned(), json!(seconds(*time)))).collect();
+    json!({"reason": reason, "phase": PHASES[phase], "seconds": times})
 }
 
 // Keeps one page of what the script writes and counts the rest.
@@ -220,7 +419,7 @@ struct JsonBudget(usize);
 impl JsonBudget {
     fn charge(&mut self, bytes: usize) -> mlua::Result<()> {
         self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
-            Error::runtime(format!("the value takes more than {} MB as JSON: return less", MEMORY >> 20))
+            stop("output", format!("the value takes more than {} MB as JSON: return less", JSON / MB))
         })?;
         Ok(())
     }
@@ -723,7 +922,7 @@ impl<'a> Script<'a> {
         }
         budget.charge(JSON_VALUE)?;
         if Instant::now() > self.deadline {
-            return Err(Error::runtime("the script ran out of time while its value became JSON: return less"));
+            return Err(stop("time", "the script ran out of time while its value became JSON: return less".into()));
         }
         Ok(match value {
             Value::Nil => json!(null),
@@ -814,24 +1013,56 @@ fn from_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
     })
 }
 
-// One line, with the line of the script where it happened.
-fn message(error: &Error) -> String {
-    let (mut cause, mut trace) = (error, "");
-    while let Error::CallbackError { traceback, cause: inner } = cause {
-        trace = if trace.is_empty() { traceback } else { trace };
-        cause = inner;
+/// The error in one line, with the line of the script where it happened, the reason, and whether a module raised it.
+fn message(error: &Error, memory: usize) -> (String, &'static str, bool) {
+    let (mut cause, mut trace, mut module) = (error, "", false);
+    loop {
+        cause = match cause {
+            Error::CallbackError { traceback, cause } => {
+                trace = if trace.is_empty() { traceback } else { trace };
+                cause
+            }
+            Error::WithContext { context, cause } => {
+                module |= context == IN_MODULE;
+                cause
+            }
+            _ => break,
+        };
     }
+    let reason = match cause {
+        Error::MemoryError(_) => "memory",
+        other => other.downcast_ref::<Stop>().map_or("error", |stop| stop.reason),
+    };
     let full = match cause {
         Error::RuntimeError(text) | Error::SyntaxError { message: text, .. } => text.clone(),
-        Error::MemoryError(_) => format!("the script needs more than {} MB", MEMORY >> 20),
+        Error::MemoryError(_) => {
+            let higher = if memory < MAX_MEMORY * MB { format!(" (memory goes up to {MAX_MEMORY})") } else { String::new() };
+            format!("the script needs more than {} MB{higher}", memory / MB)
+        }
         other => other.to_string(),
     };
     let (text, rest) = full.split_once("\nstack traceback:").unwrap_or((&full, trace));
     if text.starts_with("script:") {
-        return text.to_owned();
+        return (text.to_owned(), reason, module);
     }
     let line = rest.lines().find_map(|line| line.trim().strip_prefix("script:")).and_then(|line| line.split(|c: char| !c.is_ascii_digit()).next());
-    line.filter(|line| !line.is_empty()).map_or_else(|| text.to_owned(), |line| format!("script:{line}: {text}"))
+    let said = line.filter(|line| !line.is_empty()).map_or_else(|| text.to_owned(), |line| format!("script:{line}: {text}"));
+    (said, reason, module)
+}
+
+/// A nil that is a global of the engine reads like a mistake in the script. Name the global.
+fn engine_only(said: &str, code: &str) -> Option<String> {
+    static NIL_GLOBAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^.:\w])(TweenInfo|Random|Ray|RaycastParams|OverlapParams|DateTime|Region3|Region3int16|Vector2int16|Vector3int16|Axes|Faces|PathWaypoint|SharedTable|script|shared|tick|delay|spawn|wait)\s*(?:[.:]\s*(\w+)|\()").unwrap()
+    });
+    let field = said.split_once("attempt to index nil with '").and_then(|(_, rest)| rest.split('\'').next());
+    if field.is_none() && !said.contains("attempt to call a nil value") {
+        return None;
+    }
+    let line = said.strip_prefix("script:")?.split(':').next()?.parse::<usize>().ok()?;
+    let line = code.lines().nth(line.checked_sub(1)?)?;
+    let name = NIL_GLOBAL.captures_iter(line).find(|found| found.get(2).map(|key| key.as_str()) == field)?.get(1)?.as_str();
+    (!code.contains(&format!("local {name}"))).then(|| format!("{said}. {name} exists only in the engine, not in run: check this with play_test"))
 }
 
 fn same_file(asked: &str, file: &str) -> bool {
@@ -843,8 +1074,9 @@ fn same_file(asked: &str, file: &str) -> bool {
     asked == file || full(asked).is_some_and(|asked| Some(asked) == full(file))
 }
 
-pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value {
+pub fn run(tree: &dyn Tree, options: &Options, file: &str, opened: Duration) -> serde_json::Value {
     let started = Instant::now();
+    let clock = Clock { phase: Cell::new(LOAD), since: Cell::new(started), spent: Cell::new([opened, Duration::ZERO, Duration::ZERO, Duration::ZERO]) };
     let script = Script {
         tree,
         is_place: matches!(file.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(), Some("rbxl" | "rbxlx")),
@@ -856,15 +1088,24 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
         deadline: started + options.limit,
     };
     let output = RefCell::new(Output { text: String::new(), total: 0, from: options.offset, to: options.offset.saturating_add(options.max_chars) });
-    let stopped = Cell::new(None);
+    let exited = Cell::new(None);
     let lua = Lua::new();
-    let limit = options.limit;
+    let (limit, memory) = (options.limit, options.memory);
+    let peak = Rc::new(Cell::new(0));
+    let seen = peak.clone();
     let interrupt = lua.set_interrupt_oneshot(move |lua| {
         if started.elapsed() > limit {
-            return Err(Error::runtime(format!("the script did not finish within {} s (timeout goes up to {MAX_SECONDS})", limit.as_secs())));
+            return Err(stop("time", format!("the script did not finish within {} s (timeout goes up to {MAX_SECONDS})", limit.as_secs())));
         }
-        if lua.used_memory() > MEMORY {
-            return Err(Error::MemoryError(String::new()));
+        let used = lua.used_memory();
+        seen.set(used.max(seen.get()));
+        // The heap also holds what the script already dropped. Only what it still uses can be too much, and the
+        // eighth that must come free keeps a script near its limit from collecting at every tick.
+        if used > memory {
+            lua.gc_collect()?;
+            if lua.used_memory() > memory / 8 * 7 {
+                return Err(Error::MemoryError(String::new()));
+            }
         }
         Ok(VmState::Continue)
     });
@@ -876,10 +1117,12 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
                 interrupt.arm();
             }
         });
-        let returned = execute(&lua, &script, options, file, &output, &stopped);
+        let returned = execute(&lua, &script, options, file, &output, &exited, &clock);
         drop(finished);
         returned
     });
+    peak.set(peak.get().max(lua.used_memory()));
+    drop(lua);
     let output = output.into_inner();
     let end = options.offset + output.text.chars().count();
     let more = end < output.total;
@@ -888,8 +1131,12 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
         "output_chars": output.total,
         "truncated": more,
         "instances": tree.len(),
-        "seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "seconds": seconds(started.elapsed()),
     });
+    let peak = peak.get();
+    if peak > options.memory / 2 {
+        result["peak_mb"] = json!(peak.div_ceil(MB));
+    }
     if more {
         result["next_offset"] = json!(end);
     }
@@ -912,23 +1159,32 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
         }
         // a pcall or a coroutine kept the exit from ending the script
         Ok(None) => {
-            if let Some(code) = stopped.get().filter(|code| *code != 0.0) {
+            if let Some(code) = exited.get().filter(|code| *code != 0.0) {
                 result["exit_code"] = json!(code as i64);
             }
         }
-        Err(error) => match (message(&error), stopped.get()) {
-            (said, Some(code)) if said.ends_with(EXIT) => {
+        Err(error) => match (message(&error, options.memory), exited.get()) {
+            ((said, ..), Some(code)) if said.ends_with(EXIT) => {
                 if code != 0.0 {
                     result["exit_code"] = json!(code as i64);
                 }
             }
-            (said, _) => result["error"] = json!(said),
+            ((said, reason, in_module), _) => {
+                let last = clock.enter(0);
+                result["error"] = json!(engine_only(&said, &options.code).unwrap_or(said));
+                result["stopped"] = stopped(reason, if in_module { LOAD } else { last }, &clock.spent.get()[..=last]);
+                result["stopped"]["peak_mb"] = json!(peak.div_ceil(MB));
+                result["stopped"]["limit_mb"] = json!(options.memory / MB);
+                result.as_object_mut().unwrap().remove("peak_mb");
+            }
         },
     }
     result
 }
 
-fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &RefCell<Output>, stopped: &Cell<Option<f64>>) -> mlua::Result<Option<serde_json::Value>> {
+fn execute(
+    lua: &Lua, script: &Script, options: &Options, file: &str, output: &RefCell<Output>, exited: &Cell<Option<f64>>, clock: &Clock,
+) -> mlua::Result<Option<serde_json::Value>> {
     lua.scope(|scope| {
         let native = lua.create_table()?;
         macro_rules! native {
@@ -1065,15 +1321,29 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         native!("isFile", |_, asked: String| Ok(same_file(&asked, file)));
         native!("fileSize", |_, ()| Ok(std::fs::metadata(file).map(|data| data.len() as f64).unwrap_or(0.0)));
         native!("stop", |_, code: Option<f64>| -> mlua::Result<()> {
-            stopped.set(Some(code.unwrap_or(0.0)));
+            exited.set(Some(code.unwrap_or(0.0)));
             Err(Error::runtime(EXIT))
         });
         native!("encode", |_, (value, pretty): (Value, bool)| {
-            let value = script.to_json(&value, 0, &mut JsonBudget(MEMORY))?;
+            let value = script.to_json(&value, 0, &mut JsonBudget(JSON))?;
             Ok(if pretty { serde_json::to_string_pretty(&value).map_err(Error::external)? } else { value.to_string() })
         });
         native!("decode", |lua, text: LuaString| {
             from_json(lua, &serde_json::from_slice(&text.as_bytes()).map_err(Error::external)?)
+        });
+        native!("given", |_, (asked, chunk, module): (String, Option<String>, bool)| {
+            options.given(&asked, options.source_of(chunk.as_deref()), module)
+        });
+        native!("missing", |_, (asked, module): (String, bool)| -> mlua::Result<()> {
+            Err(Error::runtime(options.missing(&asked, module, file)))
+        });
+        native!("text", |lua, index: usize| lua.create_string(&options.files[index].text));
+        native!("load", |lua, index: usize| {
+            let given = &options.files[index];
+            let before = clock.enter(LOAD);
+            let value = lua.load(given.text.as_str()).set_name(format!("={}", given.name)).call::<Value>(());
+            clock.enter(before);
+            value.map_err(|error| error.context(IN_MODULE))
         });
 
         // The API is not inlined, or the levels of its errors would name another line.
@@ -1090,8 +1360,11 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             globals.raw_set(name, Value::Nil)?;
         }
         lua.sandbox(true)?;
-        let results: MultiValue = lua.load(options.code.as_str()).set_name("=script").call(())?;
-        let mut budget = JsonBudget(MEMORY);
+        let chunk = lua.load(options.code.as_str()).set_name("=script").into_function()?;
+        clock.enter(RUN);
+        let results: MultiValue = chunk.call(())?;
+        clock.enter(WRITE);
+        let mut budget = JsonBudget(JSON);
         Ok(match results.len() {
             0 => None,
             1 => Some(script.to_json(&results[0], 0, &mut budget)?),
@@ -1144,7 +1417,7 @@ mod tests {
     }
 
     fn ask(file: &str, request: serde_json::Value) -> serde_json::Value {
-        run(&Dom::new(sample()), &Options::parse(&request).unwrap(), file)
+        run(&Dom::new(sample()), &Options::parse(&request).unwrap(), file, Duration::ZERO)
     }
 
     fn value(code: &str) -> serde_json::Value {
@@ -1207,7 +1480,7 @@ mod tests {
             return w:FindFirstDescendant("Portão"), w:FindFirstChildWhichIsA("BasePart", true),
                 w:Query{name="PORTÃO", class="BasePart"}, #place:Query{class="Object"}
         "#})).unwrap();
-        let result = run(&tree, &options, "map.rbxl");
+        let result = run(&tree, &options, "map.rbxl", Duration::ZERO);
         assert_eq!(result["returned"], json!(["Workspace.Near.Portão", "Workspace.Near.Portão",
             ["Workspace.Deep.Inside.Portão", "Workspace.Near.Portão"], tree.len()]), "{result}");
     }
@@ -1236,7 +1509,7 @@ mod tests {
                 p:HasTag("Gear"), p:HasTag("gear"), #place:Query{tag="Gear"}, p:Read("Unknown")
         "#})).unwrap();
         for tree in [&dom as &dyn Tree, &place] {
-            let result = run(tree, &options, "gear.rbxm");
+            let result = run(tree, &options, "gear.rbxm", Duration::ZERO);
             assert_eq!(tree.fault(), None);
             assert_eq!(result["returned"], json!(["rbxassetid://123", "rbxassetid://123", [1, 2, 3], false, 4, ["Gear"],
                 true, false, 1, null]), "{result}");
@@ -1375,7 +1648,7 @@ mod tests {
             ("require('@lune/fs').readDir('.')", "fs.readDir is not available"),
             ("require('@lune/process').exec('cmd')", "process.exec is not available"),
             ("require('@lune/net')", "not @lune/net"),
-            ("require('./helper')", "A script is one file"),
+            ("require('./helper')", "no module ./helper: name the file in files"),
             ("require('@lune/roblox').deserializePlace('text')", "opens only map.rbxl"),
         ] {
             assert!(problem(code).contains(said), "{code}: {}", problem(code));
@@ -1411,6 +1684,83 @@ mod tests {
         let failed = ask("map.rbxl", json!({"code": "print('before') error('no')"}));
         assert_eq!((&failed["output"], &failed["error"]), (&json!("before\n"), &json!("script:1: no")));
         assert!(problem("local = 1").starts_with("script:1:"));
+    }
+
+    #[test]
+    fn an_early_stop_names_the_reason_the_phase_and_the_memory() {
+        for (code, reason, phase) in [
+            ("while true do end", "time", "run"), ("error('no')", "error", "run"), ("local = 1", "error", "load"),
+            ("local all = {} while true do table.insert(all, string.rep('x', 1000) .. #all) end", "memory", "run"),
+            ("local t = {} for _ = 1, 40 do t = {t, t} end return t", "output", "write"),
+            ("local ok, problem = pcall(function() while true do end end) error(problem)", "time", "run"),
+        ] {
+            let answer = ask("map.rbxl", json!({"code": code, "timeout": 5}));
+            let stopped = &answer["stopped"];
+            assert_eq!((&stopped["reason"], &stopped["phase"]), (&json!(reason), &json!(phase)), "{code}: {answer}");
+            assert!(stopped["seconds"][phase].is_number() && stopped["limit_mb"] == 256, "{answer}");
+            assert_eq!(stopped["peak_mb"].as_u64().unwrap() > 256, reason == "memory", "{answer}");
+        }
+        let small = ask("map.rbxl", json!({"code": "return 1"}));
+        assert!(small.get("stopped").is_none() && small.get("peak_mb").is_none(), "{small}");
+    }
+
+    #[test]
+    fn the_memory_limit_counts_what_a_script_keeps_and_can_be_raised() {
+        let keep = |mb: usize, dropped: usize| format!("local all = {{}} for i = 1, {mb} do all[i] = string.rep('x', 2^20 - 100) .. i end \
+            for i = 1, {dropped} do local _ = string.rep('y', 2^20 - 100) .. i end return #all");
+        // 150 MB in use and 600 MB dropped: the heap passes the limit and the script does not
+        let answer = ask("map.rbxl", json!({"code": keep(150, 600), "timeout": 50}));
+        assert_eq!(answer["returned"], 150, "{answer}");
+        assert!(answer["peak_mb"].as_u64().unwrap() > 128, "{answer}");
+        let answer = ask("map.rbxl", json!({"code": keep(400, 0), "timeout": 50}));
+        assert!(answer["error"].as_str().unwrap().contains("more than 256 MB (memory goes up to 1024)"), "{answer}");
+        let answer = ask("map.rbxl", json!({"code": keep(400, 0), "timeout": 50, "memory": 1024}));
+        assert_eq!(answer["returned"], 400, "{answer}");
+    }
+
+    #[test]
+    fn a_script_uses_the_files_that_were_named_and_learns_all_that_are_missing() {
+        let folder = std::env::temp_dir().join(format!("luau_place_files_{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("lib/deep")).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let main = write("main.luau", "local lib = require('./lib') return lib.sum(2), lib == require('./lib'), \
+            require('@lune/serde').decode('json', require('@lune/fs').readFile('data.json')).n");
+        let files = json!([
+            write("lib/init.luau", "\u{feff}local add = require('./lib/deep/add') return { sum = function(n) return add(n, 1) end }"),
+            write("lib/deep/add.luau", "return function(a, b) return a + b end"), write("data.json", "{\"n\": 7}"),
+        ]);
+        let answer = ask("map.rbxl", json!({"script": main, "files": files}));
+        assert_eq!(answer["returned"], json!([3, true, 7]), "{answer}");
+
+        // one failure names every file that a later run would ask for
+        let code = "-- require('./comment')\nlocal a = require('./a') local b = require(\"pkg/b\") require('@lune/fs').readFile('c.json')";
+        let answer = ask("map.rbxl", json!({"code": code, "files": files}));
+        assert_eq!(answer["error"], "script:2: no module ./a: name the file in files. All that is missing: ./a, pkg/b, c.json");
+        // a file that is not there, and a place in files, are refused together before the run
+        let refused = Options::parse(&json!({"code": "return 1", "files": ["absent1.luau", "absent2.json", "b.rbxl"]})).err().unwrap();
+        assert!(["absent1.luau", "absent2.json", "b.rbxl is a place"].iter().all(|said| refused.contains(said)), "{refused}");
+
+        let broken = json!([write("broken.luau", "\nerror('boom')"), write("loop.luau", "return require('./loop')")]);
+        let answer = ask("map.rbxl", json!({"code": "\nreturn require('./broken')", "files": broken}));
+        assert_eq!((&answer["error"], &answer["stopped"]["phase"]), (&json!("script:2: broken.luau:2: boom"), &json!("load")), "{answer}");
+        let answer = ask("map.rbxl", json!({"code": "return require('./loop')", "files": broken}));
+        assert!(answer["error"].as_str().unwrap().contains("required while it loads"), "{answer}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_global_of_the_engine_is_not_taken_for_a_mistake_in_the_script() {
+        for (code, name) in [("return TweenInfo.new(1)", "TweenInfo"), ("local a = 1\nreturn script.Parent", "script"), ("return tick()", "tick")] {
+            assert!(problem(code).ends_with(&format!("{name} exists only in the engine, not in run: check this with play_test")), "{}", problem(code));
+        }
+        // the engine has one, but it is not what was nil
+        for code in ["local a a.new = Random", "local tick tick()", "local a = nil a() task.wait()"] {
+            assert!(!problem(code).contains("engine"), "{}", problem(code));
+        }
     }
 
     #[test]

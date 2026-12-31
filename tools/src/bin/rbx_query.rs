@@ -13,10 +13,13 @@
 //!   get:    {path, properties?: [names], offset?: 0, max_chars?: 2000, decode_attributes?: false}
 //!           Select Source explicitly. Text pages count Unicode scalar values, starting at zero.
 //!   export: {path, out}   (writes the subtree as .rbxm, or .rbxmx when out ends with .rbxmx)
-//!   run:    {code | script (a .luau file), args?: [texts], timeout? (20 s, at most 50), offset?: 0,
+//!   run:    {code | script (a .luau file), args?: [texts], files?: [text files it may require or read],
+//!            timeout? (20 s, at most 50), memory? (256 MB, at most 1024), offset?: 0,
 //!            max_chars? (16000, which is the most)}
 //!           Runs a read-only Luau script with place, game and the @lune modules that only read. output has
-//!           what it printed, from offset; returned has what it returned. See src/luau_place.rs.
+//!           what it printed, from offset; returned has what it returned. An error comes with stopped:
+//!           {reason: memory|time|output|error, phase: open|load|run|write, seconds: {phase: s}, peak_mb, limit_mb}.
+//!           See src/luau_place.rs.
 //! output: one JSON object on stdout; errors as {"error": "..."} with exit code 1.
 //!
 //! usage: rbx_query --serve
@@ -38,7 +41,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 const STRING_LIMIT: usize = 2000;
 const MAX_CHARS: usize = 16_000;
@@ -779,17 +782,23 @@ fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     }
     if action == "run" {
         let options = luau_place::Options::parse(request)?;
-        let tree = cache.tree(file)?;
-        let mut result = luau_place::run(tree, &options, file);
+        let started = Instant::now();
+        let failed = |problem: String, opened| json!({"error": problem, "stopped": luau_place::stopped("error", 0, &[opened])});
+        let tree = match cache.tree(file) {
+            Ok(tree) => tree,
+            Err(problem) => return Ok(failed(problem, started.elapsed())),
+        };
+        let opened = started.elapsed();
+        let mut result = luau_place::run(tree, &options, file, opened);
         if let Some(fault) = tree.fault() {
-            return Err(fault.into());
+            return Ok(failed(fault.into(), opened));
         }
         result["file"] = json!(file);
         result["action"] = json!(action);
         return Ok(result);
     }
-    if ["code", "script", "args", "timeout"].iter().any(|key| request.get(key).is_some()) {
-        return Err("code, script, args and timeout require action=run".into());
+    if ["code", "script", "args", "files", "timeout", "memory"].iter().any(|key| request.get(key).is_some()) {
+        return Err("code, script, args, files, timeout and memory require action=run".into());
     }
     let options = if action == "get" {
         Some(GetOptions::parse(request)?)

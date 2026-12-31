@@ -946,12 +946,15 @@ local modules = {
     roblox = refusing("roblox", roblox),
     fs = refusing("fs", {
         readFile = function(path)
-            if not native.isFile(path) then
-                error(`run reads only {fileName}, not {tostring(path)}. Pass other text in args, or use \`lune run\``, 2)
+            if native.isFile(path) then
+                return file
             end
-            return file
+            local index = native.given(path, nil, false)
+            return if index then native.text(index) else native.missing(path, false)
         end,
-        isFile = native.isFile,
+        isFile = function(path)
+            return native.isFile(path) or native.given(path, nil, false) ~= nil
+        end,
         isDir = function() return false end,
         writeFile = readOnly,
         writeDir = readOnly,
@@ -984,12 +987,28 @@ local modules = {
     task = task,
 }
 
+local chunkName = debug.info
+-- index of the file -> { its value }, or false while it loads
+local loaded = {}
+
 local function require(name)
-    local short = rawType(name) == "string" and string.match(name, "^@lune/(%w+)$")
-    if short and modules[short] then
-        return modules[short]
+    local lune = rawType(name) == "string" and string.match(name, "^@lune/(.*)$")
+    if lune and modules[lune] then
+        return modules[lune]
+    elseif lune or rawType(name) ~= "string" then
+        error(`run has @lune/roblox, fs, process, serde, stdio and task, not {tostring(name)}`, 2)
     end
-    error(`run has @lune/roblox, fs, process, serde, stdio and task, not {tostring(name)}. A script is one file here`, 2)
+
+    local index = native.given(name, chunkName(2, "s"), true) or native.missing(name, true)
+    local found = loaded[index]
+    if found == nil then
+        loaded[index] = false
+        found = { native.load(index) }
+        loaded[index] = found
+    elseif not found then
+        error(`{name} is required while it loads, or it failed to load before`, 2)
+    end
+    return found[1]
 end
 
 local globals = table.clone(types)

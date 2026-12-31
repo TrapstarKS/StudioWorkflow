@@ -37,7 +37,8 @@ def rbxl_command(args):
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
                "properties": args.property, "out": str(args.out.resolve()) if args.out else None,
                "script": str(Path(script).resolve()) if script else None, "code": code, "args": args.arg,
-               "timeout": args.timeout}
+               "files": [str(path.resolve()) for path in args.files] if args.files else None,
+               "timeout": args.timeout, "memory": args.memory}
     for name in ("offset", "max_chars", "decode_attributes", "pattern", "group_by", "context"):
         if getattr(args, name, None) is not None:
             request[name] = getattr(args, name)
@@ -452,7 +453,10 @@ def parser():
                       help="run a read-only Luau script (- reads it from stdin) over the file, given as place and game")
     rbxl.add_argument("--code", help="run: the Luau text in place of a script file")
     rbxl.add_argument("--arg", action="append", help="run: repeat for process.args[2] onwards")
+    rbxl.add_argument("--with", action="append", type=Path, dest="files", metavar="FILE",
+                      help="run: repeat for a module or text file that the script may require or read")
     rbxl.add_argument("--timeout", type=int, help="run: seconds the script may take (default 20, up to 50)")
+    rbxl.add_argument("--memory", type=int, help="run: MB the script may use (default 256, up to 1024)")
     rbxl.add_argument("--path", help="dotted instance path from the file's top-level instances, e.g. Workspace.Map")
     rbxl.add_argument("--name", help="find, scan: case-insensitive substring of the instance name")
     rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName; scan: the class and its subclasses")

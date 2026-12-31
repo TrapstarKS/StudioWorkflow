@@ -13,7 +13,7 @@ FIELDS = {
     "find": {"name", "class", "under", "limit"},
     "scan": {"under", "class", "name", "properties", "pattern", "group_by", "context", "limit"},
     "get": {"path", "properties", "offset", "max_chars", "decode_attributes"},
-    "run": {"code", "script", "args", "timeout", "offset", "max_chars"},
+    "run": {"code", "script", "args", "files", "timeout", "memory", "offset", "max_chars"},
 }
 
 
@@ -56,6 +56,8 @@ def _request(file, item):
         if item["script"] == "-":
             raise ValueError("use code or a script file in a batch")
         request["script"] = str(Path(item["script"]).resolve())
+    if "files" in item:
+        request["files"] = [str(Path(path).resolve()) for path in item["files"]]
     return request
 
 
