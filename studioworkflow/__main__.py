@@ -195,6 +195,7 @@ def busy_details(error):
 
 def saved_status(root, place, timeout=None):
     from .bridge import WorkspaceUnavailable, index_busy
+    from .observer_save import tell_known
     from .studio import save_status
 
     deadline = time.monotonic() + 12
@@ -204,7 +205,10 @@ def saved_status(root, place, timeout=None):
             workspace = Workspace(root, read_only=True)
             if place not in workspace.config["places"]:
                 raise unknown_place(place, workspace.config["places"])
-            return save_status(workspace, place, **({"timeout": timeout} if timeout else {}))
+            try:
+                return save_status(workspace, place, timeout=timeout, account=True)
+            except (RuntimeError, ValueError) as error:
+                raise tell_known(error, workspace, place)
         except WorkspaceUnavailable as error:
             # The original first-use initialization is a write. Never retry it.
             if attempt or workspace is not None or busy_details(error):

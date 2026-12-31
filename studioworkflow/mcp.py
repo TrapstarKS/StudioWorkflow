@@ -1848,7 +1848,8 @@ def studio_locked(game, a):
     if action == "saved":
         if "targets" in a or any(a.get(field) is not None for field in ("paths", "version", "sha256")):
             return saved_proof(game, place, a)
-        return unsaved_instance_edits(game, place, game.cli("studio-saved", "--place", place))
+        return unsaved_instance_edits(game, place, game.cli("studio-saved", "--place", place,
+                                                            "--timeout", observer_save.LIST_SECONDS))
     if action == "close":
         reconnect = flag(a, "reconnect")
         closed = close_answer(game, place, game.cli("studio-close", "--place", place))
@@ -1916,7 +1917,7 @@ def saved_proof(game, place, a):
     if "targets" in a:
         targets = result.get("targets")
         if (result.get("place") != place or result.get("read_only") is not True or actual > 2**53 - 1
-                or result.keys() - {"ok", "read_only", "version", "place", "scripts", "targets", "scope"}
+                or result.keys() - {"ok", "read_only", "version", "place", "scripts", "targets", "scope", "newer_version"}
                 or not isinstance(targets, list) or len(targets) != len(a["targets"])
                 or [row.get("path") for row in rows] != paths
                 or any(not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index
@@ -3355,6 +3356,10 @@ def unconfirmed_copy(game, key, copies, captures, hold, error):
         captures.inspect(saved=True, assets=False)
     ages = {copy["version"]: copy["saved_at"] for _, copy in mcp_route.kept_copies(game.state / "play", key)
             if copy["source"] == mcp_route.SAVED}
+    known = observer_save.known_version(game, key)
+    if known and copies[0][0] < known["version"]:
+        raise ToolError(f"Roblox did not answer ({error}), and the newest saved copy on this computer, v{copies[0][0]}, is "
+                        f"older than version {known['version']}, which exists. Nothing was played.") from error
     for version, file in copies:
         shared = not captures or file.parent != captures.saved
         origin = {"from": "saved", "version": version, "saved_seconds_ago": None}
@@ -3389,8 +3394,8 @@ def saved_place(game, key, *, captures=None, hold=None, unconfirmed=False):
     caches = (captures.saved, plays) if captures else (plays,)
     copies = saved_copies(caches, key) if unconfirmed else []
     try:
-        status = game.cli("studio-saved", "--place", key, *(("--timeout", SAVED_QUERY_SECONDS) if copies else ()))
         api_key = packages.read_key(SimpleWorkspace(game))
+        status = game.cli("studio-saved", "--place", key, *(("--timeout", SAVED_QUERY_SECONDS) if copies else ()))
     except (ValueError, RuntimeError, OSError, KeyError) as error:
         if copies and isinstance(error, packages.CloudError) and unanswered(error):
             return unconfirmed_copy(game, key, copies, captures, hold, error)

@@ -76,6 +76,16 @@ class SilentRoblox(SourceCase):
         self.assertFalse(self.one_use)
         self.assertFalse(mcp.SAVED_HELD)
 
+    def test_a_copy_older_than_a_version_known_here_is_not_played(self):
+        self.keep(9)
+        (self.state / "saved-demo.json").write_text(json.dumps(
+            {"place_id": 5, "version": 10, "saved_at": time.time() - 60, "seen_at": time.time() - 30}))
+        with self.assertRaisesRegex(mcp.ToolError, "v9, is older than version 10, which exists"):
+            self.play(source="saved")
+        self.assertFalse(self.requests)
+        self.keep(10)
+        self.assertEqual(self.play(source="saved")["place"], "v10")
+
     def test_the_warning_stays_with_local_scripts_and_in_a_verdict(self):
         self.keep(3)
         (self.root / "studio" / "demo" / "Files").mkdir(parents=True)
@@ -157,7 +167,8 @@ class SilentRoblox(SourceCase):
     def test_the_query_takes_the_limit_it_is_given(self):
         config = self.root / "studio-workflow.json"
         config.write_text(json.dumps({"version": 1, "places": {"demo": {"place_id": 5}}}))
-        opened = contextlib.nullcontext(SimpleNamespace(config={"places": {"demo": {"place_id": 5}}}, close=lambda: None))
+        opened = contextlib.nullcontext(SimpleNamespace(
+            config={"package_api_key_file": "key", "places": {"demo": {"place_id": 5}}}, close=lambda: None))
         with mock.patch.object(cli, "Workspace", return_value=opened.enter_result), \
                 mock.patch.object(packages, "urlopen", side_effect=URLError("timed out")) as opener, \
                 mock.patch.object(packages.time, "sleep"):

@@ -219,7 +219,7 @@ class SavedQueryTests(StudioCase):
 
     def saved(self, answer):
         result = self.studio(answer, action="saved")
-        self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby")  # a query: Studio is asked nothing
+        self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby", "--timeout", 40)  # a query: Studio is asked nothing
         return result
 
     def test_the_query_says_what_was_compared(self):

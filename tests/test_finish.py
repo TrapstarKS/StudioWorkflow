@@ -387,9 +387,10 @@ class SaveTests(FinishCase):
         self.assertEqual(sum(asked, []), paths)
         config = {"version": 1, "port": 1024, "installation_id": "0" * 16, "places": {"lobby": {"place_id": 7}}}
         (self.root / "studio-workflow.json").write_text(json.dumps(config), encoding="utf-8")
-        for read in asked:  # the reader takes the paths and stops only where it needs the key
-            with self.assertRaisesRegex(RuntimeError, "Cannot read this saved version"):
-                saved_content.verify(self.root, "lobby", read, version=12)
+        with mock.patch.object(saved_content.observer_save, "saved_hashes", return_value={}) as reader:
+            for read in asked:  # the reader takes the paths
+                self.assertEqual(len(saved_content.verify(self.root, "lobby", read, version=12)["scripts"]), len(read))
+        self.assertEqual(reader.call_count, len(asked))
 
     def test_a_name_that_no_read_compares_leaves_the_other_files_compared(self):
         odd = ["ServerStorage/Shop%2Espec.luau", "ServerStorage/Shop~2.luau"]

@@ -1,16 +1,19 @@
 """A save asked through Team Create whose receipt was lost, settled by the newest saved version."""
 
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from email.utils import formatdate
 import io
 import json
 from pathlib import Path
 import subprocess
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, change, mcp, new_scripts, observer_save, studio, studio_lifecycle
+from studioworkflow import bridge, change, mcp, new_scripts, observer_save, packages, studio, studio_lifecycle
 
 try:
     from tests import test_observer_save as base
@@ -398,6 +401,97 @@ class ReadSavedTests(unittest.TestCase):
                       dict(versions=[{"version": 1, "created": "yesterday"}]), dict(clock=[]), dict(clock=[["1", "now", 2]])):
             with self.subTest(wrong=wrong), self.assertRaises((ValueError, TypeError)):
                 self.read({**self.LIST, **wrong})
+
+
+class WithoutKeyTests(base.ObserverCase):
+    """studio action=saved in a workspace without package_api_key_file."""
+
+    def setUp(self):
+        super().setUp()
+        packages.read_key.side_effect = packages.APIKeyError("Set package_api_key_file with init --package-key-file PATH")
+        self.ask = self.enterContext(patch.object(observer_save, "_ask_versions", side_effect=self.reader))
+        self.versions = {17: 7200, 18: 600}
+        self.scripts = {self.path: bridge.digest(self.before)}
+
+    def reader(self, ws, place, *options, timeout=None):
+        self.limit = timeout
+        if options[0] == "--version":
+            return {"version": int(options[1]), "scripts": self.scripts}
+        now = time.time()
+        stamp = lambda ago: datetime.fromtimestamp(now - ago, timezone.utc).isoformat()
+        return dict(versions=[{"version": number, "created": stamp(ago)} for number, ago in self.versions.items()],
+                    clock=[[now, formatdate(now, usegmt=True), now]])
+
+    def saved(self, **more):
+        return mcp.call_tool(self.game, "studio", dict(action="saved", place="main", **more))
+
+    def fails(self, error, **more):
+        self.ask.side_effect = error
+        with self.assertRaises(RuntimeError) as raised:
+            self.saved(**more)
+        self.ask.side_effect = self.reader
+        return raised.exception
+
+    def test_the_account_of_studio_dates_the_newest_version(self):
+        result = self.saved()
+        self.assertEqual((result["latest_version"], result["script_edits"]), (18, "none"))
+        self.assertAlmostEqual(result["saved_seconds_ago"], 600, delta=3)
+        self.assertEqual(self.limit, observer_save.LIST_SECONDS)
+        self.assertLess(self.limit, 50)
+
+    def test_a_failure_says_what_is_missing_and_shows_the_last_known_version_as_no_proof(self):
+        first = self.fails(observer_save._Blocked("studio_account_unavailable"))
+        self.assertEqual(first.details["code"], "studio_account_unavailable")
+        self.assertIn("no package_api_key_file", str(first))
+        self.assertIn("Sign in to Studio", str(first))
+        self.assertNotIn("Last known", str(first))
+        self.saved()
+        for error, code in ((observer_save._Blocked("observer_update_required"), "observer_update_required"),
+                            (RuntimeError("studioworkflow-tc is not built"), "reader_unavailable"),
+                            (subprocess.TimeoutExpired("reader", 40), "saved_version_timeout"),
+                            (ValueError("private"), "saved_version_unreadable")):
+            failure = self.fails(error)
+            self.assertEqual((failure.details["code"], failure.details["last_known"]["version"]), (code, 18))
+            self.assertAlmostEqual(failure.details["last_known"]["saved_seconds_ago"], 600, delta=4)
+            self.assertRegex(str(failure), r"Last known: version 18, saved 60\d s ago and read \d s ago. That is not a proof")
+            self.assertNotIn("private", str(failure))
+
+    def test_scripts_are_compared_by_hash_in_one_version(self):
+        self.assertEqual(self.saved(paths=[self.path])["scripts"][0]["contained"], True)
+        old = self.saved(paths=[self.path], version=17)
+        self.assertEqual((old["ok"], old["version"], old["newer_version"]), (True, 17, 18))
+        self.assertIn("Version 18 is newer and was not compared", old["scope"])
+        name = self.path.rpartition("/")[2].partition(".")[0]
+        for scripts, contained, reason in (({self.path: "0" * 64}, False, None), ({}, None, "path_or_source_unavailable"),
+                                           ({**self.scripts, f"ReplicatedStorage/{name}~g{'a' * 32}.luau": "0" * 64}, None,
+                                            "ambiguous_path"),
+                                           ({**self.scripts, "ReplicatedStorage~2/Other.luau": "0" * 64}, None, "ambiguous_path")):
+            self.scripts = scripts
+            result = self.saved(paths=[self.path])
+            row = result["scripts"][0]
+            self.assertEqual((result["ok"], row["contained"], row.get("reason")), (False, contained, reason))
+        self.assertIn("Set package_api_key_file", str(self.fails(self.reader, targets=[
+            {"path": ["Workspace", "Door"], "class": "Part", "property": "Anchored", "type": "Bool", "expected": True}])))
+
+    def test_an_older_version_is_never_taken_for_the_newest_one(self):
+        self.saved()
+        del self.versions[18]
+        failure = self.fails(self.reader)
+        self.assertEqual((failure.details["code"], failure.details["last_known"]["version"]), ("saved_versions_older", 18))
+        self.assertIn("Version 18", self.saved(paths=[self.path], version=17)["scope"])
+        listing = {"assetVersions": [{"path": "assets/1/versions/17", "createTime": "2020-01-01T00:00:00Z"}]}
+        with patch.object(packages, "read_key", return_value="key"), patch.object(packages, "call", return_value=listing) as call:
+            self.assertEqual(studio.save_status(self.ws, "main", timeout=3)["latest_version"], 18)
+            listing["assetVersions"][0]["path"] = "assets/1/versions/19"
+            self.assertEqual(studio.save_status(self.ws, "main", timeout=3)["latest_version"], 19)
+        self.assertEqual(call.call_args.kwargs, {"timeout": 3})
+        self.assertEqual(observer_save.known_version(self.ws, "main")["version"], 19)
+        self.ws.config["places"]["main"]["place_id"] = 2  # another place under the same name
+        self.assertIsNone(observer_save.known_version(self.ws, "main"))
+
+    def test_the_receipt_of_a_save_is_known_too(self):
+        self.assertEqual(self.save()["version"], 17)
+        self.assertEqual(observer_save.known_version(self.ws, "main")["version"], 17)
 
 
 if __name__ == "__main__":

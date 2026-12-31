@@ -275,7 +275,7 @@ def save(core, game, a, place, paths, report, edited):
     said = "not_asked" if stand_in else "unconfirmed" if state in ("saved", "nothing_new") and not confirmed else state
     report = {**report, "save": said, "receipt_confirmed": confirmed, "instance_edits_verified": False,
               **observer_save.sync_fields(receipt),
-              **{key: receipt[key] for key in ("code", "error", "message", "held", "instance_edits_from_this_server")
+              **{key: receipt[key] for key in ("code", "error", "message", "held", "pending", "instance_edits_from_this_server")
                  if receipt.get(key)}}
     if receipt.get("code") == EARLIER:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}

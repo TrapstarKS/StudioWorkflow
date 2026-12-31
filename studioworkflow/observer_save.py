@@ -1,6 +1,6 @@
 """One save on the observer's existing Edit connection. A receipt identifies a version only."""
 
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 import http.client
@@ -69,7 +69,7 @@ _SYNC = {
     "mirror_changes": "Inspect changes and verify_sync. Local files differ from the place.",
     "mirror_changed": "The mirror changed during save checks. Inspect changes and verify_sync.",
 }
-_RETRYABLE = ("too_soon", "sync_pending", "observer_busy")
+_RETRYABLE = ("too_soon", "sync_pending", "observer_busy", "saved_versions_older")
 _LATER = ("Ask again after Team Create saved the place once more by itself, which follows an edit, or after the user saved "
           "it in Studio. Edits are sent again until then.")
 _UNRESOLVED = {
@@ -82,17 +82,22 @@ _UNRESOLVED = {
                               + _LATER,
     "saved_scripts_differ": "There are versions after the request, but none holds the scripts of the request or of the "
                             "place now, so nothing proves what became of it. " + _LATER,
+    "saved_versions_older": "Roblox listed fewer versions than it already named here, so the list proves nothing. Ask again "
+                            "in a minute.",
+    "saved_versions_refused": "The account of Roblox Studio on this computer cannot list the versions of this place.",
     "observer_update_required": "The reader of saved versions is missing or older: update binaries_only=true replaces it.",
     "studio_account_unavailable": "Reading saved versions takes the account of a Roblox Studio signed in on this computer, "
                                   "and no Open Cloud key. Sign in to Studio, then ask again.",
 }
 HELD_SHOWN = 20
+PENDING_SHOWN = 5
 _MAX_REPLY = 8192
 _QUEUE_SECONDS = 1.5
 _FRESH_SECONDS = 5  # The observer and its heartbeat report every second.
 _RESPONSE_SECONDS = 45  # Observer operation and HTTP limits are 35 s and 41 s from TCP accept.
 _LANDED_SECONDS = 180  # The engine itself waits 120 s for Team Create to answer a save.
 _READ_SECONDS = 240
+LIST_SECONDS = 40  # A client gives up on a call after a minute.
 _MOST_READ = 3
 _RESTARTED_SECONDS = 60
 _SETTLE_SECONDS = 10
@@ -111,7 +116,7 @@ def headers(key):
     return {"X-Studio-Workflow-Key": key, "Content-Type": "application/json"}
 
 
-def _answer(place, state, code=None, version=None, held=(), sync=None):
+def _answer(place, state, code=None, version=None, held=(), sync=None, pending=()):
     saved = state == "saved"
     result = dict(place=place, via=VIA, state=state, ok=saved, receipt_confirmed=saved,
                   retryable=False, safe_to_close=False, instance_edits_verified=False)
@@ -129,7 +134,7 @@ def _answer(place, state, code=None, version=None, held=(), sync=None):
             else:
                 hint = ("The save was sent to Team Create. " if sync["dispatch"] == "sent"
                         else "Save dispatch is unknown. ") + _UNKNOWN + " " + hint
-            result.update(action=hint, sync=sync)
+            result.update(action=hint, sync=sync, **({"pending": pending} if pending and state == "blocked" else {}))
         elif state == "blocked" and code == "sync_pending":
             result["action"] = "No save was sent to Team Create. " + result["action"]
         elif held:
@@ -150,8 +155,37 @@ def _valid_sync(data, reasons):
 
 def sync_fields(receipt):
     if receipt.get("via") == VIA and _valid_sync(receipt, _SYNC):
-        return {"sync": receipt["sync"]}
+        pending = _named(receipt.get("pending"))
+        return {"sync": receipt["sync"], **({"pending": pending} if pending else {})}
     return {}
+
+
+def pending_work(db, place, *, packages=True):
+    """[(kind, path or None)] of what this place still waits for, a few of them. `packages` counts the files of packages,
+    which the bridge never sends."""
+    return db.execute("""
+        SELECT CASE WHEN state='queued' THEN 'operation_queued' ELSE 'operation_unconfirmed' END, path
+        FROM operations WHERE place=?1 AND
+            (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed IS NOT 1))
+        UNION ALL SELECT 'bridge_pending', path FROM autosync WHERE place=?1 AND state NOT IN ('synced',?2)
+        UNION ALL SELECT 'inventory_pending', NULL WHERE EXISTS (SELECT 1 FROM staging WHERE place=?1)
+        UNION ALL SELECT 'mirror_unbound', path FROM scripts s WHERE s.place=?1 AND (
+            NOT EXISTS (SELECT 1 FROM file_bases b WHERE b.place=s.place AND b.path=s.path)
+            OR NOT EXISTS (SELECT 1 FROM file_identities i WHERE i.place=s.place AND i.path=s.path))
+        UNION ALL SELECT 'inventory_pending', NULL WHERE EXISTS (SELECT 1 FROM chunks WHERE place=?1) LIMIT ?3""",
+                      (place, "" if packages else "package", PENDING_SHOWN)).fetchall()
+
+
+def shown(rows):
+    return [{"path": path, "kind": kind} for kind, path in rows if path]
+
+
+def _named(pending):
+    """The pending files of an answer that came as JSON, or none."""
+    good = isinstance(pending, list) and len(pending) <= PENDING_SHOWN and all(
+        isinstance(row, dict) and row.keys() == {"path", "kind"} and isinstance(row["path"], str)
+        and isinstance(row["kind"], str) and re.fullmatch("[a-z_]{1,40}", row["kind"]) for row in pending)
+    return pending if good else ()
 
 
 def holds(db, place, limit=HELD_SHOWN):
@@ -212,7 +246,8 @@ def answer(place, result):
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", result["code"])):
         if "sync" in result and (not _valid_sync(result, _SYNC) or "held" in result):
             return _answer(place, "unconfirmed", "invalid_save_receipt")
-        return _answer(place, result["state"], result["code"], held=_listed(result.get("held")), sync=result.get("sync"))
+        return _answer(place, result["state"], result["code"], held=_listed(result.get("held")), sync=result.get("sync"),
+                       pending=_named(result.get("pending")))
     return _answer(place, "unconfirmed", "invalid_save_receipt")
 
 
@@ -354,20 +389,10 @@ def _inspect(ws, place, record, process_started):
             raise _Blocked("sync_paused")
         if held := holds(db, place):
             raise _Blocked("file_held", held)
-        if ws._sync_issues(db, place, limit=1):
-            raise _Blocked("sync_pending", reason="sync_issues")
-        pending = db.execute("""
-            SELECT CASE WHEN state='queued' THEN 'operation_queued' ELSE 'operation_unconfirmed' END
-            FROM operations WHERE place=?1 AND
-                (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed IS NOT 1))
-            UNION ALL SELECT 'bridge_pending' FROM autosync WHERE place=?1 AND state<>'synced'
-            UNION ALL SELECT 'inventory_pending' FROM staging WHERE place=?1
-            UNION ALL SELECT 'mirror_unbound' FROM scripts s WHERE s.place=?1 AND (
-                NOT EXISTS (SELECT 1 FROM file_bases b WHERE b.place=s.place AND b.path=s.path)
-                OR NOT EXISTS (SELECT 1 FROM file_identities i WHERE i.place=s.place AND i.path=s.path))
-            UNION ALL SELECT 'inventory_pending' FROM chunks WHERE place=?1 LIMIT 1""", (place,)).fetchone()
-        if pending:
-            raise _Blocked("sync_pending", reason=pending[0])
+        if issues := ws._sync_issues(db, place, limit=1):
+            raise _Blocked("sync_pending", reason="sync_issues", pending=shown([("sync_issue", issues[0]["path"])]))
+        if pending := pending_work(db, place):
+            raise _Blocked("sync_pending", reason=pending[0][0], pending=shown(pending))
         ops = db.execute("SELECT max(rowid),max(completed_at) FROM operations WHERE place=?", (place,)).fetchone()
         return _Identity(record["pid"], record["started"], created, port, current["session"], current["epoch"],
                          current["snapshot_id"], current["last_snapshot"], tuple(ops), generation)
@@ -481,7 +506,8 @@ def try_save(ws, place, notes, progress, process_started, calls):
             if changes["inventory"]["state"] != "current":
                 raise _Blocked("sync_pending", reason="inventory_pending")
             if changes["changes"]:
-                raise _Blocked("sync_pending", reason="mirror_changes")
+                raise _Blocked("sync_pending", reason="mirror_changes", pending=shown(
+                    ("local_change", change["path"]) for change in changes["changes"][:PENDING_SHOWN]))
             with ws.connect() as db:
                 scripts = _digest(_scripts(db, place))
 
@@ -499,6 +525,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
                             epoch=identity.epoch, request_id=uuid.uuid4().hex)
             details = record.get("sync_details") is True
             body = json.dumps({"op": "save_version", **expected, **({"sync_details": True} if details else {})}).encode()
+            asked = time.time()
             operation.update("saving", via=VIA, scripts=scripts)
             progress.update("saving", via=VIA)
             with closing(http.client.HTTPConnection("127.0.0.1", identity.port, timeout=0.5)) as connection:
@@ -538,6 +565,8 @@ def try_save(ws, place, notes, progress, process_started, calls):
                 try:
                     _bridge_ready(ws, place)
                     verify()
+                    if result["state"] == "saved":
+                        remember_version(ws, place, result["version"], asked)
                     return result
                 except _Blocked as error:
                     # Team Create confirmed the version. A session that is only late to report can still prove itself.
@@ -547,7 +576,8 @@ def try_save(ws, place, notes, progress, process_started, calls):
                 time.sleep(0.25)
     except _Blocked as error:
         if not attempted:
-            return _answer(place, "blocked", str(error), held=error.held, sync=error.sync)
+            return _answer(place, "blocked", str(error), held=error.held, sync=error.sync,
+                           pending=error.fields.get("pending", ()))
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError, http.client.HTTPException,
             sqlite3.Error):
         if not attempted:
@@ -555,11 +585,11 @@ def try_save(ws, place, notes, progress, process_started, calls):
     return _answer(place, "unconfirmed", "save_unconfirmed")
 
 
-def _ask_versions(ws, place, *options):
+def _ask_versions(ws, place, *options, timeout=None):
     """The observer binary reads with the Studio account that joins the place, and saves nothing."""
     command = [str(binaries.cargo_binary("studioworkflow-tc")), "--root", str(ws.root), "--place", place, "--read-saved", *options]
     run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         timeout=_READ_SECONDS, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                         timeout=timeout or _READ_SECONDS, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if not run.stdout.strip():
         raise _Blocked("observer_update_required")  # An older binary does not know the option.
     data = json.loads(run.stdout.decode("utf-8"), object_pairs_hook=_unique)
@@ -580,11 +610,12 @@ class _Version:
     latest: float
 
 
-def _saved_versions(ws, place, since):
+def _saved_versions(ws, place, since, timeout=None):
     """The saved versions, newest first, back to one from before `since`. Roblox stamps them with its own clock, and its Date header drops the
     fraction of the second, so each time is known between two limits."""
     # Far enough for a clock that is some minutes wrong.
-    data = _ask_versions(ws, place, "--back-to", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(max(0, since - 900))))
+    data = _ask_versions(ws, place, "--back-to", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(max(0, since - 900))),
+                         timeout=timeout)
     from .studio import parse_time
     limits = [(second - after, second + 1 - before) for before, date, after in data["clock"]
               for second in (parsedate_to_datetime(date).timestamp(),)]
@@ -599,7 +630,83 @@ def _saved_versions(ws, place, since):
         found.append(_Version(number, created - ahead, created - behind))
     if not found:
         raise ValueError
-    return sorted(found, key=lambda version: version.number, reverse=True)
+    found.sort(key=lambda version: version.number, reverse=True)
+    if (known := known_version(ws, place)) and found[0].number < known["version"]:
+        raise _Blocked("saved_versions_older", newest_version=known["version"])
+    remember_version(ws, place, found[0].number, found[0].earliest)
+    return found
+
+
+def _known_file(ws, place):
+    return Path(ws.root) / ".studio-workflow" / f"saved-{place}.json"
+
+
+def known_version(ws, place):
+    """The newest saved version that Roblox named to this workspace, or None. A newer one can exist."""
+    try:
+        data = json.loads(_known_file(ws, place).read_text(encoding="utf-8"))
+        if (data["place_id"] == ws.config["places"][place]["place_id"] and type(data["version"]) is int and data["version"] > 0
+                and all(type(data[key]) in (int, float) and 0 < data[key] < 1e11 for key in ("saved_at", "seen_at"))):
+            return data
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def remember_version(ws, place, version, saved_at):
+    """`saved_at` is never later than the save."""
+    known = known_version(ws, place)
+    if known and version < known["version"]:
+        return
+    try:
+        file = _known_file(ws, place)
+        if file.parent.is_dir():
+            bridge.atomic_write(file, json.dumps(dict(place_id=ws.config["places"][place]["place_id"], version=version,
+                                                      saved_at=saved_at, seen_at=time.time())), durable=False)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        pass
+
+
+def tell_known(error, ws, place):
+    """The same error, with the last version known here when Roblox did not name one."""
+    if known := known_version(ws, place):
+        saved, seen = (max(0, round(time.time() - known[key])) for key in ("saved_at", "seen_at"))
+        error.args = (f"{str(error).rstrip('.')}. Last known: version {known['version']}, saved {saved} s ago and read "
+                      f"{seen} s ago. That is not a proof: a newer one can exist.",)
+        error.details = {**(getattr(error, "details", None) or {}), "last_known": {
+            "version": known["version"], "saved_seconds_ago": saved, "read_seconds_ago": seen}}
+    return error
+
+
+@contextmanager
+def _without_key():
+    """An error of the reader names what it lacks and the other way to read."""
+    try:
+        yield
+        return
+    except _Blocked as error:
+        code = str(error)
+        why = _UNRESOLVED.get(code, "Ask again.")
+    except subprocess.TimeoutExpired as error:
+        code, why = "saved_version_timeout", f"It did not answer in {error.timeout:g} s. Ask again."
+    except RuntimeError as error:  # not installed, or a copy that fails its verification
+        code, why = "reader_unavailable", str(error)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
+        code, why = "saved_version_unreadable", "Ask again."
+    error = RuntimeError("This workspace has no package_api_key_file, so saved versions are read with the account of Roblox "
+                         f"Studio, and that failed ({code}). {why}")
+    error.details = {"code": code, "action": "Correct that, or set an Open Cloud key with init --package-key-file PATH."}
+    raise error
+
+
+def newest_saved(ws, place, timeout=LIST_SECONDS):
+    with _without_key():
+        return _saved_versions(ws, place, time.time(), timeout)[0]
+
+
+def saved_hashes(ws, place, version):
+    with _without_key():
+        return _scripts_of(ws, place, version)
 
 
 def _scripts_of(ws, place, version):

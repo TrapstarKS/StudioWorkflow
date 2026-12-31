@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache, wraps
 import gzip
@@ -183,7 +183,8 @@ def _problem(error, phase):
     else:
         code, message = "studio_inspection_failed", _INSPECTION_NOTE
         action = "Check the bridge, Studio and local permissions."
-    return dict(code=code, message=message, action=action, retryable=retryable, phase=phase)
+    return dict(code=code, message=message, action=action, retryable=retryable, phase=phase,
+                **({"pending": error.pending} if getattr(error, "pending", None) else {}))
 
 
 def _serialized(action):
@@ -609,7 +610,8 @@ _SAVE_NOTES = {
 }
 
 
-def save_status(workspace, place, *, proof=False, timeout=None):
+def _newest_version(workspace, place, timeout):
+    """(version, when it was saved), from Open Cloud."""
     place_id = workspace.config["places"][place]["place_id"]
     key = packages.read_key(workspace)
     request = Request(f"{packages.ASSETS_API}/assets/{place_id}/versions?maxPageSize=1", headers={"x-api-key": key})
@@ -622,7 +624,21 @@ def save_status(workspace, place, *, proof=False, timeout=None):
     if (not isinstance(path, str) or not re.fullmatch(rf"assets/{place_id}/versions/[1-9][0-9]{{0,19}}", path)
             or not isinstance(created, str) or not re.search(r"(?:Z|[+-]\d\d:\d\d)$", created)):
         raise RuntimeError("Cannot verify the Roblox place version or its timestamp")
-    saved_at = parse_time(created)
+    version, saved_at = int(path.rsplit("/", 1)[-1]), parse_time(created)
+    known = observer_save.known_version(workspace, place)
+    if known and known["version"] > version:  # A list can be behind for a moment.
+        return known["version"], known["saved_at"]
+    observer_save.remember_version(workspace, place, version, saved_at)
+    return version, saved_at
+
+
+def save_status(workspace, place, *, proof=False, timeout=None, account=False):
+    """`account` reads with the account of Roblox Studio when the workspace has no Open Cloud key."""
+    if account and not workspace.config.get("package_api_key_file"):
+        newest = observer_save.newest_saved(workspace, place, timeout or observer_save.LIST_SECONDS)
+        version, saved_at = newest.number, newest.earliest
+    else:
+        version, saved_at = _newest_version(workspace, place, timeout)
     with workspace.connect() as connection:
         row = connection.execute(
             "SELECT (SELECT max(completed_at) FROM operations WHERE place=:place AND state='applied') AS at,"
@@ -637,7 +653,7 @@ def save_status(workspace, place, *, proof=False, timeout=None):
         edits = "none"
     else:
         edits = "saved" if safe else "pending"
-    return {"place": place, "latest_version": int(path.rsplit("/", 1)[-1]),
+    return {"place": place, "latest_version": version,
             **({"created_at": saved_at, "last_edit_at": last_edit} if proof else {}),
             "saved_seconds_ago": round(time.time() - saved_at), "last_script_edit_seconds_ago":
             round(time.time() - last_edit) if last_edit else None,
@@ -2369,6 +2385,7 @@ class _Session:
     operations: tuple
     pending: bool
     client: tuple | None = None  # (pid, creation time) of the Studio that owns the plugin session
+    waiting: tuple = field(default=(), compare=False)  # some of the files that make it pending
 
 
 def _session(workspace, place):
@@ -2383,7 +2400,10 @@ def _session(workspace, place):
                     (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)))
                 OR EXISTS(SELECT 1 FROM autosync WHERE place=s.place AND state NOT IN ('synced','package')) AS pending
             FROM sessions s WHERE place=?""", (place,)).fetchone()
-        stored = bool(Workspace._deferred(connection, place))
+        stored = Workspace._deferred(connection, place)
+        waiting = [("edit_waiting", edit["path"]) for edit in stored]
+        if row and row["pending"]:
+            waiting = [*observer_save.pending_work(connection, place, packages=False), *waiting]
     if not row:
         return None
     edit = (row["mode"] == "Edit" and row["protocol_version"] >= workspace.config.get("minimum_observer_protocol", 1)
@@ -2392,7 +2412,8 @@ def _session(workspace, place):
     client = ((row["client_pid"], row["client_started"])
               if "client_pid" in row.keys() and row["client_pid"] and row["client_started"] else None)
     return _Session(row["session"], row["epoch"], row["snapshot_id"], edit, bool(row["complete"]),
-                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"]) or stored, client)
+                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"] or stored), client,
+                    tuple(observer_save.shown(waiting[:observer_save.PENDING_SHOWN])))
 
 
 def _require_absence(workspace, place, original):
@@ -2408,7 +2429,9 @@ def _require_session(workspace, place, original, *, exiting=False):
             or not current.edit or (current.session, current.epoch) != (original.session, original.epoch)):
         raise _StudioUnsafe("Studio session changed or is unavailable. Wait for this place in Edit mode.")
     if original.pending or current.pending or current.operations != original.operations:
-        raise _Unsaved("A script edit is pending or changed during the request. Resolve sync and check the save.")
+        error = _Unsaved("A script edit is pending or changed during the request. Resolve sync and check the save.")
+        error.pending = list(current.waiting or original.waiting)
+        raise error
     if exiting and current.heartbeat == 0 and not current.complete:
         return current
     if not current.complete or current.snapshot != original.snapshot:
