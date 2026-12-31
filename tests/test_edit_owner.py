@@ -8,12 +8,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from studioworkflow import bridge, bridge_recovery, edit_owner, mcp, observer_save, studio, studio_lifecycle
+from studioworkflow import bridge, bridge_recovery, diagnostics, edit_owner, mcp, observer_save, studio, studio_lifecycle
 
 # The fixture answers for these; a test about the exact process puts them back.
 PROCESS_IDENTITY, PROCESS_MATCHES = mcp.process_identity, mcp.process_matches
@@ -259,12 +260,11 @@ class OwnerTests(unittest.TestCase):
             spawn.assert_called_once()
 
     def closed_by_hand(self):
-        """The plugin said goodbye and no observer ever had this place. Returns the identity its PID has now."""
+        """The plugin said goodbye. Returns the identity its PID has now."""
         self.snapshot()
         self.update(client_pid=17, client_started=10.0)
         self.ws.receive("/disconnect", dict(place_id=1, session="plugin-a", epoch=1, mode="Edit",
                                             protocol_version=3, unloaded=True, request_id=str(next(self.requests))))
-        self.assertFalse(self.record.exists())
         return self.enterContext(patch.object(bridge_recovery, "_identity", return_value=("studio", 10.0)))
 
     def joining(self, studios=()):
@@ -437,11 +437,18 @@ class OwnerTests(unittest.TestCase):
         pids.assert_called_once_with(1, None)
         self.assertEqual(edit_owner.read(self.game, "main").public()["connection"], "none")
 
-    def test_a_studio_that_hides_its_place_stops_the_join_and_is_named(self):
-        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
-              patch.object(studio, "studio_pids", side_effect=studio._NeedsAccessibility("hidden (PID 40)")),
-              self.assertRaisesRegex(mcp.ToolError, r"hidden \(PID 40\)")):
+    def test_a_studio_that_hides_its_title_is_left_to_the_check_of_the_observer(self):
+        studios, spawn = self.joining()
+        for error in (studio._NeedsAccessibility, studio._HiddenPlace):
+            studios.side_effect = error("hidden (PID 40)")
+            self.connect(rebuild=False, timeout=0)
+            spawn.assert_called_once()
+            self.assertNotIn("--take-over", spawn.call_args.args[0])
+            spawn.reset_mock()
+        studios.side_effect = studio._StudioUnsafe("cannot tell (PID 40)")
+        with self.assertRaisesRegex(mcp.ToolError, r"cannot tell \(PID 40\)"):
             self.connect(rebuild=False)
+        spawn.assert_not_called()
 
     def test_the_window_title_can_veto_a_join_on_macos(self):
         title = "Game - Roblox Studio"
@@ -658,6 +665,238 @@ class OwnerTests(unittest.TestCase):
         with self.ws.connect() as db:
             self.assertTrue(self.ws._retired(db, "main", session))
             self.assertEqual(db.execute("SELECT session FROM sessions WHERE place='main'").fetchone()[0], "tc2c1234-s1")
+
+    SEEN = dict(verdict="open", by="processes", studios=[
+        dict(pid=7, age_seconds=90, matched="nothing", showing="no_place", title="Secret - Roblox Studio"),
+        dict(pid=8, age_seconds=300, matched="place", **{"from": "own_log"}, showing="no_place", path="/Users/someone")])
+
+    def refused_join(self, **seen):
+        """An observer that looked at the open Studios and never joined. Its PID is 43, and any other one still runs."""
+        self.left_in_doubt().side_effect = lambda pid: pid == 43
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        record.update(state="studio-open", exit_reason="studio_open", exit_code=4)
+        if seen:
+            record["studio_check"] = dict(seen, at=time.time() - 5)
+        self.record.write_text(json.dumps(record), encoding="utf-8")
+
+    def places(self):
+        ready = {"code": {"fingerprint": "other"}, "status": {"main": {"state": "offline"}}}
+        with (patch.object(self.game, "bridge_health", return_value=ready),
+              patch.object(self.game, "version_warnings", return_value=[]),
+              patch("studioworkflow.studio.studio_mcp_command", return_value=None)):
+            return [mcp.call_tool(self.game, "status", mode)["places"]["main"] for mode in ({"mode": "health"}, {})]
+
+    def test_a_join_that_an_open_studio_stopped_can_be_asked_again(self):
+        _, spawn = self.joining()
+        for joined_before in (False, True):
+            if joined_before:
+                self.team()
+                self.ws.receive("/disconnect", dict(place_id=1, session="tc2a1234-s1", epoch=1, mode="Edit",
+                                                    protocol_version=3, request_id=str(next(self.requests))))
+            self.refused_join()
+            with self.subTest(joined_before=joined_before):
+                self.held = True
+                self.refused(spawn)
+                self.held = False
+                self.connect(rebuild=False, timeout=0)  # the new observer looks at the open Studios itself
+                spawn.assert_called_once()
+            spawn.reset_mock()
+
+    def test_exit_four_does_not_retire_a_session_that_never_ended(self):
+        self.team()
+        self.update(heartbeat=0, complete=0)
+        self.refused_join()
+        _, spawn = self.joining()
+        self.refused(spawn)
+
+    def test_status_names_the_studio_that_stopped_the_join(self):
+        self.refused_join(**self.SEEN)
+        with patch.object(bridge, "_observer_pid_absent", side_effect=lambda pid: pid == 43) as absent:
+            health, full = self.places()
+            refusal = health["edit_refusal"]
+            self.assertEqual(refusal, full["edit_refusal"])
+            self.assertEqual((refusal["code"], full["next"]), ("studio_may_have_place", refusal["next"]))
+            self.assertIn("PID 8 had this place (its own log) and nothing proves", refusal["reason"])
+            self.assertIn("close that Studio", refusal["next"])
+            self.assertEqual(refusal["studio_check"]["studios"][0], {
+                "pid": 8, "age_seconds": 300, "matched": "place", "from": "own_log", "showing": "no_place"})
+            self.assertGreaterEqual(refusal["studio_check"]["seconds_ago"], 5)
+            self.assertIn("read, search", refusal["works"])
+            self.assertIn("sending Files/", refusal["blocked"])
+            self.assertNotIn("Secret", json.dumps([health, full]))
+            self.assertNotIn("someone", json.dumps([health["edit_refusal"], full["edit_refusal"]]))
+            checks = []
+            diagnostics._check_observers(self.ws, lambda *said, **more: checks.append((*said, more)))
+            (name, ok, detail, fix, more), = checks
+            self.assertEqual((name, ok, fix, more["code"]), ("observer", False, refusal["next"], refusal["code"]))
+            self.assertIn("PID 8", detail)
+            # A session that came after that look makes it old news.
+            identity = self.closed_by_hand()
+            later = self.places()[0]["edit_refusal"]
+            self.assertEqual((later["code"], "studio_check" in later), ("studio_exit_unproven", False))
+            self.assertIn("(PID 17)", later["reason"])
+            with self.assertRaisesRegex(mcp.ToolError, "PID 17.*studio_exit_unproven"):
+                self.connect(rebuild=False)
+            identity.return_value = None
+            self.assertNotIn("edit_refusal", self.places()[0])
+            self.assertTrue(edit_owner.read(self.game, "main", for_connect=True, observer=json.loads(
+                self.record.read_text(encoding="utf-8"))).vacant)
+            with self.ws.connect() as db:
+                db.execute("DELETE FROM sessions")
+            absent.side_effect = None
+            absent.return_value = True
+            self.assertIn("closed since", self.places()[0]["edit_refusal"]["next"])
+
+    def test_each_kind_of_doubt_has_its_own_next_step(self):
+        studio_9 = dict(pid=9, matched="unknown")
+        cases = ((dict(verdict="unknown", by="timeout"), "studio_unverified", "in time", "once more"),
+                 (dict(verdict="unknown", by="processes", studios=[dict(matched="unknown")]), "studio_unverified",
+                  "could not be listed", "once more"),
+                 (dict(verdict="unknown", by="processes", studios=[dict(studio_9, age_seconds=12, showing="no_place")]),
+                  "studio_unverified", "PID 9 started 12 s", "in a minute"),
+                 (dict(verdict="unknown", by="processes", studios=[dict(studio_9, age_seconds=700)]), "studio_unverified",
+                  "Nothing tells which place Studio PID 9", "open another place"),
+                 (dict(verdict="open", by="plugin", plugin=dict(pid=9, state="ready", heartbeat_age_seconds=14.0)),
+                  "studio_owns_edit", "called in 14.0 s", "Call status"),
+                 (dict(verdict="open", by="processes", studios=[dict(pid=9, matched="universe", **{"from": "possible_log"})]),
+                  "studio_may_have_place", "PID 9 may have another place of this experience", "close that Studio"))
+        with patch.object(bridge, "_observer_pid_absent", return_value=False):
+            for seen, code, why, step in cases:
+                with self.subTest(seen=seen):
+                    told = edit_owner.join_check({"studio_check": dict(seen, at=time.time())})
+                    self.assertEqual(told["code"], code)
+                    self.assertIn(why, told["reason"])
+                    self.assertIn(step, told["next"])
+        # An observer of an earlier version, or a damaged record, tells nothing.
+        for old in (None, {}, {"studio_check": None}, {"studio_check": []}, {"studio_check": {"verdict": "free", "at": 1.0}},
+                    {"studio_check": {"verdict": "open"}}):
+            self.assertIsNone(edit_owner.join_check(old))
+        self.assertTrue(edit_owner.join_check({"studio_check": dict(verdict="open", at=1.0, studios=["x"], plugin=3)}))
+
+    def test_connect_says_which_studio_stopped_it_and_what_still_works(self):
+        _, spawn = self.joining()
+
+        def stopped(*_):
+            self.refused_join(**self.SEEN)
+            return SimpleNamespace(pid=43, poll=lambda: 4)
+        spawn.side_effect = stopped
+        with self.assertRaises(mcp.ToolError) as raised:
+            self.connect(rebuild=False)
+        text = str(raised.exception)
+        self.assertRegex(text, r"code 4\. Studio PID 8 had this place .*\[studio_may_have_place\]\. Next: Ask the user")
+        self.assertRegex(text, r"Works now: read, search.* Blocked: sending Files/")
+        self.assertEqual(raised.exception.details["code"], "studio_may_have_place")
+
+    def test_local_reads_go_on_while_no_edit_can(self):
+        self.snapshot(finish=False)
+        script = dict(path="ReplicatedStorage/Example.luau", instance_path="ReplicatedStorage.Example",
+                      source="return 1\n", metadata={"instance_id": "one"}, sync_status="Bridge")
+        payload = dict(place_id=1, session="plugin-a", epoch=1, mode="Edit", protocol_version=3)
+        for route, more in (("start", dict(count=1)), ("batch", dict(scripts=[script])), ("finish", {})):
+            self.ws.receive("/snapshot/" + route, dict(payload, snapshot_id="plugin-a-snap2", request_id=str(next(self.requests)), **more))
+        self.ws.receive("/heartbeat", dict(payload, request_id=str(next(self.requests))))
+        states = {"play": lambda: self.update(mode="Play"),
+                  "refreshing": lambda: self.update(mode="Edit", complete=0),
+                  "recovering": lambda: self.update(heartbeat=0, unloaded=1)}
+        self.enterContext(patch.object(bridge_recovery, "_identity", return_value=("studio", 10.0)))
+        for state, enter in states.items():
+            enter()
+            with self.subTest(state=state):
+                self.assertEqual(edit_owner.read(self.game, "main").state, state)
+                self.assertIn("Example.luau", json.dumps(mcp.call_tool(self.game, "search", {"query": "return"})))
+                for tool in ("read_script", "history"):
+                    mcp.call_tool(self.game, tool, {"place": "main", "path": script["path"]})
+                self.assertEqual(mcp.call_tool(self.game, "changes", {"place": "main"})["changes"], [])
+                with self.assertRaises(mcp.ToolError) as raised:
+                    self.connect(rebuild=False)
+                self.assertRegex(str(raised.exception), "Works now: read, .* Blocked: .*instance edits")
+
+    def test_a_pause_says_what_it_blocks(self):
+        self.snapshot()
+        self.assertNotIn("edit_refusal", self.places()[1])
+        self.ws.set_outbound_paused(True, "a move of folders")
+        paused = self.places()[1]
+        self.assertEqual((paused["connection"], paused["edit_refusal"]["code"]), ("studio-plugin", "outbound_paused"))
+        self.assertIn("pause_sync paused=false", paused["edit_refusal"]["next"])
+        self.assertIn("An instance edit goes to an open Studio", paused["edit_refusal"]["works"])
+        team = edit_owner.View("ready", edit_owner.OBSERVER, ("tc2a1234-s1", 1))
+        self.assertIn("instance edits", edit_owner.standing(self.game, "main", team, paused=True)["blocked"])
+
+    def running_connect(self):
+        """Another session's connect of this place, until the event is set. Returns its ID."""
+        entered, leave, ids = threading.Event(), threading.Event(), []
+
+        def other():
+            with studio_lifecycle.operation(self.ws, "main", "connect") as operation:
+                ids.append(operation.data["op_id"])
+                entered.set()
+                leave.wait(30)
+                operation.finish({"state": "joining"})
+        thread = threading.Thread(target=other, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 30)
+        self.addCleanup(leave.set)
+        self.assertTrue(entered.wait(30))
+        return ids[0], lambda: (leave.set(), thread.join(30))
+
+    def test_a_second_connect_joins_the_one_that_runs(self):
+        op, end = self.running_connect()
+        self.enterContext(patch.object(mcp, "observer_binary", side_effect=AssertionError))  # and spawn is one already
+        with patch.object(mcp, "hold_lease", return_value=2) as lease:
+            waiting = self.connect(timeout=0)
+        lease.assert_called_once()
+        self.assertEqual((waiting["connected"], waiting["state"], waiting["job_id"]), (False, "joining", "studio-" + op))
+        asked = lambda: mcp.call_tool(self.game, "studio", dict(action="wait", place="main", job_id="studio-" + op, wait=0))
+        self.assertEqual((asked()["state"], asked()["recorded"]), ("running", True))
+        self.team()
+        for answer in (self.connect(timeout=0), asked()["result"]):
+            self.assertEqual((answer["connected"], answer["connection"]), (True, "team-create-observer"))
+        end()
+        self.assertEqual(asked()["state"], "finished")
+        with self.assertRaisesRegex(mcp.ToolError, "Unknown Studio job"):
+            mcp.call_tool(self.game, "studio", dict(action="wait", place="main", job_id="studio-" + "0" * 32, wait=0))
+
+    def test_a_second_connect_says_why_the_first_one_was_refused(self):
+        _, end = self.running_connect()
+        self.refused_join(**self.SEEN)
+        self.enterContext(patch.object(mcp, "pause", side_effect=lambda *_: end()))
+        with patch.object(bridge, "_observer_pid_absent", side_effect=lambda pid: pid == 43):
+            answer = self.connect()
+        self.assertEqual((answer["connected"], answer["state"]), (False, "refused"))
+        self.assertIn("PID 8", answer["edit_refusal"]["reason"])
+
+    def test_a_connect_does_not_join_another_kind_of_operation(self):
+        with studio_lifecycle.operation(self.ws, "main", "close") as operation:
+            record = dict(operation.data)
+        with patch.object(mcp, "studio_operation", side_effect=studio_lifecycle.Busy(dict(record, active=True))):
+            with self.assertRaises(studio_lifecycle.Busy):
+                self.connect()
+
+    def test_an_edit_goes_only_to_the_editor_that_it_expects(self):
+        self.team()
+        session = edit_owner.read(self.game, "main").public()["edit_session"]
+        self.assertRegex(session, "^observer-[0-9a-f]{12}$")
+        edit = {"path": "Workspace.Part", "properties": {"Anchored": True}, "place": "main"}
+        with (patch.object(mcp, "loopback_opener") as transport,
+              patch.object(self.game, "key", return_value="fixture")):
+            send = transport.return_value.open
+            send.return_value.__enter__.return_value.read.return_value = b'{"ok": true}'
+            for wanted in ("studio", "studio-" + session[-12:], "observer-" + "0" * 12):
+                for call in (edit, dict(place="main", edits=[edit])):
+                    call = {key: value for key, value in call.items() if call is edit or key != "place"} | {"place": "main"}
+                    if "edits" in call:
+                        call["edits"] = [{k: v for k, v in edit.items() if k != "place"}]
+                    with self.subTest(wanted=wanted, several="edits" in call), \
+                            self.assertRaisesRegex(mcp.ToolError, r"\[editor_differs\].*Nothing was sent"):
+                        mcp.call_tool(self.game, "set_properties", dict(call, expect=wanted))
+            with self.assertRaisesRegex(mcp.ToolError, "expect takes"):
+                mcp.call_tool(self.game, "set_properties", dict(edit, expect="Studio"))
+            send.assert_not_called()
+            for wanted in ("observer", session):
+                self.assertEqual(mcp.call_tool(self.game, "set_properties", dict(edit, expect=wanted))["source"], "observer")
+            self.assertNotIn(b"expect", transport.mock_calls[1].args[0].data)
+        self.update(epoch=2)
+        self.assertNotIn("edit_session", edit_owner.read(self.game, "main").public())
 
     def lacks(self, code, tool="connect"):
         """The refusal names this proof, offers one step and speaks of Play only in Play."""

@@ -373,6 +373,29 @@ class WriteRouteTests(RouteCase):
                          (True, {"Anchored": True, "Attributes": {"New": 1}}, ["Old"]))
         self.assertTrue(self.recorded())
 
+    def test_studio_takes_only_an_edit_that_expects_it(self):
+        plugin = edit_owner.View("ready", edit_owner.PLUGIN, ("plugin-a", 1))
+        self.owner.return_value = plugin
+        self.game.window.answer = lambda request: {"ok": True, "result": {
+            "path": "Workspace.Part", "changed": ["Anchored"], "unverified_properties": [], "undo_step": True}}
+        for wanted in ("observer", "observer-" + plugin.session[-12:], "studio-" + "0" * 12):
+            with self.subTest(wanted=wanted), self.assertRaisesRegex(mcp.ToolError, r"\[editor_differs\].*Nothing was sent"):
+                self.call("set_properties", expect=wanted, **self.EDIT)
+        self.assertEqual(self.game.window.sent, [])
+        for wanted in ("studio", plugin.session):
+            self.assertEqual(self.call("set_properties", expect=wanted, **self.EDIT)["source"], "studio")
+        self.owner.return_value = CLOSED  # a window without the plugin has no session to name
+        self.assertEqual(self.call("set_properties", expect="studio", **self.EDIT)["source"], "studio")
+        with self.assertRaisesRegex(mcp.ToolError, "without a synced session"):
+            self.call("set_properties", expect=plugin.session, **self.EDIT)
+
+    def test_an_editor_that_changes_while_the_edit_waits_its_turn_gets_nothing(self):
+        self.owner.side_effect = [CLOSED, edit_owner.View("ready", edit_owner.OBSERVER, ("tc2a1234-s1", 1))]
+        with self.assertRaisesRegex(mcp.ToolError, r"\[edit_owner_changed\].*Nothing was sent"):
+            self.call("set_properties", **self.EDIT)
+        self.assertEqual((self.game.window.sent, self.game.live.call_count), ([], 1))
+        self.assertTrue(mcp_route.studio_turn(self.game).acquire(blocking=False))
+
     def test_a_property_that_reads_back_differently_is_not_reported_as_done(self):
         self.game.window.answer = lambda request: {"ok": True, "result": {
             "path": "Workspace.Part", "changed": [], "unverified_properties": ["Size"], "undo_step": True}}

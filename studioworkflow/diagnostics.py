@@ -1,5 +1,6 @@
 """Inspect the installation without creating state or changing a game."""
 
+import contextlib
 import json
 from pathlib import Path
 import shlex
@@ -105,6 +106,13 @@ def _check_observers(workspace, check):
     from . import edit_owner
     for place in workspace.config["places"]:
         owner = edit_owner.read(workspace, place)
+        with contextlib.suppress(OSError, ValueError, RecursionError):  # without a record it has nothing to tell
+            record = None if owner.ready else edit_owner._record(workspace, place)
+            seen = edit_owner.standing(workspace, place, owner, record and record[2])
+            if seen and "studio_check" in seen:
+                check("observer", False, f"{place}: {seen['reason']}", seen["next"], place=place, code=seen["code"],
+                      studio_check=seen["studio_check"])
+                continue
         if owner.why not in ("observer_record_invalid", "observer_lock_invalid", "session_mismatch",
                              "session_invalid", "state_unreadable", "script_path_collision"):
             continue

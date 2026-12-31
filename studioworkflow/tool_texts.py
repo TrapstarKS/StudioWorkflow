@@ -20,7 +20,8 @@ TEXTS = {
         "editing, last write, sync issues. connection requires a matching Edit inventory. observer reports the "
         "process, which can be live while the sync is offline: next then says which of the two it is and what to "
         "call, and sync.heartbeat_age_seconds how long ago anything called in. next also says why a connected sync "
-        "sends nothing (Play, inventory still arriving, paused, blocked files); sync_issues end with the call that "
+        "sends nothing (Play, inventory still arriving, paused, blocked files); edit_refusal says why no edit goes, "
+        "what works and what is blocked meanwhile, and which open Studio stopped the last join; sync_issues end with the call that "
         "settles each file; held lists the files that a hold keeps, and any of them refuses a Team Create save; version is "
         "this server's. With bridge_error, observer.offline_reads=true permits local "
         "reads only. Check connection and edit_state before editing. A process or missing heartbeat alone does not "
@@ -33,9 +34,11 @@ TEXTS = {
         "observer works without Studio. Restores a stopped bridge without replacing a live observer "
         "(bridge_started). Uses the account signed in to Studio. Never use take_over. Leave active Play running. For "
         'separate work without connect use play_test source="saved" or rbxl_query on a file. Waits up to timeout s '
-        "for the join, which goes on by itself afterwards (status tells). An observer binary older than its source "
-        "is rebuilt first, in the background: rebuilding=true in the answer means call connect again in about a "
-        "minute."),
+        "for the join, which goes on by itself afterwards: studio action=wait with the job_id of the answer, or status, "
+        "tells how it ended. A connect while another one runs, also one of another session, waits for that one and "
+        "answers with its state. A refusal names the Studio (PID) that stopped the join, what ties it to the place and "
+        "what still works. An observer binary older than its source is rebuilt first, in the background: "
+        "rebuilding=true in the answer means call connect again in about a minute."),
     "studio": (
         "Keep Play running during edits and checks. Use studio_call with an explicit target. Get separate user "
         "approval for each action. Open reuses a verified plugin and never stops an observer. The save action never "
@@ -66,7 +69,8 @@ TEXTS = {
         "prove script files. close saves the same way first when it has to. Without a save tool it does not close a "
         "place with no script edit on record, and on Windows it can wait up to 300 s for the autosave of a pending "
         "one. An open, resolve_save or close, and on macOS a save, that takes more than 50 s goes on and answers state=running with a job_id; "
-        "background=true answers so at once. Poll action=wait with that job_id and the same place. wait is 0 to 50 "
+        "background=true answers so at once. Poll action=wait with that job_id and the same place. After a restart of "
+        "this server the record of the place still answers for its last operation (recorded=true). wait is 0 to 50 "
         "seconds."),
     "change": (
         "Replace unique text in clean Edit-mode scripts after staged syntax checks. sync must match auto_sync. save "

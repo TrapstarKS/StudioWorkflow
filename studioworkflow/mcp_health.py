@@ -426,7 +426,7 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
         owner = edit_owner.read(game, place, observer=observer)
         row.update(owner.public(
             bridge_ready=info.get("state") == "ready", port=observer_save.observer_port(observer, game.config.get("port"))))
-        refused = edit_owner.standing(game, place, owner, observer)
+        refused = edit_owner.standing(game, place, owner, observer, paused=info.get("outbound_paused") is True)
         if refused:
             row["edit_refusal"] = refused
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):

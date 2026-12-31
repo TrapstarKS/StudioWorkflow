@@ -1855,7 +1855,7 @@ def studio_pids(place_id, title=None):
         if windows is None:
             raise _NeedsAccessibility(message + "Allow Accessibility for this program in System Settings > Privacy & "
                                       "Security, or close that Studio.")
-        raise _StudioUnsafe(message + "Bring its window to this Space and let it load, or close it.")
+        raise _HiddenPlace(message + "Bring its window to this Space and let it load, or close it.")
     return found
 
 
@@ -2091,6 +2091,10 @@ def mac_studio_windows():
 
 
 class _NeedsAccessibility(_StudioUnsafe):
+    pass
+
+
+class _HiddenPlace(_StudioUnsafe):
     pass
 
 

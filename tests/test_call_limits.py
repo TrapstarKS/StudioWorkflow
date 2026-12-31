@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 
 from studioworkflow import (config, edit_owner, mcp, mcp_jobs, observer_save, opencloud, packages, studio,
                             studio_lifecycle)
+from test_mcp_concurrency import until
 
 
 class Case(unittest.TestCase):
@@ -126,6 +127,29 @@ class CallLimitTests(Case):
             result = self.value(self.ask("studio", 2, action="wait", job_id=job, wait=30))["result"]
         self.assertEqual((result["ok"], result["code"], result["state"]), (False, "workspace_changed", "unconfirmed"))
         self.assertEqual(result["action"], edit_owner.REASONS["workspace_changed"][1])
+
+    def test_the_end_of_a_close_is_told_after_the_server_that_ran_it_is_gone(self):
+        def slow(game, a):
+            studio_lifecycle.phase(game, "main", "requesting_close")
+            self.gate.wait(30)
+            with studio_lifecycle.operation(game, "main", "close") as operation:
+                operation.finish({"state": "closed"})
+            return {"state": "closed"}
+        with mock.patch.object(mcp, "CALL_SECONDS", 0), mock.patch.object(mcp, "studio_locked", side_effect=slow):
+            job = self.value(self.ask("studio", action="close"))["job_id"]
+            jobs, asked = dict(mcp_jobs._JOBS), dict(action="wait", job_id=job, wait=0)
+            until(lambda: studio_lifecycle.status(self.game, "main").get("phase") == "requesting_close")
+            with mock.patch.dict(mcp_jobs._JOBS, clear=True):  # another server of the same workspace
+                running = self.value(self.ask("studio", 2, **asked))
+                self.assertEqual((running["state"], running["recorded"], running["action"]), ("running", True, "close"))
+            self.gate.set()
+            self.assertTrue(jobs[job].done.wait(30))
+            with mock.patch.dict(mcp_jobs._JOBS, clear=True):
+                ended = self.value(self.ask("studio", 3, **asked))
+                self.assertEqual((ended["state"], ended["job_id"], ended["result"]["state"]), ("finished", job, "closed"))
+                self.assertIn("Do not repeat", ended["result"]["next"])
+                other = self.ask("studio", 4, action="wait", job_id="studio-" + "0" * 32, wait=0)
+        self.assertIn("Unknown Studio job", other["content"][0]["text"])
 
     def test_an_edit_of_a_place_whose_close_was_handed_over_is_refused(self):
         with (mock.patch.object(mcp, "CALL_SECONDS", 0.2), mock.patch("studioworkflow.mcp_route.studio_running", return_value=True),
