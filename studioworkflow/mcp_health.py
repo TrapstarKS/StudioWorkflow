@@ -193,9 +193,10 @@ def _tool_part(name, row):
             **({"reason": row["reason"]} if state in ("differs", "unknown") and row.get("reason") else {})}
 
 
-def parts(game, health, places, tools=None):
+def parts(game, health, places, tools=None, plugin=None):
     """What runs here and what is selected to run: version, source, short hash, whether it is the version of this copy, and
-    the writes that a difference stops. A part that does not tell is unknown, never the same."""
+    the writes that a difference stops. A part that does not tell is unknown, never the same. `plugin` is a state that the
+    caller read, or {} when it may not read the key."""
     from . import binaries, installation
     from .bridge import _observer_record, _observer_version
     disk = fingerprint()
@@ -210,7 +211,7 @@ def parts(game, health, places, tools=None):
                   **({"source": "this copy" if here else "another copy"} if health else {}),
                   **({"stops": "edits and saves of an MCP server with other code"} if state == "differs" else {})})
     try:
-        plugin = installation.plugin_state(game.root)
+        plugin = installation.plugin_state(game.root) if plugin is None else plugin
         state = "missing" if not plugin["installed"] else "same" if plugin["current"] else "differs"
         found.append({"part": "plugin", "version": plugin.get("version"), "source": "installed file", "state": state})
     except (OSError, ValueError, KeyError, TypeError):

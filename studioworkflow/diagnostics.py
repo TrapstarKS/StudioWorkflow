@@ -191,6 +191,7 @@ def doctor(root):
         result["places"] = bridge_places
     _check_observers(target, check)
     _check_reader(check)
+    plugin = {}
     if problem is not None:
         check("service", False, *service_problem(root, config["port"], problem), problem=problem)
         check("plugin_version", False, "Plugin comparison skipped until the workspace bridge can be verified",
@@ -220,7 +221,7 @@ def doctor(root):
             check("studio", ready, "Open a configured place in Edit mode and accept the plugin's localhost/script permissions; ready means an inventory is complete",
                   studio_fix(root, places))
     from .mcp_health import parts
-    result["parts"] = parts(target, health if problem is None else None, config["places"])
+    result["parts"] = parts(target, health if problem is None else None, config["places"], plugin=plugin)
     result["latency"] = {"health_round_trip_ms": round_trip,
                          "heartbeat_age_seconds": {name: item.get("heartbeat_age_seconds")
                                                    for name, item in places.items()}}
