@@ -22,6 +22,7 @@ import atexit
 import collections
 import contextlib
 import copy
+import dataclasses
 import functools
 import http.client
 import importlib
@@ -1462,10 +1463,11 @@ def tool_status(game, a):
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 result["places"][place][field] = info[field]
-        refused = edit_owner.standing(game, place, owner, observer)
+        refused = edit_owner.standing(game, place, owner, observer, paused=info.get("outbound_paused") is True)
         if refused:
             result["places"][place]["edit_refusal"] = refused
-            if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
+            if (observer["state"] == "unknown" or "studio_check" in refused
+                    or owner.state in ("recovering", "unverified", "offline", "refreshing")
                     and owner.identity and not summary.get("offline_reads")):
                 advice = refused["next"]
         if advice:
@@ -1539,13 +1541,84 @@ def studio_operation(game, place, action):
 def tool_connect(game, a):
     if flag(a, "take_over"):
         raise ToolError("take_over is not supported. Keep the existing Studio and Play sessions running.")
-    with studio_operation(game, game.place(a.get("place")), "connect") as operation:
-        result = connect_locked(game, a)
-        if result.get("bridge_started") and (note := mcp_health.newer_server(game)):
-            result["versions"] = note
-        operation.finish({"state": "connected" if result.get("connected")
-                          else "joining" if not result.get("rebuilding") else "rebuilding"})
-        return result
+    place = game.place(a.get("place"))
+    try:
+        with studio_operation(game, place, "connect") as operation:
+            result = connect_locked(game, a)
+            if result.get("bridge_started") and (note := mcp_health.newer_server(game)):
+                result["versions"] = note
+            state = "connected" if result.get("connected") else "joining" if not result.get("rebuilding") else "rebuilding"
+            operation.finish({"state": state})
+            if state == "joining" and operation.data["operation"] == "connect":
+                result["job_id"] = "studio-" + operation.data["op_id"]
+            return result
+    except studio_lifecycle.Busy as error:
+        running = error.status
+        if (running.get("operation") not in ("connect", "auto_reconnect") or running.get("active") is not True
+                or running.get("unconfirmed_receipt")):
+            raise
+        timeout = join_timeout(a)
+        CALLS.yield_turn()
+        result = connect_state(game, place, running["op_id"], timeout)
+        return result if result.get("state") == "refused" else {**result, "users": hold_lease(game, place)}
+    except ToolError as error:
+        if (getattr(error, "details", None) or {}).get("code") in edit_owner.REASONS:
+            now = edit_owner.meanwhile(edit_owner.read(game, place))
+            error.args = (f"{error} Works now: {now['works']}. Blocked: {now['blocked']}.",)
+        raise
+
+
+def connect_state(game, place, op, seconds):
+    """What became of a connect that another call started. It never starts one."""
+    deadline = time.monotonic() + seconds
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
+    while True:
+        with edit_owner.PROBE:
+            record = studio_lifecycle.status(game, place)
+        observer = game.observer_status(place)
+        owner = edit_owner.read(game, place, observer=observer)
+        going = record.get("op_id") == op and record.get("active") is True or observer.get("state") in LIVE_STATES
+        if owner.ready or not going or time.monotonic() >= deadline or CALLS.gave_up():
+            break
+        pause(delays, deadline)
+    result = {**owner.public(port=observer_port(observer, game.config.get("port"))), "connected": owner.ready,
+              "observer": summarize_observer(observer)}
+    if owner.ready:
+        return {**result, "already_running": True}
+    if going:
+        return {**result, "state": "joining", "job_id": f"studio-{op}",
+                "note": "Another call is joining this place, and this one started nothing. "
+                        f"Next: studio action=wait place={place} job_id=studio-{op}"}
+    refused = edit_owner.standing(game, place, owner, observer)
+    return {**result, "state": "refused", **({"edit_refusal": refused} if refused else {}),
+            "note": "The other connect ended without a session. Read edit_refusal and status before a new one."}
+
+
+def recorded_job(game, place, job_id, seconds):
+    """A Studio operation that this server has no job for: the record of its place keeps the ID and the end."""
+    deadline = time.monotonic() + seconds
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
+    CALLS.yield_turn()
+    while True:
+        with edit_owner.PROBE:
+            record = studio_lifecycle.status(game, place)
+        if "studio-" + str(record.get("op_id")) != job_id:
+            raise ToolError("Unknown Studio job for this workspace. Check status mode=health before retrying.")
+        joining = record.get("operation") == "connect"
+        if joining or not record["active"] or time.monotonic() >= deadline or CALLS.gave_up():
+            break
+        pause(delays, deadline)
+    job = {"job_id": job_id, "action": record.get("operation"), "place": place, "phase": record.get("phase"), "recorded": True}
+    if joining:
+        result = connect_state(game, place, record["op_id"], max(0, deadline - time.monotonic()))
+        going = result.get("state") == "joining"
+    else:
+        going = record["active"]
+        result = {k: record[k] for k in ("state", "code", "unconfirmed_receipt", "receipt_via") if k in record}
+        result["next"] = "Call status mode=health for the place as it is now. Do not repeat the operation before that."
+    if going:
+        return {**job, "state": "running", "next": f"studio action=wait place={place} job_id={job_id}"}
+    return {**job, "state": "finished", "result": result}
 
 
 def plugin_connection(game, place, started_bridge):
@@ -1581,12 +1654,16 @@ def join_can_settle(lifecycle):
     return not lifecycle.get("unconfirmed_receipt") or lifecycle.get("receipt_via") == "team-create"
 
 
-def connect_locked(game, a):
-    place = game.place(a.get("place"))
+def join_timeout(a):
     timeout = a.get("timeout", CONNECT_SECONDS)
     if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
         raise ToolError("Choose a finite, nonnegative join timeout.")
-    timeout = call_seconds(timeout)
+    return call_seconds(timeout)
+
+
+def connect_locked(game, a):
+    place = game.place(a.get("place"))
+    timeout = join_timeout(a)
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
@@ -1615,7 +1692,8 @@ def connect_locked(game, a):
                   "observer": summarize_observer(current), "users": hold_lease(game, place),
                   "note": "Shared with every session that connected: do not disconnect it while others work"}
         if not result["connected"]:
-            result["edit_refusal"] = owner.lacks("observer_joining" if owner.vacant else None)
+            result["edit_refusal"] = (edit_owner.standing(game, place, owner, current)
+                                      or owner.lacks("observer_joining" if owner.vacant else None))
             result["note"] = "{reason}. {next}".format(**result["edit_refusal"])
         outdated = observer_outdated(current)
         if outdated:
@@ -1662,8 +1740,13 @@ def connect_locked(game, a):
         try:
             title = studio._cached_title(game, place_id) if os.name == "nt" or sys.platform == "darwin" else None
             possible_studio = studio.studio_pids(place_id, title)
+        except (studio._NeedsAccessibility, studio._HiddenPlace):
+            # A hidden title says nothing. The observer reads the log of that Studio, and joins only when it shows it elsewhere.
+            possible_studio = []
         except studio._StudioUnsafe as error:
-            raise ToolError(str(error)) from error
+            unclear = ToolError(str(error))
+            unclear.details = {"code": "studio_unverified", "action": edit_owner.REASONS["studio_unverified"][1]}
+            raise unclear from error
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             raise edit_owner.refusal(None, ToolError, code="studio_unverified") from error
         final = edit_owner.read(game, place, observer=current, for_connect=True)
@@ -1673,6 +1756,9 @@ def connect_locked(game, a):
                    else "cancelled" if CALLS.gave_up() else "observer_changed" if observer_stamp(status_path) != stamp
                    else "workspace_changed" if read_config(game.root) != game.config else None)
         if changed:
+            if changed == "studio_may_have_place":
+                pids = ", ".join(map(str, possible_studio))
+                final = dataclasses.replace(final, detail=f"PID {pids}, by its window title or launch argument")
             raise edit_owner.refusal(final, ToolError, code=changed)
         ensure_observer_start(game, place, current)
     with (game.state / f"tc-{place}.log").open("ab") as log:
@@ -1706,13 +1792,21 @@ def connect_locked(game, a):
                        "running and keep editing Files/; play_test with source=\"saved\" still works. Call connect again "
                        "after that Studio opens a place or closes. Do not retry in a loop.",
                     2: f"Configuration error; see {log_file}"}.get(code, f"See {log_file}")
-            raise ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
+            ended = game.observer_status(place)
+            seen = edit_owner.join_check(ended) if code in (4, 5) and ended.get("pid") == process.pid else None
+            if seen:
+                hint = f"{seen['reason']} [{seen['code']}]. Next: {seen['next']}"
+            error = ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
+            if seen:
+                error.details = {"code": seen["code"], "action": seen["next"]}
+            raise error
         if CALLS.gave_up():
             break
         pause(delays, deadline)
     hold_lease(game, place)  # still joining, but this session uses it
     waited = round(time.monotonic() - started, 1)
-    return {"connected": False, "note": f"Still joining after {waited:g} s (it goes on by itself); call status shortly.",
+    return {"connected": False, "note": f"Still joining after {waited:g} s (it goes on by itself). Ask with studio "
+                                        "action=wait and job_id, or status.",
             "observer": summarize_observer(status), "waited_seconds": waited, **rebuild}
 
 
@@ -1768,7 +1862,10 @@ def tool_studio(game, a):
         if (a.keys() - {"place", "action", "job_id", "wait"}
                 or not isinstance(a.get("job_id"), str) or not a["job_id"].strip()):
             raise ToolError("studio wait requires job_id and accepts only place and wait with it")
-        return mcp_jobs.wait(game.root, place, a.get("job_id"), a.get("wait", 15), CALLS)
+        try:
+            return mcp_jobs.wait(game.root, place, a.get("job_id"), a.get("wait", 15), CALLS)
+        except mcp_jobs.Unknown:
+            return recorded_job(game, place, a["job_id"], a.get("wait", 15))
     if "job_id" in a or "wait" in a:
         raise ToolError("job_id and wait require action=wait")
     if action != "saved" and a.keys() & {"paths", "targets", "version", "sha256"}:
@@ -5780,7 +5877,8 @@ TOOLS = {
                               "Restores a stopped bridge without replacing a live observer. Uses the account signed "
                               "in to Studio. Never use take_over. Leave active Play running. Separate work needs no "
                               'connect: play_test source="saved", or rbxl_query on a file. The join goes on by '
-                              "itself after timeout s (status tells). rebuilding=true: call again in about a minute.",
+                              "itself after timeout s: ask studio action=wait with its job_id, or status. A connect "
+                              "during another one joins it. rebuilding=true: call again in about a minute.",
                 {**PLACE, "read_only": B,
                  "take_over": {**B, "description": "Only false is accepted."},
                  "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
