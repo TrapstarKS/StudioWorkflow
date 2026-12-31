@@ -66,8 +66,8 @@ REASONS = {
     "studio_silent": ("The Studio plugin stopped calling in without saying goodbye",
                       AGAIN + " If auto_reconnect shows there, let it finish."),
     "studio_exit_unproven": ("The Studio plugin said goodbye, but nothing proves that its Studio process ended",
-                             "Wait for the plugin to call in again or for that Studio to close, then call status. "
-                             "Leaving the place is not enough."),
+                             "Call connect once: it uses the plugin if that calls in again, or joins by itself after that "
+                             "Studio closes or leaves the place."),
     "studio_owns_edit": ("Studio has this place open", "Call status and keep using that session."),
     "studio_has_place": ("The observer left because Studio opened this place", "Wait for the Studio plugin, then call status."),
     "studio_may_have_place": ("An open Roblox Studio may have this place",
@@ -192,6 +192,11 @@ def _told(row):
             **({"version": row["version"]} if re.fullmatch("[0-9.]{1,20}", str(row.get("version"))) else {})}
 
 
+def waiting(observer):
+    """Whether the observer stays outside until an open Studio leaves the place or can be told apart."""
+    return (observer or {}).get("join_stage") == "waiting_studio" and observer.get("state") in JOINING
+
+
 def join_check(observer):
     """Why the last join did not start or still waits, from the look at the open Studios in the observer's record:
     {code, reason, next, studio_check}. None when the record does not tell, as an older observer's never does."""
@@ -217,7 +222,6 @@ def join_check(observer):
         step = "Ask the user to close that Studio, then call connect once."
         if showing in ("no_place", "another_place") and row.get("matched") == "place":
             why = f"{name} had this place ({source}) and nothing proves that its session ended"
-            step += " Leaving the place is not enough."
         else:
             why = f"{name} {'may have' if row.get('from') == 'possible_log' else 'has'} {what} ({source})"
     elif by == "timeout":
@@ -233,6 +237,9 @@ def join_check(observer):
         step = "Ask the user to open another place in it or to close it, then call connect once."
     if pid and bridge._observer_pid_absent(pid):
         step = "That Studio has closed since. Call connect once, when authorized."
+    if waiting(observer):
+        step = ("Nothing to do: it joins by itself once that Studio closes or shows another place, and Studio becomes the "
+                "editor if its plugin connects. Local files, search, syntax and play_test on a saved copy work meanwhile.")
     check = {"by": by, "seconds_ago": round(max(0, time.time() - seen["at"])), "plugin": plugin, "studios": studios[:8]}
     return {"code": code, "reason": why, "next": step, "studio_check": {k: v for k, v in check.items() if v not in (None, {}, [])}}
 
@@ -252,7 +259,7 @@ def standing(ws, place, view, observer=None, *, paused=False):
     else:
         lacks = (view if joining.ready else joining).lacks()
         if seen and lacks["code"] == "observer_joining":  # it waits for an answer about the open Studios
-            lacks = {**seen, "code": "observer_joining", "next": lacks["next"]}
+            lacks = {**seen, "code": "observer_joining", "next": seen["next"] if waiting(observer) else lacks["next"]}
     return {**lacks, **meanwhile(view)}
 
 

@@ -272,27 +272,23 @@ class OwnerTests(unittest.TestCase):
         return (self.enterContext(patch.object(studio, "studio_pids", return_value=list(studios))),
                 self.enterContext(patch.object(mcp, "spawn")))
 
-    def test_first_connect_after_a_manual_close_needs_that_studio_to_be_gone(self):
+    def test_first_connect_after_a_manual_close_leaves_an_open_studio_to_the_observer(self):
         identity = self.closed_by_hand()
         studios, spawn = self.joining()
         for answer in (("studio", 10.0), ("studio", None), OSError("denied")):
             identity.side_effect = [answer] * 9 if isinstance(answer, tuple) else answer
             with self.subTest(answer=answer):
                 self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
-                with self.assertRaises(mcp.ToolError):
-                    self.connect(rebuild=False)
-        spawn.assert_not_called()
+                self.connect(rebuild=False, timeout=0)
+                spawn.assert_called_once()
+                self.assertNotIn("--take-over", spawn.call_args.args[0])
+                spawn.reset_mock()
         identity.side_effect = None
         # The PID now belongs to another process, or to none.
         for answer in (("other", 99.0), None):
             identity.return_value = answer
             with self.subTest(answer=answer):
                 self.assertEqual(edit_owner.read(self.game, "main").state, "closed")
-        studios.return_value = [77]
-        with self.assertRaises(mcp.ToolError):
-            self.connect(rebuild=False)
-        spawn.assert_not_called()
-        studios.return_value = []
         self.connect(rebuild=False, timeout=0)
         spawn.assert_called_once()
 
@@ -429,43 +425,32 @@ class OwnerTests(unittest.TestCase):
         self.assertTrue(result["connected"])
         self.assertEqual(result["connection"], "studio-plugin")
 
-    def test_launch_hint_blocks_join_but_does_not_select_an_owner(self):
-        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
-              patch.object(studio, "studio_pids", return_value=[123]) as pids,
-              self.assertRaises(mcp.ToolError)):
-            self.connect(rebuild=False)
-        pids.assert_called_once_with(1, None)
-        self.assertEqual(edit_owner.read(self.game, "main").public()["connection"], "none")
+    def test_an_open_studio_is_left_to_the_observer_which_waits_and_joins_by_itself(self):
+        _, spawn = self.joining()
+        spawn.return_value = Mock(pid=41, **{"poll.return_value": None})
+        record = {"state": "joining", "join_stage": "waiting_studio", "pid": 41, "started": 1.0,
+                  "studio_check": {"verdict": "open", "at": time.time(), "by": "processes", "studios": [
+                      {"pid": 8, "age_seconds": 90, "matched": "place", "from": "own_log", "showing": "place"}]}}
+        first = [self.game.observer_status("main")] * 6
+        with patch.object(self.game, "observer_status", side_effect=lambda *_: first.pop() if first else record):
+            result = self.connect(rebuild=False, timeout=30)
+        self.assertNotIn("--take-over", spawn.call_args.args[0])
+        self.assertFalse(result["connected"])
+        self.assertLess(result["waited_seconds"], 10)
+        self.assertEqual((result["waiting"]["code"], result["waiting"]["studio_check"]["studios"][0]["pid"]), ("studio_may_have_place", 8))
+        self.assertIn("joins by itself", result["note"])
 
-    def test_a_studio_that_hides_its_title_is_left_to_the_check_of_the_observer(self):
-        studios, spawn = self.joining()
-        for error in (studio._NeedsAccessibility, studio._HiddenPlace):
-            studios.side_effect = error("hidden (PID 40)")
-            self.connect(rebuild=False, timeout=0)
-            spawn.assert_called_once()
-            self.assertNotIn("--take-over", spawn.call_args.args[0])
-            spawn.reset_mock()
-        studios.side_effect = studio._StudioUnsafe("cannot tell (PID 40)")
-        with self.assertRaisesRegex(mcp.ToolError, r"cannot tell \(PID 40\)"):
-            self.connect(rebuild=False)
-        spawn.assert_not_called()
-
-    def test_the_window_title_can_veto_a_join_on_macos(self):
-        title = "Game - Roblox Studio"
-        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
-              patch.object(studio, "_cached_title", return_value=title),
-              patch.object(mcp, "os", SimpleNamespace(**{**vars(os), "name": "posix"})),
-              patch.object(studio, "studio_pids", return_value=[123]) as pids):
-            for platform, expected in (("darwin", title), ("linux", None)):
-                with self.subTest(platform=platform), \
-                        patch.object(mcp, "sys", SimpleNamespace(**{**vars(sys), "platform": platform})):
-                    with self.assertRaises(mcp.ToolError):
-                        self.connect(rebuild=False)
-                    pids.assert_called_with(1, expected)
+    def test_connect_to_a_studio_in_play_answers_and_holds_only_the_writes(self):
+        self.snapshot()
+        self.update(mode="Play")
+        with patch.object(mcp, "spawn", side_effect=AssertionError):
+            result = self.connect(rebuild=False)
+        self.assertEqual((result["connected"], result["edit_state"], result["edit_refusal"]["code"]), (True, "play", "play"))
+        self.assertFalse(edit_owner.read(self.game, "main").ready)
 
     def test_switch_during_process_probe_reuses_verified_inventory(self):
         with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
-              patch.object(studio, "studio_pids", side_effect=lambda *_: self.snapshot() or [123])):
+              patch.object(mcp, "read_config", side_effect=lambda *_: self.snapshot() or self.game.config)):
             result = self.connect(rebuild=False)
         self.assertEqual(result["connection"], "studio-plugin")
         self.assertIs(result["instance_api"], False)

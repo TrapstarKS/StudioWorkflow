@@ -1627,6 +1627,11 @@ def recorded_job(game, place, job_id, seconds):
 def plugin_connection(game, place, started_bridge):
     observer = game.observer_status(place)
     current = edit_owner.read(game, place, observer=observer)
+    if current.source == edit_owner.PLUGIN and current.state in ("play", "refreshing"):
+        waits = edit_owner.standing(game, place, current, observer)
+        return {**current.public(), "connected": True, "already_running": True, "bridge_started": started_bridge,
+                "observer": summarize_observer(observer), "edit_refusal": waits,
+                "note": "Studio has this place, so do not start an observer. Writes wait: {reason}. {next}".format(**waits)}
     if (not current.ready or current.source != edit_owner.PLUGIN or observer["state"] in LIVE_STATES
             or isinstance(game, Game) and read_config(game.root) != game.config):
         raise edit_owner.refusal(current, ToolError, code="workspace_changed" if current.source == edit_owner.PLUGIN
@@ -1704,7 +1709,9 @@ def connect_locked(game, a):
         return result
     with edit_owner.PROBE:
         lifecycle = studio_lifecycle.status(game, place)
-    if not owner.vacant or not join_can_settle(lifecycle):
+    # After a goodbye that Studio can be on its start page. The observer looks at it, and waits while it has the place.
+    settled = owner.vacant or owner.why == "studio_exit_unproven"
+    if not settled or not join_can_settle(lifecycle):
         raise edit_owner.refusal(owner, ToolError, code="receipt_unconfirmed")
     began = time.monotonic()
     rebuild = {}
@@ -1737,31 +1744,14 @@ def connect_locked(game, a):
     if a.get("read_only"):
         command.append("--read-only")
     if isinstance(game, Game):
-        from . import studio
-        place_id = game.place_id(place)
-        # A launch hint can veto a new join. It cannot select a session or replace an observer.
-        try:
-            title = studio._cached_title(game, place_id) if os.name == "nt" or sys.platform == "darwin" else None
-            possible_studio = studio.studio_pids(place_id, title)
-        except (studio._NeedsAccessibility, studio._HiddenPlace):
-            # A hidden title says nothing. The observer reads the log of that Studio, and joins only when it shows it elsewhere.
-            possible_studio = []
-        except studio._StudioUnsafe as error:
-            unclear = ToolError(str(error))
-            unclear.details = {"code": "studio_unverified", "action": edit_owner.REASONS["studio_unverified"][1]}
-            raise unclear from error
-        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
-            raise edit_owner.refusal(None, ToolError, code="studio_unverified") from error
+        # The observer looks at every open Studio itself. While one may have this place it waits, and then joins.
         final = edit_owner.read(game, place, observer=current, for_connect=True)
         if final.ready and final.source == edit_owner.PLUGIN:
             return plugin_connection(game, place, started_bridge)
-        changed = ("studio_may_have_place" if possible_studio else "edit_owner_changed" if final != owner
+        changed = ("edit_owner_changed" if final != owner
                    else "cancelled" if CALLS.gave_up() else "observer_changed" if observer_stamp(status_path) != stamp
                    else "workspace_changed" if read_config(game.root) != game.config else None)
         if changed:
-            if changed == "studio_may_have_place":
-                pids = ", ".join(map(str, possible_studio))
-                final = dataclasses.replace(final, detail=f"PID {pids}, by its window title or launch argument")
             raise edit_owner.refusal(final, ToolError, code=changed)
         ensure_observer_start(game, place, current)
     with (game.state / f"tc-{place}.log").open("ab") as log:
@@ -1803,11 +1793,14 @@ def connect_locked(game, a):
             if seen:
                 error.details = {"code": seen["code"], "action": seen["next"]}
             raise error
-        if CALLS.gave_up():
+        if CALLS.gave_up() or edit_owner.waiting(status) and status.get("pid") == process.pid:
             break
         pause(delays, deadline)
     hold_lease(game, place)  # still joining, but this session uses it
     waited = round(time.monotonic() - started, 1)
+    if edit_owner.waiting(status) and (seen := edit_owner.join_check(status)):
+        return {"connected": False, "waiting": seen, "note": "{reason}. {next}".format(**seen),
+                "observer": summarize_observer(status), "waited_seconds": waited, **rebuild}
     return {"connected": False, "note": f"Still joining after {waited:g} s (it goes on by itself). Ask with studio "
                                         "action=wait and job_id, or status.",
             "observer": summarize_observer(status), "waited_seconds": waited, **rebuild}
