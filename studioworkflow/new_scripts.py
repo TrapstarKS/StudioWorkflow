@@ -13,7 +13,7 @@ import sqlite3
 import time
 import urllib.error
 
-from . import bridge, edit_owner, mcp_route, saved_content
+from . import bridge, edit_owner, mcp_route, observer_save, saved_content
 
 
 MAX_PATHS = 100
@@ -137,6 +137,8 @@ def plan(ws, place, paths):
         ws.require_ready(db, place)
         if ws.outbound_pause(db, place)["paused"]:
             raise ValueError(f"{PAUSED} {mcp_route.NOT_SENT}")
+        if ws.waits_for_save(place):
+            raise ValueError(f"{observer_save.EDITS_WAIT} {observer_save.SETTLE} {mcp_route.NOT_SENT}")
         listed = dict(db.execute("SELECT path,hash FROM scripts WHERE place=?", (place,)).fetchall())
         spelled = {bridge.path_collision_key(path): path for path in listed}
         inside = {folder for path in listed for folder in folders(path)}

@@ -17,7 +17,7 @@ from urllib.parse import unquote
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 import zlib
 
-from . import config, packages, play_inputs, rbxl, studio
+from . import config, observer_save, packages, play_inputs, rbxl, studio
 from .bridge import safe_relative
 
 
@@ -394,11 +394,19 @@ def verify(root, place, paths=None, *, version=None, sha256=None, targets=None):
         place_id = workspace.config["places"][place]["place_id"]
         if type(place_id) is not int or not 1 <= place_id <= config.MAX_PLACE_ID:
             raise ValueError("Invalid configured place ID")
+        account = bool(rows) and not targets and not workspace.config.get("package_api_key_file")
         try:
             key = packages.read_key(workspace)
+        except packages.APIKeyError as error:
+            if not account:
+                raise RuntimeError(f"Cannot read this saved version. {_unread(error, version)} Nothing was compared.") from None
+            return _report(workspace, place, _with_account(workspace, place, version, rows), rows, results, targets)
+        try:
             reader = _ProofReader()
             if version is None:
                 version = studio.latest_saved_version(key, place_id, proof_reader=reader)
+                if (known := observer_save.known_version(workspace, place)) and type(version) is int:
+                    version = max(version, known["version"])  # A list can be behind for a moment.
             if type(version) is not int or not 1 <= version <= 2**53 - 1:
                 raise ValueError
             data = studio.download_place(key, place_id, version, proof_reader=reader)
@@ -417,6 +425,31 @@ def verify(root, place, paths=None, *, version=None, sha256=None, targets=None):
             raise RuntimeError("Saved content verification timed out") from None
         except (OSError, ValueError):
             raise RuntimeError("Cannot inspect saved content safely. Check rbx_query and the saved version.") from None
+    return _report(workspace, place, version, rows, results, targets)
+
+
+def _with_account(workspace, place, version, rows):
+    """Without a key: the account of Roblox Studio reads the version and answers the hash of each script."""
+    if version is None:
+        version = observer_save.newest_saved(workspace, place).number
+    saved = observer_save.saved_hashes(workspace, place, version)
+
+    def names(path):
+        parts = path.partition(".")[0].split("/")
+        return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+    # The reader marks the siblings of one name with a tilde, which no other name holds.
+    twins = {name.rpartition("~")[0] for path in saved for name in names(path) if "~" in name.rpartition("/")[2]}
+    for row in rows:
+        path = row["path"]
+        if path not in saved or not twins.isdisjoint(names(path)):
+            row.update(saved_sha=None, contained=None, reason="ambiguous_path" if path in saved else "path_or_source_unavailable")
+        else:
+            row.update(saved_sha=saved[path], contained=saved[path] == row["expected_sha"])
+    return version
+
+
+def _report(workspace, place, version, rows, results, targets):
     for row in rows + results:
         row["version"] = version
     report = {"ok": all(row["contained"] is True for row in rows + results), "place": place, "version": version,
@@ -424,4 +457,7 @@ def verify(root, place, paths=None, *, version=None, sha256=None, targets=None):
               "scope": "Selected content in one saved version only. No save requested or writer identified."}
     if targets:
         report["targets"] = results
+    if (known := observer_save.known_version(workspace, place)) and version < known["version"]:
+        report["newer_version"] = known["version"]
+        report["scope"] += f" Version {known['version']} is newer and was not compared."
     return report

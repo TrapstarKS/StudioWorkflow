@@ -402,6 +402,9 @@ class LiveSync:
             return answer("held", "Checkout is holding this file; apply or release when ready")
         if pause["paused"]:
             return answer("blocked", "Outbound delivery is paused" + (f": {pause['reason']}" if pause["reason"] else ""))
+        if self.waits_for_save(place):
+            from .observer_save import EDITS_WAIT, SETTLE
+            return answer("blocked", f"{EDITS_WAIT} {SETTLE}")
         if not self.config.get("auto_sync", False):
             return answer("blocked", "Automatic sync is off; send this file with apply")
         return answer("waiting", (row["detail"] if noted else "") or "Waiting to be sent")

@@ -386,9 +386,10 @@ class SaveTests(FinishCase):
         self.assertEqual(sum(asked, []), paths)
         config = {"version": 1, "port": 1024, "installation_id": "0" * 16, "places": {"lobby": {"place_id": 7}}}
         (self.root / "studio-workflow.json").write_text(json.dumps(config), encoding="utf-8")
-        for read in asked:  # the reader takes the paths and stops only where it needs the key
-            with self.assertRaisesRegex(RuntimeError, "Cannot read this saved version"):
-                saved_content.verify(self.root, "lobby", read, version=12)
+        with mock.patch.object(saved_content.observer_save, "saved_hashes", return_value={}) as reader:
+            for read in asked:  # the reader takes the paths
+                self.assertEqual(len(saved_content.verify(self.root, "lobby", read, version=12)["scripts"]), len(read))
+        self.assertEqual(reader.call_count, len(asked))
 
     def test_a_name_that_no_read_compares_leaves_the_other_files_compared(self):
         odd = ["ServerStorage/Shop%2Espec.luau", "ServerStorage/Shop~2.luau"]
@@ -581,7 +582,7 @@ class RealBridgeTests(live.LiveCase):
     def test_a_save_held_back_by_another_one_names_what_tells_its_outcome(self):
         self.local("return 1\n")
         record = self.ws.state / "studio-main.state.json"
-        for via, settles in (("team-create", True), ("studio-mcp", False)):
+        for via in ("team-create", "studio-mcp"):
             asked, ended = threading.Event(), threading.Event()
 
             def other():
@@ -603,7 +604,7 @@ class RealBridgeTests(live.LiveCase):
                 self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "save_unknown", "not_asked"), result)
                 self.assertTrue(result["next"].startswith("Do not save again."))
             self.assertNotIn("resolve_save", during["next"])
-            self.assertEqual("resolve_save" in after["next"], settles, via)
+            self.assertIn("resolve_save", after["next"], via)
 
     def test_an_edit_is_finished_when_the_editor_confirms_it(self):
         self.local("return 2\n")

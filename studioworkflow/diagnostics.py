@@ -113,14 +113,16 @@ def _check_observers(workspace, check):
                 check("observer", False, f"{place}: {seen['reason']}", seen["next"], place=place, code=seen["code"],
                       studio_check=seen["studio_check"])
                 continue
-        if owner.why not in ("observer_record_invalid", "observer_lock_invalid", "session_mismatch",
+        if owner.why not in ("observer_record_invalid", "observer_record_damaged", "observer_lock_invalid", "session_mismatch",
                              "session_invalid", "state_unreadable", "script_path_collision"):
             continue
         failure = owner.lacks()
         fix = failure["next"]
+        preview = command(workspace.root, "recover-observer", "--place", place)
         if owner.why == "observer_record_invalid":
-            preview = command(workspace.root, "recover-observer", "--place", place)
             fix = f"Check whether a stopped legacy observer can be recovered with {preview}. Do not delete its file."
+        elif owner.why == "observer_record_damaged":
+            fix = f"Preview the recovery, which changes nothing and names a missing proof: {preview}. Do not delete the file."
         check("observer", False, f"{place}: {failure['reason']}", fix, place=place, code=owner.why)
 
 

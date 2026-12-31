@@ -369,6 +369,10 @@ class StudioSessionTests(unittest.TestCase):
             self.assertTrue(result["isError"])
             self.assertIn("unconfirmed", result["content"][0]["text"])
             self.assertEqual(len(self.sent), before + 1)
+            self.assertIn("nothing was sent", self.invoke("save_place", confirm=True)["content"][0]["text"])
+            self.assertEqual(len(self.sent), before + 1)
+            for record in Path(self.game.state).glob("studio-*.state.json"):
+                record.unlink()  # as if settled
 
     def test_permission_changes_need_user_approval_and_matching_experience(self):
         self.state = dict(EDIT, universeId=14)

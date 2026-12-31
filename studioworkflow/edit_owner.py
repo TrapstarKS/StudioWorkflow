@@ -54,6 +54,14 @@ REASONS = {
     "observer_record_invalid": ("The observer's status file is missing, incomplete or of another place",
                                 "For an old stopped observer, preview studioworkflow recover-observer --place <place>. "
                                 "Show .studio-workflow/tc-<place>.json to the user. Do not delete it."),
+    "observer_record_damaged": ("The observer's status file is cut, empty or full of NUL bytes",
+                                "Preview studioworkflow recover-observer --place <place>: it names what --confirm would do "
+                                "or the proof that is missing. Do not delete the file."),
+    "observer_record_readable": ("The observer's record can be read, so there is nothing to recover",
+                                 "Call status, then connect once, when authorized."),
+    "observer_identity_unknown": ("Neither the index nor the log says which observer wrote the damaged record, and the "
+                                  "computer has not restarted since", LOOK + " A restart of the computer is a proof too."),
+    "studio_operation": ("Another open, save or close of this place has not ended", AGAIN),
     "session_mismatch": ("The index and the observer's record name different sessions", STAYS),
     "session_not_retired": ("The last session in the index was not closed, so it may still own Edit", STAYS),
     "observer_stopping": ("A disconnect was asked and the observer has not confirmed it", STAYS),
@@ -75,8 +83,7 @@ REASONS = {
     "studio_unverified": ("Cannot tell which place the open Roblox Studio has",
                           "Leave that Studio alone and call connect again after it shows its place or closes."),
     "receipt_unconfirmed": ("The last save of this place has no confirmed receipt",
-                            "Do not save or close again. studio action=resolve_save settles a save asked through "
-                            "Team Create, and action=saved with paths checks one asked through Studio."),
+                            "Do not save or close again. studio action=resolve_save reads the saved versions and settles it."),
     # The index.
     "inventory_incomplete": ("The place inventory is still being received", AGAIN),
     "plugin_transport_error": ("The Studio plugin reported a transport error after its last inventory", AGAIN),
@@ -292,12 +299,19 @@ def _session(ws, place, db, retry=False):
         return _session(ws, place, index, retry)
 
 
+def _record_lacks(ws, place):
+    return "observer_record_damaged" if bridge.observer_record_damaged(ws.state / f"tc-{place}.json") else "observer_record_invalid"
+
+
 def _record(ws, place):
     """The observer's own record, or None when it is not one of this place."""
     try:
-        return bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+        found = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
     except (FileNotFoundError, ValueError) as error:
-        raise ValueError("observer_record_invalid") from error
+        raise ValueError(_record_lacks(ws, place)) from error
+    if found is None and _record_lacks(ws, place) == "observer_record_damaged":  # an empty file is no error there
+        raise ValueError("observer_record_damaged")
+    return found
 
 
 def _stopping(ws, place):
@@ -327,7 +341,7 @@ def _doubt_unsettled(ws, place, observer, row):
         return "observer_lock_missing"
     if lacks := _stopping(ws, place):
         return lacks
-    if not bridge._observer_pid_absent(observer["pid"]):
+    if not bridge._observer_gone(observer):
         return "observer_process_running"
     never_joined = observer["session"].endswith("-s0") and observer["epoch"] == 0
     if row is None:
@@ -439,7 +453,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                 state = (observer or {}).get("state")
                 return View("recovering", why=(
                     "observer_joining" if state in JOINING else "observer_lock_held" if held
-                    else "observer_record_invalid" if state == "unknown" else "studio_has_place"))
+                    else _record_lacks(ws, place) if state == "unknown" else "studio_has_place"))
             if observer is None and (ws.state / f"tc-{place}.json").exists():
                 record = _record(ws, place)
                 if not record or record[2]["state"] not in _TERMINAL:
@@ -460,7 +474,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
 
         if not team and observer and observer.get("state") not in (*_TERMINAL, "not-started"):
             state = observer.get("state")
-            return unready("recovering", "observer_record_invalid" if state == "unknown" else "observer_joining"
+            return unready("recovering", _record_lacks(ws, place) if state == "unknown" else "observer_joining"
                            if state in JOINING else "observer_running")
         if not team and not held and bridge.closed_after(ws.state, place, at or heartbeat):
             if bridge.closed_after(ws.state, place, max(heartbeat or 0, at or 0)):

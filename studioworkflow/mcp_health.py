@@ -400,15 +400,15 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
         info = status.get(place) or {}
         try:
             observer = game.observer_status(place)
-        except (OSError, ValueError, RuntimeError, tool_error):
-            observer = {"state": "unknown"}
+        except (OSError, ValueError, RuntimeError, tool_error) as error:
+            observer = {"state": "unknown", "code": (getattr(error, "details", None) or {}).get("code")}
         lifecycle = _lifecycle_summary(game, place)
         plugin = sessions.get(place, {"session": None})
         if info.get("state") != "ready" and info.get("plugin_transport_error"):
             plugin["last_error"] = info["plugin_transport_error"]
         place_id = game.place_id(place)
         row = {"place_id": place_id, "sync": info.get("state", "unknown"), "plugin": plugin,
-               "observer": {k: observer[k] for k in ("state", "exit_reason", "bridge_error") if observer.get(k)},
+               "observer": {k: observer[k] for k in ("state", "code", "exit_reason", "bridge_error") if observer.get(k)},
                "studio": getattr(game, "_session_summary", {}).get(str(place_id)),
                "lifecycle": lifecycle}
         record_problem = lifecycle.get("code") in _LIFECYCLE_PROBLEMS
@@ -419,9 +419,8 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
             team = lifecycle.get("receipt_via") == "team-create"
             row["next"] = (f"Save receipt unconfirmed for {place}. Do not repeat save{',' if not team else ' or'} close "
                            f"Studio{' or reconnect' if not team else ''}. "
-                           "After any pending operation, inspect Studio and use studio action=saved with paths "
-                           "to verify script hashes only. Check instance edits separately. A save asked through Team "
-                           "Create is settled by studio action=resolve_save, which saves nothing.")
+                           "After any pending operation studio action=resolve_save settles it and saves nothing. "
+                           "studio action=saved with paths verifies script hashes only. Check instance edits separately.")
             receipt_advice = receipt_advice or row["next"]
         owner = edit_owner.read(game, place, observer=observer)
         row.update(owner.public(

@@ -174,6 +174,16 @@ class OwnerTests(unittest.TestCase):
             spawn.assert_called_once()
             self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
 
+    def test_exit_five_does_not_wait_for_the_program_that_got_the_pid_of_the_observer(self):
+        self.team()
+        self.ws.receive("/disconnect", dict(place_id=1, session="tc2a1234-s1", epoch=1, mode="Edit",
+                                            protocol_version=3, request_id=str(next(self.requests))))
+        self.left_in_doubt().return_value = False
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        for same, why in ((True, "observer_process_running"), (False, "")):
+            with patch.object(mcp, "process_matches", return_value=same):
+                self.assertEqual(edit_owner.read(self.game, "main", observer=record, for_connect=True).why, why)
+
     def test_exit_five_does_not_retire_a_silent_session(self):
         self.team()
         self.update(heartbeat=0, complete=0)
@@ -949,9 +959,9 @@ class OwnerTests(unittest.TestCase):
         self.record.write_text("{", encoding="utf-8")
         damaged = edit_owner.read(self.game, "main")
         self.record.unlink()
-        for view in (damaged, edit_owner.read(self.game, "main")):
-            self.assertEqual((view.state, view.source, view.identity, view.why),
-                             ("unverified", "none", (), "observer_record_invalid"))
+        for view, why in ((damaged, "observer_record_damaged"),
+                          (edit_owner.read(self.game, "main"), "observer_record_invalid")):
+            self.assertEqual((view.state, view.source, view.identity, view.why), ("unverified", "none", (), why))
 
     def test_an_unreadable_index_is_named_with_its_error(self):
         for error, code, detail in ((sqlite3.OperationalError("database is locked"), "index_busy", "OperationalError"),

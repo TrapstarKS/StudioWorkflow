@@ -96,6 +96,8 @@ def source(ws, db, place, path):
         raise edit_owner.refusal(None, code="inventory_incomplete")
     if ws.outbound_pause(db, place)["paused"]:
         raise ValueError("Outbound delivery is paused")
+    if ws.waits_for_save(place):
+        raise ValueError(f"{observer_save.EDITS_WAIT} {observer_save.SETTLE}")
     record = db.execute("""SELECT s.source,s.metadata,b.source AS base,i.session,i.instance_id
         FROM scripts s JOIN file_bases b USING(place,path) JOIN file_identities i USING(place,path)
         WHERE s.place=? AND s.path=?""", (place, path)).fetchone()

@@ -468,6 +468,18 @@ def _observer_record(state, alias, place_id):
     return path, raw, record
 
 
+def observer_record_damaged(path):
+    """Cut, empty or NUL bytes: a plain file that holds no JSON object. A field that is wrong is another problem."""
+    try:
+        if is_link(path) or not path.is_file() or path.stat().st_size > 1_048_576:
+            return False
+        return not isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+    except OSError:
+        return False
+    except (ValueError, RecursionError):
+        return True
+
+
 def _observer_pid_absent(pid):
     from .mcp import process_identity
     if sys.platform == "win32":
@@ -478,6 +490,12 @@ def _observer_pid_absent(pid):
         except studio._StudioUnsafe:
             return False
     return process_identity(pid) is None
+
+
+def _observer_gone(record):
+    """Nothing has its PID, or a process with another image or a later start got that number."""
+    from .mcp import process_matches
+    return _observer_pid_absent(record["pid"]) or not process_matches(record)
 
 
 def _observer_diagnostics(state, alias, place_id, session):
@@ -3112,6 +3130,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
             return {"action": resolution["action"], "file": str(self.work_file(place, path)), "applied_to_studio": False, "held": True}
 
+    def waits_for_save(self, place, *, going=False):
+        from . import studio_lifecycle
+        return studio_lifecycle.holds_edits(self, place, going=going)
+
     def queue_apply(self, place, path, automatic=False, expected_hash=None, *, source=None, force=False,
                     expected_studio_hash=None, ignore_requires=False, deferred=None):
         """`ignore_requires` sends a file whose required module is not settled in the place. `force`
@@ -3129,6 +3151,12 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 if automatic:
                     return {"state": "paused"}
                 raise ValueError("Outbound delivery is paused")
+            if self.waits_for_save(place, going=automatic):
+                if automatic:
+                    return {"state": "waiting"}
+                from . import observer_save
+                raise ApplyConflict(f"Not sent. {observer_save.EDITS_WAIT} {observer_save.SETTLE}",
+                                    code="save_unconfirmed", place=place, path=path)
             if automatic and not self.config.get("auto_sync", False):
                 return {"state": "disabled"}
             try:
@@ -3328,7 +3356,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 if row["place"] in self.config["places"]]
             owners = {place: edit_owner.read(self, place, db=connection) for place in ready}
             ready = [place for place in ready if owners[place].ready and not owners[place].read_only
-                     and not self.outbound_pause(connection, place)["paused"]]
+                     and not self.outbound_pause(connection, place)["paused"]
+                     and not self.waits_for_save(place, going=True)]
             edits = [row for place in ready for row in self._deferred(connection, place) if row["state"] == "waiting"]
         for edit in edits:
             place, path = edit["place"], edit["path"]
@@ -3339,7 +3368,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 continue
             except ApplyConflict as error:
                 if error.details.get("code") in ("operation_pending", "required_module_pending",
-                                                 "required_module_blocked", "local_source_changed"):
+                                                 "required_module_blocked", "local_source_changed", "save_unconfirmed"):
                     continue
                 detail = str(error)
             except (OSError, UnicodeError):
