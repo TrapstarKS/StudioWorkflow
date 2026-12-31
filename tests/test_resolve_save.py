@@ -341,6 +341,24 @@ class ResolveTests(base.ObserverCase):
         self.assertEqual(seen, [True, False])
         self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
 
+    def test_edits_stay_free_after_the_next_refused_save_when_only_a_newer_version_settles(self):
+        self.assertTrue(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+        self.assertEqual(self.resolve()["code"], "saved_scripts_differ")
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        self.assertEqual(self.save()["code"], "previous_save_unconfirmed")
+        self.assertTrue(studio_lifecycle.status(self.ws, "main")["unconfirmed_receipt"])
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        with studio_lifecycle.operation(self.ws, "main", "change"):
+            self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        # a new save starts without what the settled one left
+        with studio_lifecycle.operation(self.ws, "main", "save") as operation:
+            operation.settle()
+            operation.update("saving", via="team-create")
+            self.assertTrue(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+            operation.finish({"via": "team-create", "state": "unconfirmed"})
+        self.assertTrue(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+
     def test_a_damaged_record_holds_no_edit_that_nothing_could_release(self):
         (self.ws.state / "studio-main.state.json").write_bytes(b"\0" * 64)
         self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main"))

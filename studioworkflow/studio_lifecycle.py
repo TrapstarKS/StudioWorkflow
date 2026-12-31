@@ -22,9 +22,9 @@ _LABEL = re.compile(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,63}")
 _FIELDS = {"operation", "state", "phase", "code"}
 _TIMES = {"started_at", "updated_at", "owner_started", "pending_until", "save_requested_at", "save_requested_before",
           "save_clock"}
-_FLAGS = {"active", "unconfirmed_receipt"}
+_FLAGS = {"active", "unconfirmed_receipt", "needs_newer"}
 # What a save without a receipt leaves for the one that settles it.
-_REQUEST = ("receipt_via", "save_requested_at", "save_requested_before", "save_clock", "save_scripts")
+_REQUEST = ("receipt_via", "save_requested_at", "save_requested_before", "save_clock", "save_scripts", "needs_newer")
 _RECEIPT_ROUTES = ("studio-mcp", "team-create")
 _REQUIRED = {"operation", "state", "phase", "active", "op_id", "owner_pid", "started_at", "updated_at"}
 _MAX_BYTES = 2048
@@ -262,6 +262,7 @@ class _Operation:
         elif phase == "saving":
             # A crash after dispatch must not turn a subsequent close into a second save.
             self._observer_dispatch = via == "team-create"
+            self.data.pop("needs_newer", None)
             self.data["receipt_via"] = via
             self.data["unconfirmed_receipt"] = True
             self.data["save_requested_at"] = time.time()
@@ -299,6 +300,8 @@ class _Operation:
         if not self.data.get("unconfirmed_receipt"):
             for key in _REQUEST:
                 self.data.pop(key, None)
+        elif result.get("code") in NEEDS_NEWER:
+            self.data["needs_newer"] = True  # the code goes with the next operation
         if isinstance(state, str) and _LABEL.fullmatch(state):
             self.data["state"] = state
         code = result.get("code")
@@ -329,7 +332,7 @@ def holds_edits(workspace, place, *, going=False):
     except (OSError, ValueError):  # Every save and close refuses a damaged record. resolve_save could not settle it.
         return False
     record = _view(found, False)
-    if not record.get("unconfirmed_receipt") or record.get("code") in NEEDS_NEWER:
+    if not record.get("unconfirmed_receipt") or record.get("needs_newer"):
         return False
     if going or not found.get("active"):
         return True
