@@ -1,8 +1,12 @@
 //! A DOM push has no acknowledgement. A script echo confirms only its own Source.
+use kiu_net::client::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 const MAX_DETAILS: usize = 32;
+const MAX_NAMED: usize = 8;
+const REMINDER: &str = "Delivery and save are unconfirmed. Inspect server state before any retry.";
 
 pub(super) struct Delivery {
     events: usize,
@@ -13,15 +17,46 @@ pub(super) struct Delivery {
     missing: BTreeSet<String>,
     warnings: BTreeSet<String>,
     truncated: bool,
-    pub(super) ended: bool,
+    /// Why the session ended during this write.
+    pub(super) ended: Option<&'static str>,
+    stages: Value,
 }
 
 impl Delivery {
     pub(super) fn new(events: usize, sources: usize) -> Self {
         Self {
             events, sources, attempted: 0, confirmed: 0, scripts: Vec::new(),
-            missing: BTreeSet::new(), warnings: BTreeSet::new(), truncated: false, ended: false,
+            missing: BTreeSet::new(), warnings: BTreeSet::new(), truncated: false, ended: None,
+            stages: json!({}),
         }
+    }
+
+    /// The stages after the run: what entered the outgoing queue from place `from` on, what of it left this
+    /// computer, and what never entered it. Nothing here says that the server kept an edit.
+    pub(super) fn queue(&mut self, client: &Client, from: u64, removals: u64) {
+        let (queued, left) = client.outgoing();
+        let edits = queued.saturating_sub(from);
+        let gone = left.saturating_sub(from).min(edits);
+        self.stages["queued"] = json!(edits);
+        self.stages["left"] = json!(gone);
+        if client.removals > removals {
+            self.stages["removed"] = json!(client.removals - removals);
+        }
+        if gone < edits {
+            let waiting: Vec<String> = client.waiting(from).take(MAX_NAMED).map(short).collect();
+            self.stages["not_left"] = json!(waiting);
+        }
+        if let Some(first) = client.held.first() {
+            self.stages["omitted"] = json!(client.held.len());
+            self.stages["first_error"] = json!({"target": short(&first.target), "reason": short(&first.reason)});
+            if let Some(property) = &first.property {
+                self.stages["first_error"]["property"] = json!(property);
+            }
+        }
+    }
+
+    pub(super) fn time(&mut self, stage: &str, took: Duration) {
+        self.stages[stage] = json!(took.as_millis() as u64);
     }
 
     pub(super) fn script(&mut self, file: &str, outcome: &str, message: &str) {
@@ -53,7 +88,7 @@ impl Delivery {
         } else if message.contains("not replicated") || message.contains("was created without") {
             self.warnings.insert("A property was not replicated. Check the server schema.".into());
         } else if warning {
-            self.warnings.insert("Team Create reported a warning during the edit. Inspect the observer log.".into());
+            self.warnings.insert("Team Create reported a warning during the edit. Inspect first_error and the observer log.".into());
         }
     }
 
@@ -70,7 +105,7 @@ impl Delivery {
         if let Some(existing) = result["warnings"].as_array() {
             self.warnings.extend(existing.iter().filter_map(Value::as_str).map(str::to_owned));
         }
-        let status = if self.ended {
+        let status = if self.ended.is_some() {
             "session_ended"
         } else if !local_ok || !self.warnings.is_empty() {
             if changed { "partial" } else { "failed" }
@@ -79,8 +114,9 @@ impl Delivery {
         } else {
             "not_needed"
         };
-        if changed || self.ended {
-            self.warnings.insert("Delivery and save are unconfirmed. Inspect server state before any retry.".into());
+        let sync_warnings = json!(self.warnings);
+        if changed || self.ended.is_some() {
+            self.warnings.insert(REMINDER.into());
         }
         result["local_ok"] = json!(local_ok);
         result["ok"] = json!(status == "not_needed");
@@ -88,23 +124,37 @@ impl Delivery {
         result["save_confirmed"] = json!(false);
         let mut batches = Vec::new();
         if changed {
-            batches.push(json!({
+            let mut batch = json!({
                 "batch":1, "events":self.events, "status":status, "server_confirmed":false,
                 "sources":self.sources, "sources_confirmed":self.confirmed,
                 "sources_unattempted": self.sources.saturating_sub(self.attempted),
-            }));
+            });
+            if let (Value::Object(batch), Value::Object(stages)) = (&mut batch, self.stages) {
+                batch.extend(stages);
+            }
+            batches.push(batch);
         }
         result["delivery"] = json!({
             "status":status, "batches":batches, "retry_safe":false, "details_truncated":self.truncated,
         });
+        if let Some(reason) = self.ended {
+            result["delivery"]["end_reason"] = json!(reason);
+        }
         if !self.scripts.is_empty() {
             result["scripts"] = Value::Array(self.scripts);
         }
         if !self.warnings.is_empty() {
             result["warnings"] = json!(self.warnings);
-            result["sync_warnings"] = json!(self.warnings);
+        }
+        // The reminder is in `warnings`. Here it would only say it again.
+        if sync_warnings != json!([]) {
+            result["sync_warnings"] = sync_warnings;
         }
     }
+}
+
+fn short(text: impl AsRef<str>) -> String {
+    text.as_ref().chars().take(200).collect()
 }
 
 #[cfg(test)]
@@ -123,6 +173,8 @@ mod tests {
         assert_eq!(result["delivery"]["status"], "unconfirmed");
         assert_eq!(result["delivery"]["batches"][0]["sources_confirmed"], 1);
         assert_eq!(result["delivery"]["batches"][0]["server_confirmed"], false);
+        assert_eq!(result["warnings"], json!([REMINDER]));
+        assert_eq!(result["sync_warnings"], Value::Null, "the reminder is said once");
     }
 
     #[test]
@@ -131,10 +183,11 @@ mod tests {
         batch.message("private-name was created without ColorMap: SurfaceAppearance.ColorMap is not replicated by this server", false);
         batch.script("a.luau", "applied", "confirmed");
         batch.script("b.luau", "rejected", "disconnected");
-        batch.ended = true;
+        batch.ended = Some("timeout");
         let mut result = json!({});
         batch.finish(&mut result, true);
         assert_eq!(result["delivery"]["status"], "session_ended");
+        assert_eq!(result["delivery"]["end_reason"], "timeout");
         assert_eq!(result["delivery"]["batches"][0]["sources_unattempted"], 2);
         assert_eq!(result["not_replicated"][0], "SurfaceAppearance.ColorMap");
         assert!(!result.to_string().contains("private-name"));

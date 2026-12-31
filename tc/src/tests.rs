@@ -437,7 +437,7 @@ mod observer {
     use std::collections::HashMap;
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, SyncSender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -459,6 +459,8 @@ mod observer {
         session: Session,
         server: SyncSender<LiveEvent>,
         edits: Option<Receiver<LiveEdit>>,
+        // how many edits the network side has written; the mock starts with every one
+        written: Arc<AtomicU64>,
         // keep last: fields drop in order and the session's DraftStore still writes here on drop
         root: TempRoot,
     }
@@ -483,6 +485,7 @@ mod observer {
         let root = std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (session, server, edits) = LiveSession::mock(Mode::Edit, 9);
+        let written = session.mock_written();
         let mut client = Client::with_session(session, 10, 20, "Test".into(), DraftStore::new(root.clone()));
         server.send(LiveEvent::Identity(77)).unwrap();
         let mut ops = vec![
@@ -499,7 +502,7 @@ mod observer {
         assert!(client.poll(&mut scratch, Duration::from_secs(60)).ready);
         let mut doc = Doc::new(client.take_ready_dom().unwrap());
         doc.record_bridge = true;
-        Live { session: Session { client, doc }, server, edits: Some(edits), root: TempRoot(root) }
+        Live { session: Session::new(client, doc), server, edits: Some(edits), written, root: TempRoot(root) }
     }
 
     #[test]
@@ -801,6 +804,24 @@ mod observer {
         let mut status = crate::Status::new(&root, "test", 20, false);
         let end = crate::enter(client, &mut status, &root.join("stop"), doubt, &mut || studio_open(&server)).err();
         (end, server.send(LiveEvent::Ready).is_err())
+    }
+
+    #[test]
+    fn a_join_that_fails_keeps_its_cause_and_the_step_it_had_reached() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-join-end-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let (session, server, _edits) = LiveSession::mock(Mode::Edit, 9);
+        let client = Client::with_session(session, 10, 20, "Test".into(), DraftStore::new(root.join("drafts")));
+        server.send(LiveEvent::Stage(JoinStage::Handshake)).unwrap();
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let end = crate::enter(client, &mut status, &root.join("stop"), &Mutex::default(), &mut || {
+            let _ = server.send(LiveEvent::Disconnected("timed out".into()));
+            false
+        }).err();
+        assert!(matches!(end, Some(crate::Ended::Lost("session_lost"))));
+        let last = &status.value["last_end"];
+        assert_eq!((&last["reason"], &last["stage"]), (&json!("timeout"), &json!("Handshake")), "{last}");
+        assert!(last["after_s"].is_number() && last["at"].is_number() && last["last_batch"].is_null());
     }
 
     #[test]
@@ -1165,6 +1186,109 @@ mod observer {
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["value"], "Again");
         assert_eq!(result["delivery"]["status"], "not_needed");
+    }
+
+    fn door() -> Vec<RepOp> {
+        vec![new(20, "Model", 13, vec![("Name", P::String("Door".into()))])]
+    }
+
+    #[test]
+    fn a_cut_write_names_the_cause_and_the_attributes_that_had_not_left() {
+        let mut model = live("cut-attributes", door());
+        let end = Instant::now() + Duration::from_secs(17);
+        model.written.store(0, Ordering::Release);
+        let (edits, server, written) = (model.edits.take().unwrap(), model.server.clone(), model.written.clone());
+        let network = std::thread::spawn(move || {
+            assert!(matches!(edits.recv().unwrap(), LiveEdit::Attribute { id: 20, name, .. } if name == "Count"));
+            written.store(1, Ordering::Release);
+            server.send(LiveEvent::Disconnected("closed by peer: error 1099511628036".into())).unwrap();
+        });
+        let set = json!({"op":"set", "path":"Workspace.Door", "properties":{"Attributes":{"Label":"ação", "Count":0.48}}});
+        let result = crate::api::handle(&mut model.session, false, &set, end).unwrap();
+        network.join().unwrap();
+        let delivery = &result["delivery"];
+        assert_eq!((&delivery["status"], &delivery["end_reason"]), (&json!("session_ended"), &json!("edit_unreadable")), "{result}");
+        let batch = &delivery["batches"][0];
+        assert_eq!((&batch["queued"], &batch["left"]), (&json!(2), &json!(1)), "{result}");
+        assert_eq!(batch["not_left"], json!(["set Workspace.Door attribute \"Label\""]));
+
+        std::fs::create_dir_all(&*model.root).unwrap();
+        let mut status = crate::Status::new(&model.root, "test", 20, false);
+        let session = &model.session;
+        status.session_end(&session.client, session.end().unwrap(), "live", session.watch.live, Some(&session.watch));
+        let ended = &status.value["last_end"];
+        assert_eq!((&ended["reason"], &ended["server_code"], &ended["stage"], &ended["not_left"]),
+                   (&json!("edit_unreadable"), &json!(260), &json!("live"), &json!(1)), "{ended}");
+        assert_eq!((&ended["last_batch"]["op"], &ended["last_batch"]["edits"], &ended["last_batch"]["left"]), (&json!("set"), &json!(2), &json!(1)));
+        let log = std::fs::read_to_string(model.root.join("tc-test.log")).unwrap();
+        assert!(log.contains("session_end") && log.contains("edit_unreadable") && !log.contains("Door"), "{log}");
+    }
+
+    #[test]
+    fn a_write_says_what_left_and_the_first_edit_that_did_not_go() {
+        let mut model = live("stages", door());
+        let end = || Instant::now() + Duration::from_secs(17);
+        let mut set = |properties: Value| crate::api::handle(&mut model.session, false,
+            &json!({"op":"set", "path":"Workspace.Door", "properties":properties}), end());
+        for name in ["", "with space", "RBXSecret"] {
+            assert!(set(json!({"Attributes":{"Good":1, name:2}})).unwrap_err().contains("attribute name"), "{name}");
+        }
+        let result = set(json!({"Attributes":{"Good":1, "Text":""}})).unwrap();
+        let batch = &result["delivery"]["batches"][0];
+        assert_eq!((&batch["queued"], &batch["left"], &batch["first_error"]), (&json!(2), &json!(2), &Value::Null), "{result}");
+        assert!(batch["send_ms"].is_u64() && batch["run_ms"].is_u64());
+        assert_eq!(result["delivery"]["status"], "unconfirmed");
+
+        // The network side answers after the edit left the document. The write waits for it.
+        model.written.store(2, Ordering::Release);
+        let _ = model.edits.as_ref().unwrap().try_iter().count();
+        let (edits, server, written) = (model.edits.take().unwrap(), model.server.clone(), model.written.clone());
+        let network = std::thread::spawn(move || {
+            let _ = edits.recv().unwrap();
+            server.send(LiveEvent::EditFailed { id: 20, property: Some("Name".into()), error: "Model.Name is not replicated by this server".into() }).unwrap();
+            written.store(3, Ordering::Release);
+        });
+        let result = crate::api::handle(&mut model.session, false,
+            &json!({"op":"set", "path":"Workspace.Door", "properties":{"Name":"Gate"}}), end()).unwrap();
+        network.join().unwrap();
+        let batch = &result["delivery"]["batches"][0];
+        assert_eq!(batch["first_error"], json!({"target":"Workspace.Gate", "property":"Name", "reason":"Model.Name is not replicated by this server"}), "{result}");
+        assert_eq!((&result["delivery"]["status"], &batch["omitted"]), (&json!("partial"), &json!(1)));
+        assert_eq!(crate::unsent(&model.session.client)["count"], 1, "the status names what holds a save");
+    }
+
+    #[test]
+    fn a_deletion_is_counted_and_a_settled_copy_says_since_when() {
+        let mut model = live("settled", vec![named(20, "Folder", 13, "Box"), named(21, "Part", 20, "In")]);
+        let result = crate::api::handle(&mut model.session, false, &json!({"op":"delete", "path":"Workspace.Box"}),
+                                        Instant::now() + Duration::from_secs(17)).unwrap();
+        assert_eq!((&result["descendants"], &result["delivery"]["batches"][0]["removed"]), (&json!(1), &json!(1)), "{result}");
+        let past = Instant::now() - Duration::from_secs(9);
+        model.session.watch.moved = past;
+        model.session.watch.idle = Some(past);
+        model.session.pump(Duration::ZERO);
+        let copy = model.session.settled("tc1-s1");
+        assert_eq!((&copy["session"], &copy["outgoing"]), (&json!("tc1-s1"), &json!(0)));
+        assert!(copy["still_s"].as_f64() >= Some(9.0) && copy["idle_s"].as_f64() >= Some(9.0), "{copy}");
+        model.remote(vec![named(30, "Folder", 13, "Late")]);
+        assert!(model.session.settled("")["still_s"].as_f64() < Some(9.0), "the copy was still loading");
+        model.written.store(0, Ordering::Release);
+        model.session.pump(Duration::ZERO);
+        let copy = model.session.settled("");
+        assert!(copy["idle_s"].is_null() && copy["outgoing"].as_u64() > Some(0), "{copy}");
+    }
+
+    #[test]
+    fn what_only_this_copy_can_have_never_holds_a_save() {
+        let mut model = live("local-service", vec![]);
+        let code = "local s = game:GetService('RunService') local f = Instance.new('Folder') f.Parent = s \
+                    game:GetService('HttpService') f.Name = 'Kept' s.Name = 'Run Service'";
+        let result = crate::api::handle(&mut model.session, false, &json!({"op":"run", "code":code}),
+                                        Instant::now() + Duration::from_secs(17)).unwrap();
+        assert_eq!(result["local_ok"], true, "{result}");
+        assert!(model.session.client.unsynced.is_empty(), "{:?}", model.session.client.unsynced);
+        assert_eq!(crate::unsent(&model.session.client), Value::Null);
+        assert_eq!(model.edits.as_ref().unwrap().try_iter().count(), 0);
     }
 
     impl Live {
