@@ -365,9 +365,11 @@ fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Sta
 
 const STUDIO_LOOK: Duration = Duration::from_secs(1);
 const STUDIO_DOUBT: Duration = Duration::from_secs(20);
+const STUDIO_WAIT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
 const QUERY_LIMIT: Duration = Duration::from_secs(2);
 const STOP_POLL: Duration = Duration::from_millis(50);
 const UNIDENTIFIED: &str = "studio_unidentified";
+const WAITING_STUDIO: &str = "waiting_studio";
 
 #[derive(Default)]
 struct Doubt {
@@ -521,6 +523,38 @@ fn settle(checks: &StudioChecks, status: &mut Status) -> StudioLook {
         status.write(!waiting);
         checks.pause(STUDIO_LOOK);
     }
+}
+
+/// An open Studio has this place, or nothing tells which one it has. Stay until it closes, leaves the place or can be
+/// told apart, so that nobody has to connect again. The place's own plugin ends the wait: Studio is the editor then.
+fn await_studio(checks: &StudioChecks, status: &mut Status, mut found: StudioLook) -> StudioLook {
+    while found != StudioLook::Free && !stopping(&checks.stop) {
+        if found == StudioLook::Open && checks.seen.lock().unwrap()["by"] == "plugin" {
+            return found;
+        }
+        let error = if found == StudioLook::Open { "studio_place_or_universe_conflict" } else { UNIDENTIFIED };
+        let told = status.value["join_stage"] == WAITING_STUDIO && status.value["last_error"] == error;
+        if !told {
+            // The bridge follows a change of editor only from an observer that had a session and says so.
+            let first = status.value["session"].as_str().is_none_or(|session| session.ends_with("-s0"));
+            status.set("state", json!(if first { "joining" } else { "reconnecting" }));
+            status.set("join_stage", json!(WAITING_STUDIO));
+            status.set("last_error", json!(error));
+            status.event(&format!("{error}; waiting for the open Studio, then joining"));
+        }
+        status.write(!told);
+        // Only a join in progress has a limit on doubt. This wait has none and joins on nothing but a clear answer.
+        *checks.doubt.lock().unwrap() = Doubt::default();
+        checks.pause(STUDIO_WAIT);
+        found = checks.look();
+        status.studio_check(checks, found);
+    }
+    if found == StudioLook::Free && status.value["join_stage"] == WAITING_STUDIO {
+        status.set("join_stage", Value::Null);
+        status.set("last_error", Value::Null);
+        status.write(true);
+    }
+    found
 }
 
 /// Roblox can take minutes to answer, and the last session of an account to get in ends the one before it. A
@@ -1364,6 +1398,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
             break 0;
         }
         let found = settle(&checks, status);
+        let found = await_studio(&checks, status, found);
         if stopping(&stop) {
             break 0;
         }
@@ -1393,8 +1428,8 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 break 0;
             }
             Ended::StudioOpen => {
+                observer.bridge.release();
                 status.studio_check(&checks, StudioLook::Open);
-                return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN);
             }
             Ended::StudioUnknown => {
                 observer.bridge.release();

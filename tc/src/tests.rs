@@ -710,6 +710,44 @@ mod observer {
     }
 
     #[test]
+    fn an_open_studio_is_waited_for_and_only_the_plugin_of_the_place_ends_the_wait() {
+        use StudioLook::{Free, Open, Unknown};
+        let wait = |tag: &str, session: &str, looks: &[StudioLook], plugin_at: usize| {
+            let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id())));
+            std::fs::create_dir_all(&*root).unwrap();
+            let mut status = crate::Status::new(&root, "test", 20, false);
+            status.set("session", json!(session));
+            let (asked, seen) = (Arc::new(AtomicUsize::new(0)), Arc::<Mutex<Value>>::default());
+            let (count, last, answers) = (asked.clone(), seen.clone(), looks.to_vec());
+            let states = Arc::<Mutex<Vec<Value>>>::default();
+            let (told, file) = (states.clone(), status.file.clone());
+            let mut checks = crate::StudioChecks::new(root.join("stop"), move || {
+                let at = count.fetch_add(1, Ordering::Relaxed);
+                told.lock().unwrap().push(serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap());
+                *last.lock().unwrap() = json!({"by": if at == plugin_at { "plugin" } else { "processes" }});
+                answers[at]
+            });
+            checks.seen = seen;
+            // The doubt of the join before it is spent, and does not count here.
+            checks.doubt.lock().unwrap().spent = crate::STUDIO_DOUBT;
+            let found = crate::await_studio(&checks, &mut status, Open);
+            let states = states.lock().unwrap().clone();
+            (found, asked.load(Ordering::Relaxed), status.value.clone(), states)
+        };
+        // It has the place, cannot be told for a moment, then closes.
+        let (found, asked, status, states) = wait("wait-closes", "tc1-s0", &[Open, Unknown, Open, Free], 9);
+        assert_eq!((found, asked), (Free, 4));
+        let seen: Vec<_> = states.iter().map(|s| (s["state"].as_str().unwrap(), s["join_stage"].as_str().unwrap(), s["last_error"].as_str().unwrap())).collect();
+        let conflict = ("joining", "waiting_studio", "studio_place_or_universe_conflict");
+        assert_eq!(seen, [conflict, conflict, ("joining", "waiting_studio", "studio_unidentified"), conflict]);
+        assert!(status["last_error"].is_null() && status["join_stage"].is_null());
+        // The plugin starts to work there: Studio is the editor.
+        let (found, asked, _, states) = wait("wait-plugin", "tc1-s2", &[Unknown, Open], 1);
+        assert_eq!((found, asked), (Open, 2));
+        assert_eq!(states[0]["state"], "reconnecting");
+    }
+
+    #[test]
     fn a_stalled_final_check_cannot_outlive_the_first_doubt_or_use_a_late_answer() {
         let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-slow-look-{}", std::process::id())));
         std::fs::create_dir_all(&*root).unwrap();
