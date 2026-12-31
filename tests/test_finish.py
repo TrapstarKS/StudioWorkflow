@@ -120,23 +120,22 @@ class InPlaceTests(FinishCase):
         self.assertEqual((result["verdict"], result["not_in_place"], len(result["files"])), ("not_in_place", 32, finish.LISTED))
         self.assertEqual([row["path"] for row in result["files"][:3]], ["Held.luau", "New.luau", "M0.luau"])
 
-    def test_a_long_list_is_asked_in_parts_and_one_unseen_part_proves_nothing(self):
-        paths = [f"M{index}.luau" for index in range(finish.WAIT_PATHS * 2 + 1)]
+    def test_a_long_list_is_one_wait_and_an_unseen_file_proves_nothing(self):
+        paths = [f"M{index}.luau" for index in range(401)]
         for path in paths:
             self.write(path, TEXT)
         asked = []
 
-        def answer(game, a):
-            asked.append(a["paths"])
-            state = "in_sync" if len(asked) != 2 else "unverified"
-            return {"files": [{"path": path, "state": state} for path in a["paths"]],
-                    "inventory": CURRENT if state == "in_sync" else STALE, "note": state}
+        def answer(game, a, **options):
+            asked.append((a["paths"], options))
+            return {"files": [{"path": path, "state": "unverified" if path == paths[300] else "in_sync"} for path in a["paths"]],
+                    "inventory": STALE, "spent_ms": {"queue": 90, "delivery": 40}}
 
         with mock.patch.object(mcp, "tool_wait_synced", side_effect=answer):
             result = self.finish(self.desk(), paths=paths)
-        self.assertEqual((sum(asked, []), max(map(len, asked))), (paths, finish.WAIT_PATHS))
-        self.assertEqual((result["ok"], result["verdict"], result["in_place"], result["not_in_place"]),
-                         (False, "offline", finish.WAIT_PATHS + 1, finish.WAIT_PATHS))
+        self.assertEqual(asked, [(paths, {"rows_only": True})])
+        self.assertEqual((result["ok"], result["verdict"], result["in_place"], result["not_in_place"], result["spent_ms"]),
+                         (False, "offline", 400, 1, {"queue": 90, "delivery": 40}))
         self.assertEqual(self.finish(self.desk(), paths=paths)["checked"], len(paths))
 
     def test_a_list_cut_short_says_how_many_there_are(self):
@@ -508,9 +507,52 @@ class RealBridgeTests(live.LiveCase):
             mcp.call_tool(self.game, "pause_sync", {"paused": True, **scope})
             self.local("return 5\n")
             blocked("pause_sync paused=false")
-            mcp.call_tool(self.game, "pause_sync", {"paused": False, **scope})
+            mcp.call_tool(self.game, "pause_sync", {"paused": False, "confirm": True, **scope})
             self.local("return 9\n")
             settled()
+
+    def test_files_prepared_during_a_pause_are_read_and_checked_but_sent_only_when_released(self):
+        def call(tool, **arguments):
+            return mcp.call_tool(self.game, tool, {"place": "main", **arguments})
+
+        def sent():
+            for later in (0, 60):
+                self.ws.auto_sync(time.time() + later)
+            with self.ws.connect() as connection:
+                return [row["source"] for row in connection.execute("SELECT source FROM operations")]
+
+        self.local("return 1\n")
+        for scope in ({"place": "main"}, {}):
+            mcp.call_tool(self.game, "pause_sync", {"paused": True, **scope})
+        self.local("return 5\n")
+        changes, checked = call("changes"), call("verify_sync")
+        self.assertEqual(([row["path"] for row in changes["changes"]], changes["inventory"]["state"], checked["in_sync"]),
+                         ([self.path], "current", False))
+        self.assertIs(changes["outbound_paused"] and checked["outbound_paused"], True)
+        self.assertIn("nothing listed here leaves the files", checked["note"])
+        self.assertTrue(call("check_syntax", path=self.path)["ok"])
+        self.assertEqual(call("read_script", path=self.path)["lines"][0]["text"], "return 5\n")
+        for observed, tree, text in ((False, "Files", "5"), (True, "Source", "1")):
+            found = call("search", query="return", observed=observed)
+            self.assertEqual((found["search_tree"], text in found["results"][0]["excerpt"]), (tree, True))
+        self.assertEqual(sent(), [])
+        self.post("/disconnect")
+        self.session = "observer-2"
+        self.open()
+        self.assertEqual(sent(), [], "a new session")
+
+        call("pause_sync", paused=False)  # the pause of every place goes on
+        with self.assertRaisesRegex(ValueError, f"1 saved file.*main/{self.path}.*confirm=true"):
+            mcp.call_tool(self.game, "pause_sync", {"paused": False})
+        self.assertEqual(sent(), [])
+        call("hold", action="checkout", path=self.path)
+        self.assertIs(mcp.call_tool(self.game, "pause_sync", {"paused": False})["outbound_paused"], False)
+        self.assertEqual(sent(), [], "a file on hold stays")
+        call("hold", action="release", path=self.path)
+        call("pause_sync", paused=True)
+        self.assertEqual(sent(), [])
+        self.assertIs(call("pause_sync", paused=False, confirm=True)["outbound_paused"], False)
+        self.assertEqual(sent(), ["return 5\n"])
 
     def test_a_script_that_the_place_lost_is_made_again_not_rebased(self):
         self.local("return 1\n")

@@ -481,6 +481,7 @@ def parser():
         command = commands.add_parser(name)
         command.add_argument("--place")
         command.add_argument("--reason", default="")
+    command.add_argument("--send", action="store_true", help="also send the files saved during the pause")
     for name in ("apply", "rebase", "checkout", "release", "resume"):
         command = commands.add_parser(name)
         if name in ("apply", "rebase"):
@@ -998,8 +999,10 @@ def workspace_command(args, resources, read_only, waiting):
         return workspace.query(args.query, args.place, args.limit, full=args.full, observed=args.observed)
     if args.command == "read":
         return workspace.read_source(args.place, args.path, args.start, args.lines, args.max_chars)
-    if args.command in ("pause-outbound", "unpause-outbound"):
-        return workspace.set_outbound_paused(args.command == "pause-outbound", args.reason, args.place)
+    if args.command == "pause-outbound":
+        return workspace.set_outbound_paused(True, args.reason, args.place)
+    if args.command == "unpause-outbound":
+        return workspace.resume_outbound(args.place, args.reason, args.send)
     if args.command == "operation":
         return workspace.operation(args.id)
     if args.command == "verify":

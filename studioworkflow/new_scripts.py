@@ -105,12 +105,13 @@ def refused(path, reason):
     return {"path": path, "state": "refused", "reason": str(reason)}
 
 
-def existing(ws, place, path, observed):
+def existing(ws, db, place, path):
     try:
         local = bridge.read_text(ws.work_file(place, path))
     except (OSError, UnicodeError, ValueError):
         local = None
-    same = local is not None and bridge.digest(local) == observed
+    observed = db.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()["source"]
+    same = bridge.same_code(local, observed)
     return {"path": path, "state": "already_exists", "same_source": same, **({} if same else {
         "reason": "The place has this script with another text. wait_synced sends the file or says what holds it."})}
 
@@ -144,7 +145,7 @@ def plan(ws, place, paths):
         packages = packaged(ws, db, place)
         for path in paths:
             if path in listed:
-                rows[path] = existing(ws, place, path, listed[path])
+                rows[path] = existing(ws, db, place, path)
                 continue
             try:
                 script = read_file(ws, place, path)

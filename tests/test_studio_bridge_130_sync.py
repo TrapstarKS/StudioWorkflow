@@ -209,6 +209,7 @@ class ChangesTest(SyncCase):
         self.save(new, "return { new = true }\n")
         self.post("/changes", scripts=[self.script(held, "return { studio = true }\n"), self.script(stub, "return nil\n")],
                   deleted=[gone])
+        self.post("/heartbeat")
         changes, inventory = self.changes()
         self.assertEqual(inventory["state"], "current")
         self.assertEqual({path: change["state"] for path, change in changes.items()}, {
@@ -279,7 +280,8 @@ class ChangesTest(SyncCase):
         self.assertEqual(inventory["state"], "stale")
         self.assertLess(inventory["age_seconds"], 20)
         self.post("/snapshot/start", count=1)
-        self.assertEqual(self.changes()[1], {"state": "stale", "age_seconds": None})
+        inventory = self.changes()[1]
+        self.assertEqual((inventory["state"], inventory["age_seconds"], inventory["updating"]["of"]), ("stale", None, 1))
 
     def test_without_any_inventory_a_local_file_is_unknown_not_local_only(self):
         self.save(RULES, "return {}\n")
@@ -293,6 +295,7 @@ class ChangesTest(SyncCase):
         self.save(stub, "return { complete = true }\n")
         self.save(RULES, "return { edited = true }\n")
         self.post("/changes", scripts=[self.script(stub, "return nil\n")])
+        self.post("/heartbeat")
         verified = self.workspace.verify("main")
         self.assertFalse(verified["in_sync"])
         self.assertEqual({item["path"]: item["sync"] for item in verified["differing"]},

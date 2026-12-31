@@ -27,8 +27,8 @@ _UNKNOWN = ("A save may have occurred. Do not resend or close. studio action=res
             "and settles it.")
 _TELL = ("The observer still holds an earlier save, so nothing was sent. studio action=resolve_save tells it how that one "
          "ended and saves nothing.")
-RESUME = ("With the user's permission pause_sync paused=false resumes it: with place a pause of this place, without place "
-          "one of every place.")
+RESUME = ("With the user's permission pause_sync paused=false confirm=true resumes it and sends the saved files: with "
+          "place a pause of this place, without place one of every place.")
 _ACTIONS = {
     "observer_update_required": _UPDATE,
     "unsupported_notes": "Team Create save does not accept notes. Nothing was sent. Ask once more without notes.",

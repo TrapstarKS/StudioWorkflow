@@ -107,13 +107,16 @@ class SyncCase(unittest.TestCase):
 
 class SyncProofTests(SyncCase):
     def test_in_sync_carries_the_age_of_the_inventory_and_the_hash_of_the_file(self):
-        self.write("A.luau", "return 1\r\n")  # compared as written: no line ending is translated
+        self.write("A.luau", "return 1\r\n")
         game = self.place()
         self.assertEqual(self.wait(game, path="A.luau"),
                          {"path": "A.luau", "state": "in_sync", "inventory_age_seconds": 1.5,
                           "sha256": sha("return 1\r\n"), "inventory": CURRENT})
         self.write("B.luau", "return 1\r\n", observed="return 1\n")
-        self.assertEqual(self.wait(self.place(), path="B.luau", timeout=0)["state"], "unverified")
+        other = self.wait(self.place(), path="B.luau", timeout=0)
+        self.assertEqual((other["state"], other["line_endings_only"], other["sha256"]), ("in_sync", True, sha("return 1\r\n")))
+        self.write("C.luau", "return 1\r\n", observed="return 2\n")
+        self.assertEqual(self.wait(self.place(), path="C.luau", timeout=0)["state"], "unverified")
         self.assertNotIn("verify", game.commands)
         self.pauses.assert_not_called()
 

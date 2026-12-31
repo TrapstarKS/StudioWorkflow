@@ -624,7 +624,7 @@ def is_number(value):
 
 INSTANCE_WRITES = ("set_properties", "create_instance", "undo")
 # The rest that changes something without a confirm field. An ignored field could be the one that names the place.
-UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint")
+UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "checkpoint")
 
 
 def call_tool(target, name, arguments):
@@ -1449,7 +1449,7 @@ def tool_status(game, a):
             if observer.get("state") == "exited" and not observer.get("exit_reason"):
                 result.setdefault("warnings", []).append(f"{place}: the observer exited without recording a reason.")
             summary = {k: summary[k] for k in ("state", "last_error", "exit_reason", "last_end") if summary.get(k)}
-        sync = {k: info.get(k) for k in ("state", "reason", "scripts", "outbound_paused", "pause_reason")
+        sync = {k: info.get(k) for k in ("state", "reason", "scripts", "updating", "outbound_paused", "pause_reason")
                 if info.get(k) not in (None, "")}
         if info.get("state") == "offline" and isinstance(heartbeat, (int, float)):
             sync["heartbeat_age_seconds"] = heartbeat  # how long ago anything last called in
@@ -2218,6 +2218,14 @@ STALE_INVENTORY_NOTE = ("The place is not being observed now, so these entries c
                         "unknown. Nothing here proves a file in sync: status says what is connected.")
 
 
+UPDATING_NOTE = ("The list of scripts of the place is still arriving (updating counts them), so this is only the part received "
+                 "so far and nothing here is complete or proven in sync. Call again in a few seconds.")
+
+
+def inventory_note(inventory):
+    return UPDATING_NOTE if "updating" in inventory else STALE_INVENTORY_NOTE
+
+
 UNDATED_NOTE = ("The answer about this place is incomplete (it does not date its inventory, or does not list the files "
                 "that differ), so it proves no file in sync. Call status and, if it warns about versions, update.")
 
@@ -2246,8 +2254,12 @@ def tool_changes(game, a):
     if not isinstance(inventory, dict):
         return {**listed, "note": UNDATED_NOTE}
     result = {"inventory": inventory, **listed}
+    if endings := reply.get("line_endings_only"):  # no change, and nothing to send
+        result["line_endings_only"] = endings
+    if reply.get("outbound_paused"):
+        result["outbound_paused"] = True
     if inventory.get("state") != "current":
-        result["note"] = STALE_INVENTORY_NOTE
+        result["note"] = inventory_note(inventory)
     return result
 
 
@@ -2354,13 +2366,22 @@ def offline_wait_seconds(a):
     return float(value)
 
 
-def tool_wait_synced(game, a, *, owns_files=False):
+SHOWN_WAITS = 200  # a longer list is answered with counts and the files that need attention
+SHOWN_LATE = 50
+DETAILS_SIZE = 40_000  # characters of rows in one answer
+
+
+def tool_wait_synced(game, a, *, owns_files=False, rows_only=False):
+    """rows_only: every row and nothing about the rest of the place, for another tool of this server."""
     offline_wait_seconds(a)
     asked = 60.0 if a.get("timeout") is None else float(a["timeout"])
-    a = {**a, "timeout": asked if owns_files else call_seconds(asked), "rest": {}}
+    a = {**a, "timeout": asked if owns_files else call_seconds(asked), "rest": {}, "rows_only": rows_only}
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
+    if len(many or ()) > mcp_bridge.MAX_WAIT_PATHS:
+        raise ToolError(f"paths takes up to {mcp_bridge.MAX_WAIT_PATHS} files in one call, and this list has {len(many)}. "
+                        "Nothing was checked. verify_sync compares the whole place.")
     place, paths = mcp_reads.scripts(game, a, ([a["path"]] if a.get("path") else []) + (many or []))
     paths = list(dict.fromkeys(paths))
     if not paths:  # no path given means every file the bridge lists as differing
@@ -2368,7 +2389,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
         listed = differing_files(reply)
         many = paths = sorted(listed or ())
         if not paths:
-            return nothing_listed(game, place, reply, listed is not None)
+            return {**nothing_listed(game, place, reply, listed is not None),
+                    **(mcp_bridge.unknown_rest("not_compared") if isinstance(game, Game) else {})}
     if not owns_files:
         for path in paths:
             if owned_by_change(game, place, path):
@@ -2380,6 +2402,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
             arguments += ["--path", path]
         try:
             syntax = game.cli(*arguments)
+            if flag(a, "details"):
+                broken = {error["path"]: error for error in syntax.get("errors") or ()}
+                a["compiled"] = lambda path: ("error" if path in broken else None if syntax.get("truncated") else "ok")
         except (ToolError, RuntimeError, ValueError, OSError) as error:  # optional, must not block the sync wait
             syntax = {"ok": None, "error": str(error)}
     began = time.monotonic()
@@ -2398,6 +2423,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
         # Every file has to be proven by itself, so no file at all is never all_synced.
         result = {"files": results,
                   "all_synced": bool(results) and all(item["state"] in ("in_sync", "applied") for item in results)}
+        if len(results) > SHOWN_WAITS:
+            result.update(count=len(results), by_state=dict(collections.Counter(item["state"] for item in results)))
         if inventory is not None:
             result["inventory"] = inventory
         for state in ("offline", "busy"):
@@ -2420,6 +2447,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
                 if len(items) > 1:
                     for item in items:
                         del item["note"]
+        if not rows_only:
+            result.update(shown_rows(results, flag(a, "details"), int(a.get("offset") or 0)))
     if waited is not None:
         result["waited_seconds"] = waited
     result.update(a["rest"])
@@ -2437,6 +2466,24 @@ def tool_wait_synced(game, a, *, owns_files=False):
 
 
 REPEATED_NOTES = 8  # files in one answer
+
+
+def shown_rows(rows, details, offset):
+    """With details, the rows from `offset` that fit one answer. Without, a long list keeps only those to look at."""
+    if details:
+        page, size = [], 0
+        for row in rows[max(0, offset):]:
+            size += len(compact_json(row))
+            if page and size > DETAILS_SIZE:
+                return {"files": page, "next_offset": max(0, offset) + len(page)}
+            page.append(row)
+        return {"files": page}
+    if len(rows) <= SHOWN_WAITS:
+        return {}
+    # One that needs a decision must not hide behind those on their way.
+    late = sorted((row for row in rows if row["state"] not in ("in_sync", "applied") or row.get("held")),
+                  key=lambda row: (row["state"] in ("in_sync", "applied"), row["state"] == "pending"))
+    return {"files": late[:SHOWN_LATE], **({"files_omitted": len(late) - SHOWN_LATE} if len(late) > SHOWN_LATE else {})}
 
 
 # What a save alone never sends, by the state the bridge gives the file. Each is final while the place is observed.
@@ -2503,7 +2550,7 @@ def nothing_listed(game, place, reply, whole):
         return {"files": [], "all_synced": False, "note": UNDATED_NOTE}
     if inventory.get("state") != "current":
         # No file differs from the last source seen, which is not the place as it is now.
-        return {"files": [], "all_synced": False, "inventory": inventory, "note": STALE_INVENTORY_NOTE}
+        return {"files": [], "all_synced": False, "inventory": inventory, "note": inventory_note(inventory)}
     return {"files": [], "all_synced": False, "nothing_pending": True, "inventory": inventory,
             "note": NOTHING_LISTED_NOTE}
 
@@ -2556,7 +2603,7 @@ def proven_in_sync(files, path, before, inventory):
     while it was compared, so that the next round compares again."""
     if before is None:
         return {"path": path, "state": "not_found", "note": NOT_FOUND_NOTE}
-    from .bridge import digest, read_text
+    from .bridge import digest, read_text, same_code
     file, copy = place_file(files, path), place_file(files.parent / "Source", path)
     if file is None or copy is None:
         return None
@@ -2564,10 +2611,10 @@ def proven_in_sync(files, path, before, inventory):
         local, observed = read_text(file), read_text(copy)
     except (OSError, UnicodeError):
         return None
-    if local is None or local != observed or file_stamp(file) != before:
+    if local is None or not same_code(local, observed) or file_stamp(file) != before:
         return None
     return {"path": path, "state": "in_sync", "inventory_age_seconds": inventory.get("age_seconds"),
-            "sha256": digest(local)}
+            "sha256": digest(local), **({"line_endings_only": True} if local != observed else {})}
 
 
 def blocked_file(path, issue, operation):
@@ -2624,7 +2671,8 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
     detail = item.get("detail") or None
     if state == "synced":
         if item.get("confirmed") is True:
-            return {"path": path, "state": "in_sync", "sha256": item.get("local_sha256")}
+            return {"path": path, "state": "in_sync", "sha256": item.get("local_sha256"),
+                    **({"line_endings_only": True} if item.get("line_endings_only") else {})}
         return {"path": path, "state": "unverified", "note": UNPROVEN_NOTE}
     if state in UNSENT_FILES:
         return unsent_file(path, state, None, {"state": "current"})
@@ -2651,32 +2699,69 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
     return {**result, "note": f"Not confirmed within {timeout:g} s; call wait_synced again later (status shows why)"}
 
 
+MOVING = "The place kept changing while the parts of this list were compared, so they were never seen in sync together"
+
+
+def file_details(item, compiled):
+    """What the bridge knows of one file beyond its state."""
+    parent = item["path"].rpartition("/")[0]
+    known = {"class": item.get("class"), "parent": parent, "sha256": item.get("local_sha256"),
+             "place_sha256": item.get("studio_sha256") if item.get("studio_sha256") != item.get("local_sha256") else None,
+             "syntax": compiled(item["path"]) if compiled else None}
+    return {key: value for key, value in known.items() if value}
+
+
 def wait_synced(game, a, place, paths):
     """The bridge's own wait when it has one, else polling. Both answer in the same words. a["rest"], when the caller
-    gives one, takes what the bridge says about the rest of the place."""
+    gives one, takes what the bridge says about the place and the time."""
     grace = offline_wait_seconds(a)
     if isinstance(game, Game):
         timeout = float(a.get("timeout", 60))
         if mcp_bridge.just_started(game):
             grace = max(grace, mcp_bridge.JUST_STARTED_SECONDS)
         started = time.monotonic()
-        answered = mcp_bridge.wait(game, place, paths, timeout=timeout, grace=grace, pauses=backoff(1.0), calls=CALLS)
+        details, asks_rest = bool(a.get("details")), "rest" in a and not a.get("rows_only")
+        answered = mcp_bridge.wait(game, place, paths, timeout=timeout, grace=grace, pauses=backoff(1.0), calls=CALLS,
+                                   others=asks_rest, details=details)
         waited = round(time.monotonic() - started, 1)
         if answered is not None:
             answer, trusted = answered
             playing = mcp_bridge.in_play(answer)
             files = answer["files"]
             if not trusted:  # the editor changed hands, so what it confirmed no longer counts
-                files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
+                moved = {"detail": MOVING} if answer.get("moving") else {}
+                files = [{**item, "state": "waiting", "confirmed": False, **moved} if item["state"] == "synced" else item
                          for item in files]
             ready = answer.get("state") == "ready"
-            if trusted and "rest" in a and all(item.get("confirmed") is True for item in files):
-                a["rest"].update(mcp_bridge.rest_of_place(answer.get("others")))
+            if "rest" in a:
+                a["rest"].update(told_with(answer, trusted, waited, details, asks_rest))
             rows = [waited_file(game, place, item, playing, timeout, ready=ready) for item in files]
             name_settling_calls(game, place, rows)
+            if details:
+                for row, item in zip(rows, files):
+                    row.update(file_details(item, a.get("compiled")))
             return rows, waited or None, None
         a = {**a, "timeout": max(0.0, timeout - waited)}
+        if asks_rest:
+            a["rest"].update(mcp_bridge.unknown_rest("not_told" if edit_owner.read(game, place).ready else "not_observed"))
     return poll_synced(game, a, place, paths, grace)
+
+
+def told_with(answer, trusted, waited, details, asks_rest):
+    """What a wait says besides its files."""
+    inventory, said = answer.get("inventory") or {}, {}
+    if asks_rest:
+        said.update(mcp_bridge.rest_of_place(answer, trusted))
+        if said["place_in_sync"] and "list_changed_seconds_ago" in inventory:
+            said["list_changed_seconds_ago"] = inventory["list_changed_seconds_ago"]
+    if "updating" in inventory:
+        said["updating"] = inventory["updating"]
+    if (details or "updating" in inventory) and "revision" in inventory:
+        said["revision"] = inventory["revision"]
+    spent = {phase: passed for phase, passed in (answer.get("spent_ms") or {}).items() if passed}
+    if waited and spent:
+        said["spent_ms"] = spent
+    return said
 
 
 def poll_synced(game, a, place, paths, grace):
@@ -3075,6 +3160,8 @@ def tool_pause_sync(game, a):
     command = "pause-outbound" if a.get("paused", True) else "unpause-outbound"
     # Only a call without place means every place. A blank one is a place that got lost on the way.
     arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") is not None else [])
+    if command == "unpause-outbound" and flag(a, "confirm"):
+        arguments.append("--send")
     return game.cli(*arguments, *(["--reason", a["reason"]] if a.get("reason") else []))
 
 
@@ -6107,7 +6194,8 @@ TOOLS = {
                     "overwrite": {**B, "description": "export: replace an existing out file"},
                     **PLACE}),
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
-    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync.", {**PLACE, "paused": B, "reason": S}),
+    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync. Files saved meanwhile leave with "
+                   "confirm=true only.", {**PLACE, "paused": B, "reason": S, **CONFIRM}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
     "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Works "
                                 "with the place in the observer, open in Studio or closed: source says who answered "
