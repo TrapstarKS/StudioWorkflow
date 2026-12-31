@@ -36,8 +36,8 @@ TEXTS = {
         'separate work without connect use play_test source="saved" or rbxl_query on a file. Waits up to timeout s '
         "for the join, which goes on by itself afterwards: studio action=wait with the job_id of the answer, or status, "
         "tells how it ended. A connect while another one runs, also one of another session, waits for that one and "
-        "answers with its state. A refusal names the Studio (PID) that stopped the join, what ties it to the place and "
-        "what still works. An observer binary older than its source is rebuilt first, in the background: "
+        "answers with its state. waiting names the Studio (PID) that may have the place: the observer joins by itself once "
+        "it leaves, so do not repeat the call. An observer binary older than its source is rebuilt first, in the background: "
         "rebuilding=true in the answer means call connect again in about a minute."),
     "studio": (
         "Keep Play running during edits and checks. Use studio_call with an explicit target. Get separate user "

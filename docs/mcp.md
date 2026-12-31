@@ -726,7 +726,7 @@ How it behaves:
 | `edit_unreadable` | The server could not read something that this observer sent |
 | `joined_elsewhere`, `kicked` | The account joined from another program, or was removed from the session |
 | `join_refused`, `version_refused`, `ticket_refused`, `join_timeout`, `unreachable` | The join did not get in |
-| `studio_open`, `studio_unidentified` | Studio had the place open, or could not be checked, so the join stopped |
+| `studio_open`, `studio_unidentified` | Studio had the place open, or could not be checked, so the join stopped and waits |
 | `transfer_interrupted`, `transport_error`, `server_send_error`, `write_failed` | The connection broke during a transfer |
 | `protocol` | This observer could not read what the server sent |
 | `unknown` | None of these. Nothing is guessed |
@@ -765,7 +765,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target`, `core/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.6 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.6 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.7 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.7 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 

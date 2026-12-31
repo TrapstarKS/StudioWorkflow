@@ -24,15 +24,21 @@ For Studio controls, match a responsive window to the configured place and selec
 
 ### After a manual close
 
-The observer checks for a Studio conflict before joining and again before sending the ticket, including on the first automatic rejoin. A bridge report of another place cannot override a match for the place or its universe. Exit code 4 (`studio_open`) can also mean an old log still suggests a conflict. Leave Studio running and use the saved copy for reads until the conflict clears.
+An open Studio does not make `connect` fail. What it does depends on that Studio:
 
-If the observer cannot tell which place an open Studio is editing, it waits before joining.
+| Studio | `connect` |
+| --- | --- |
+| Has this place, and its plugin calls in | Uses the plugin at once. During Play or a refresh `connected` is true and `edit_refusal` says what the writes wait for |
+| Is on its start page, in a local file, or in another place, also one of the same experience | Joins |
+| Had this place and left it | Joins |
+| Has this place without a working plugin | Answers `waiting`. The observer stays and joins by itself once that Studio closes or leaves the place |
+| Does not say which place it has | The same, until it can be told apart |
 
-The observer allows 20 seconds of uncertainty across all attempts to join. A clear answer stops the clock while login or a network retry continues. If another check is inconclusive, the observer uses the remaining time. It reports `last_error` set to `studio_unidentified` while waiting. If identification times out, the observer exits with code 5 and ignores late answers. Local files and `play_test` with `source="saved"` keep working.
+While it waits, `status` shows `join_stage: "waiting_studio"` and [what ties that Studio to the place](mcp.md#health-and-recovery), with its PID. `last_error` is `studio_place_or_universe_conflict` or `studio_unidentified`. Local files, search, syntax checks and `play_test` with `source="saved"` keep working. There is nothing to repeat: a second `connect` joins the same wait, and `disconnect` ends it.
 
-The refusal names that Studio by its PID and says [what ties it to the place](mcp.md#health-and-recovery). `status` and `doctor` repeat it. A Studio on its start page, or in another experience, does not block. One that had this place and went back to its start page still does, because no line of its log is known to prove that the session ended: close it.
+The observer looks at every open Studio before it joins and again before it sends the ticket, because a second session of one account ends the first. It joins only on a clear answer about all of them, never on a missing one. If the plugin of this place starts to call in, the observer leaves with exit code 4 (`studio_open`) and Studio is the editor. When that Studio closes, the bridge starts the observer again.
 
-Call `connect` again after that Studio opens another place or closes. After code 4, an open Studio had the place or another one of its experience: call it once that Studio has closed. Every attempt looks at the open Studios again before it joins. It requires a verified exit of the last observer and a free observer lock. A confirmed `studio-close` for the previous plugin session still counts when its process ID is unavailable. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery.
+A new attempt requires a verified exit of the last observer and a free observer lock. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery. Observers up to 1.8.6 do not wait: they leave with code 4, or with code 5 (`studio_unidentified`) after 20 seconds of doubt.
 
 When the plugin was tied to a specific process, the bridge allows 90 seconds to identify an unreadable process, an unknown window or the original Studio back on its start page. The first inconclusive check starts the clock. At the deadline, `auto_reconnect.state` becomes `unverified` with reason `studio_identification_timeout`. An observer that the bridge started and that leaves with exit code 5 ends the attempt with the same reason. The workspace index preserves the deadline and the decision across bridge restarts. That session cannot trigger another automatic attempt. Preserve pending edits and wait for a new verified session. A known window still on the place continues to block the join for as long as it stays open.
 

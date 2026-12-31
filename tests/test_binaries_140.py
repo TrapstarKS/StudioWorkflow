@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLAY = "play_test"
 OBSERVER = "studioworkflow-tc"
 # A release changes these two. Copy the digest from the reviewed ZIP, never from prebuilt.py.
-CURRENT_VERSION = "1.8.6"
+CURRENT_VERSION = "1.8.7"
 CURRENT_ZIP_SHA256 = "0bedd016ba30b5cc3f27e932a9bf4cbed593437b1ffbb6e68e0f7bc8d9658374"
 
 

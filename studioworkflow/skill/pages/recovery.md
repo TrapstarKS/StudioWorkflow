@@ -12,8 +12,7 @@ Run `doctor` under the failing Python to check every place and the selected `rbx
 | `index_busy`, `busy` | Wait `retry_after`, then read the operation. Do not apply again |
 | `session expired` | This connector ended for this chat. Use the other prefix, or the CLI `call TOOL --json '{...}'` (`play-test` for a Play). Read the target before any write. `status` again on the same one does not help |
 | `session_lost`, a timeout of a write | Jobs can be lost. Read `history(operation=ID)` and the target. Never send it by another connector |
-| `studio_open` (exit 4) | Leave Studio running. The answer names its PID and the reason. Read the saved copy, and `connect` once it closed |
-| `studio_unidentified` (exit 5) | That PID did not say its place. Use the saved copy, and `connect` once it opens one or closes |
+| `waiting` from `connect` | A Studio (PID) may have the place. Do not repeat it: the observer joins by itself. Use local files and the saved copy |
 | `editor_differs` | Nothing was sent: `expect` named another editor. Read the target and `edit_session` in `status` |
 | `studio_identification_timeout` | Automatic recovery ended for that session, also across restarts. Keep the edits and wait for a new verified session |
 | `already active` | The place has an owner: keep it |

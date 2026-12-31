@@ -1,6 +1,6 @@
 # Record a local Play
 
-Use a matching Python host and native Play from this revision. Check the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries). The [1.8.6 release notes](release-1.8.6.md) cover that release only.
+Use a matching Python host and native Play from this revision. Check the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries). The [1.8.7 release notes](release-1.8.7.md) cover that release only.
 
 ## Pick the input and the player
 

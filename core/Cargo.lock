@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "studioworkflow-core"
-version = "1.8.6"
+version = "1.8.7"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
