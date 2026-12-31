@@ -127,7 +127,8 @@ def memory_note(job, code=None):
     peak, limit = getattr(job, "worker_peak_bytes", None), getattr(job, "worker_limit_bytes", None)
     # The allocation that was refused is not in the peak.
     if type(peak) is int and type(limit) is int and peak >= limit // 16 * 15:
-        return f" Its memory was at the limit: {peak >> 20} of {limit >> 20} MB."
+        # Only a reused process has this limit.
+        return f' Its memory was at the limit: {peak >> 20} of {limit >> 20} MB. worker="dedicated" has no such limit.'
     if os.name == "nt" and code is not None and (status := _os_diagnostic(code)) in OUT_OF_MEMORY:
         return f" Windows gave it no more memory ({status})."
     return ""

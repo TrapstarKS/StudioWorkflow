@@ -567,7 +567,7 @@ The short report has:
 - What `watch` saw, and why the run `stopped`, with `stop_reason` when it ended early.
 - `time`: `played` game seconds, `real` seconds and `speed_achieved`, the game seconds per real second the run really reached, loading included.
 - `queue_ms` and `queue_reason` when it waited for a [Play slot](play-control.md#diagnose-a-delayed-launch), and `prepare_ms` when the export, the download and the script check before the game took one second or more.
-- `memory_mb`, the most memory the process held, from 2,048 MB up. `report: "full"` always has it. Near that size `visual.memory_mb` lists the memory before and after each picture. A reused process on Windows ends at 3,072 MB.
+- `memory_mb`, the most memory the process held, from 2,048 MB up. `report: "full"` always has it. Near that size `visual.memory_mb` lists the memory before and after each picture. A reused process on Windows ends at 3,072 MB. `worker: "dedicated"` has no such limit.
 - The most frequent `errors` and `warnings` of the game, grouped, with script and line.
 - The `engine_gaps` the game touched and `not_covered`.
 
