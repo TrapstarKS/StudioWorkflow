@@ -1225,7 +1225,7 @@ def require_confirm(arguments, what, **sends):
 
 def summarize_observer(status):
     keys = ("state", "mode", "scripts", "instances", "collaborators", "last_write", "bridge_error", "last_error",
-            "last_warning", "join_stage", "exit_reason")
+            "last_warning", "last_warning_class", "join_stage", "exit_reason", "copy", "unsent", "last_end")
     summary = {key: status[key] for key in keys if status.get(key) not in (None, [], "")}
     if "offline_reads" in status:
         summary["offline_reads"] = status["offline_reads"] is True and observer_port(status) is not None
@@ -1444,7 +1444,7 @@ def tool_status(game, a):
         if observer.get("state") != "live":
             if observer.get("state") == "exited" and not observer.get("exit_reason"):
                 result.setdefault("warnings", []).append(f"{place}: the observer exited without recording a reason.")
-            summary = {k: summary[k] for k in ("state", "last_error", "exit_reason") if summary.get(k)}
+            summary = {k: summary[k] for k in ("state", "last_error", "exit_reason", "last_end") if summary.get(k)}
         sync = {k: info.get(k) for k in ("state", "reason", "scripts", "outbound_paused", "pause_reason")
                 if info.get(k) not in (None, "")}
         if info.get("state") == "offline" and isinstance(heartbeat, (int, float)):
@@ -3075,6 +3075,8 @@ DELIVERY_NOTES = {
     "partial": ("Part of this edit did not reach the place: warnings, not_replicated and scripts say what. Read the "
                 "instance back before any retry, since repeating the call would apply the rest twice."),
     "failed": "This call changed nothing in the place: error or warnings say why.",
+    "unconfirmed": ("Made in the observer's copy, but not all of it had left this computer yet (queued, left). Do not repeat "
+                    "it: it goes on. status says when observer.copy.outgoing is 0. Then read it back."),
     "session_ended": ("The Team Create session ended during this edit, so what the place kept is unknown. Call status "
                       "and read the instance back once the observer is live again. Do not repeat the call before "
                       "that."),
@@ -3116,8 +3118,10 @@ def live_write(game, place, operation, **fields):
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
     if status not in ("not_needed", "failed") and not scratch:
         LIVE_EDITS[key] = time.time()
-    if status == "unconfirmed":  # the observer's word for an edit that left whole
-        status = "sent" if result.get("local_ok") is True and not result.get("not_replicated") else "partial"
+    if status == "unconfirmed":  # the observer's word for an edit without errors
+        from . import mcp_batch
+        whole = result.get("local_ok") is True and not result.get("not_replicated")
+        status = "partial" if not whole else status if mcp_batch.still_leaving(delivery) else "sent"
     if status not in DELIVERY_NOTES:
         return result
     batches = delivery.get("batches")

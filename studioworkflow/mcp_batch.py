@@ -37,6 +37,8 @@ PARENT_EDIT_NOTE = (" Where a result has parent_edit, that edit goes under what 
                     "place first.")
 UNKNOWN_NOTE = ("One edit left and no valid answer came back, so it may have been made or not. Nothing was sent after it. "
                 "Read it back with get_instance before any other edit and do not repeat it. ")
+LEAVING_NOTE = (" unconfirmed was made here and was still leaving this computer: status says when observer.copy.outgoing "
+                "is 0.")
 SAME_NOTE = "Every instance already had these values, so nothing was sent and undo has no step for it."
 SOME_SAME = " not_needed already had these values: nothing was sent for it, and undo has no step for it."
 ENDED_NOTE = ("The Team Create session ended during the last edit that left, so what the place kept of it is unknown. Call "
@@ -409,14 +411,28 @@ def to_observer(host, game, place, operation, edits, order, under, results):
     return None
 
 
+def first_batch(delivery):
+    """What the observer says of the one batch of a write. An older one says less of it."""
+    batches = delivery.get("batches") if isinstance(delivery, dict) else None
+    return batches[0] if isinstance(batches, list) and batches and isinstance(batches[0], dict) else {}
+
+
+def still_leaving(delivery):
+    batch = first_batch(delivery)
+    queued, left = batch.get("queued"), batch.get("left")
+    return type(queued) is int and type(left) is int and left < queued
+
+
 def kept(answer, path):
     """One result without what every other one repeats."""
     if not isinstance(answer, dict):
         return {"status": "unconfirmed", "path": path}
     delivery = answer.get("delivery")
     status = delivery.get("status") if isinstance(delivery, dict) else None
+    said = {**(delivery if isinstance(delivery, dict) else {}), **first_batch(delivery)}
     item = {"status": status or "unconfirmed", "path": path,
-            **{name: answer[name] for name in KEPT if answer.get(name) not in (None, [])}}
+            **{name: answer[name] for name in KEPT if answer.get(name) not in (None, [])},
+            **{name: said[name] for name in ("first_error", "not_left", "end_reason") if said.get(name)}}
     warnings = [text for text in answer.get("warnings") or [] if not str(text).startswith(USUAL)]
     return {**item, "warnings": warnings} if warnings else item
 
@@ -471,6 +487,8 @@ def verdict(results, source, stopped, undo=(None, "")):
         status, note = "failed", MIXED_NOTE
     if counts["not_needed"] and status != "not_needed":
         note += SOME_SAME
+    if counts["unconfirmed"]:
+        note += LEAVING_NOTE
     if any("parent" in result for result in results):
         note += PARENT_NOTE
     if any("parent_edit" in result for result in results):
