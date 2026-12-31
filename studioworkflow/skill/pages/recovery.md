@@ -19,6 +19,7 @@ Run `doctor` under the failing Python to check every place and the selected `rbx
 | `Observer session ended` | That session never comes back. Go on with a new one and its complete inventory. `superseded` there means equal text, not an earlier delivery |
 | `not_delivered`, `epoch_fenced` | Look in `history` for the operation that followed by itself |
 | `rust_fallback` | Python took over the shared bridge here. Keep the index and check pending operations |
+| `observer.unsent` | Changes not sent: they hold a save until a new session |
 | `observer.bridge_error` | With `offline_reads: true` only reads work: `explorer`, `get_instance`, `find_instances`, `live_luau` with `read_only: true` |
 
 Never restart a shared server, remove a lock, kill the owner of a port or clear state to get out of a refusal.
