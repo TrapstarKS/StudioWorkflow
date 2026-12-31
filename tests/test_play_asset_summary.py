@@ -1,4 +1,6 @@
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from studioworkflow import play_assets, playtest
 
@@ -66,6 +68,21 @@ class AssetSummary(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "assets_failed_no_id"):
             told([row()], 1, assets_failed_no_id_omitted=-1)
         self.assertNotIn("assets_failed_no_id", told(None, 1)["asset_note"])
+
+    def test_tries_of_one_asset_are_not_told_as_assets(self):
+        rows = [{"id": 4, "reason": "HTTP 403", "tries": 1877}, {"id": 5, "reason": "HTTP 403"}]
+        report = {"ok": True, "assets_failed": 1878, "asset_failures": rows, "asset_failures_truncated": False}
+        playtest._asset_report({}, report)
+        self.assertIn("2 assets failed to load in 1878 tries. ", report["asset_note"])
+        with mock.patch.object(play_assets, "_save") as save:
+            returned = play_assets.collect(report, SimpleNamespace(workspace="game"))
+        self.assertEqual((returned, report["asset_failure_count"]), (rows, 2))
+        # The rows of the log keep the form that from_run of an older version reads.
+        _, _, saved, _, _, details = save.call_args.args
+        self.assertEqual((saved, details), ([{"id": 4, "reason": "HTTP 403"}, {"id": 5, "reason": "HTTP 403"}], rows[:1]))
+        for tries in (0, True, "2"):
+            with self.assertRaises(ValueError):
+                play_assets.collect({"asset_failures": [dict(rows[0], tries=tries)], "asset_failures_truncated": False}, None)
 
     def test_account_refusals_use_validated_counts_without_the_guest_hint(self):
         report = {"ok": True, "asset_auth": "studio", "player": {"from": "default", "user_id": -1},

@@ -3854,8 +3854,8 @@ TEXT_HINT = ("The picture has no interface text: no font for it was found. missi
              "with the fonts of the Roblox Studio installed on this computer.")
 PREVIEW_FIELDS = ("summary", "asset_summary", "worker_retired", "assets_failed_no_id", "assets_failed_no_id_omitted",
                   "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
-                  "failure_kind", "elapsed_ms", "timeout_ms", "os_diagnostic",
-                  "queue_ms", "worker_mode", "worker_peak_bytes", "report_id",
+                  "failure_kind", "stop_reason", "memory_mb", "elapsed_ms", "timeout_ms", "os_diagnostic",
+                  "queue_ms", "queue_reason", "prepare_ms", "worker_mode", "worker_peak_bytes", "report_id",
                   "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "captures_removed", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",

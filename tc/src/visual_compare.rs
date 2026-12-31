@@ -1191,6 +1191,7 @@ mod tests {
         assert_eq!(lines[32]["step_ok"], false);
         assert_eq!(lines[32]["frames"], 10);
         assert_eq!(lines[32]["value"], 33);
+        assert!(lines.iter().all(|line| line["memory_mb"].as_u64().is_some_and(|mb| mb > 0)), "{}", lines[0]);
     }
 
     #[test]

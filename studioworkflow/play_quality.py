@@ -9,6 +9,8 @@ from . import play_assets
 GROUPS = ("visible", "background", "unknown")
 MAX_FRAMES = 2048
 MAX_SAMPLES = 32
+# While a frame has one of these, its list of missing assets is not the whole list.
+UNTOLD = ("tracking_limit", "lost", "saved_assets", "assets_pending", "ui_pending", "viewport_frames_not_rendered")
 _IMAGE_ID = re.compile(r"(?:rbxassetid://)?([0-9]{1,20})")
 
 
@@ -43,17 +45,19 @@ def _sample(row, item=None):
     return item
 
 
-def _visible(visible, asset, row=None):
+def _visible(visible, asset, row=None, *, step=None):
     # Keep overflow IDs so a visible failure never falls into the background sample.
     if asset not in visible:
         visible[asset] = {"id": asset} if len(visible) < MAX_SAMPLES else None
     item = visible[asset]
+    if step and item is not None and step not in (steps := item.setdefault("steps", [])) and len(steps) < 8:
+        steps.append(step)
     if row is not None and item is not None:
         _sample(row, item)
     return item
 
 
-def _frame(shot, number, visible, sources):
+def _frame(shot, number, visible, sources, step):
     missing = _mapping(shot.get("missing"))
     ui = _rows(shot.get("missing_ui"))
     gaps = {}
@@ -77,7 +81,7 @@ def _frame(shot, number, visible, sources):
                 if row.get("kind") == "image" and isinstance(asked, str):
                     match = _IMAGE_ID.fullmatch(asked)
                     if match and play_assets.positive_id(asset := int(match[1])):
-                        _visible(visible, asset, row)
+                        _visible(visible, asset, row, step=step)
                 continue
             gaps[key] = gaps.get(key, 0) + 1
 
@@ -88,9 +92,9 @@ def _frame(shot, number, visible, sources):
     for rows in (world, hud):
         for row in rows:
             if play_assets.positive_id(row):
-                _visible(visible, row)
+                _visible(visible, row, step=step)
             elif isinstance(row, dict) and play_assets.positive_id(row.get("id")):
-                _visible(visible, row["id"], row)
+                _visible(visible, row["id"], row, step=step)
 
     # Video frames can reuse an earlier asset list. Process each list only once.
     groups = _mapping(missing.get("assets"))
@@ -100,7 +104,7 @@ def _frame(shot, number, visible, sources):
             for reason, ids in _mapping(reasons).items():
                 detail = _sample({"kind": kind, "reason": reason})
                 for asset in _rows(ids):
-                    if play_assets.positive_id(asset) and (item := _visible(visible, asset)) is not None:
+                    if play_assets.positive_id(asset) and (item := _visible(visible, asset, step=step)) is not None:
                         for key, value in detail.items():
                             item.setdefault(key, value)
     if groups or missing.get("assets_from_frame"):
@@ -131,7 +135,34 @@ def _frame(shot, number, visible, sources):
     return details
 
 
-def _assets(report, visible, limited):
+def _steps(report):
+    """The step that took each picture, from the count of pictures after every step."""
+    steps, taken = {}, 0
+    for index, step in enumerate(_rows(report.get("steps")), 1):
+        frames = _count(_mapping(step).get("frames"))
+        for number in range(taken + 1, min(frames, MAX_FRAMES) + 1):
+            steps[number] = index
+        taken = max(taken, frames)
+    return steps
+
+
+def _unlisted(failed, visible, listed, proven):
+    """Failures that no picture shows, counted by reason. Their IDs stay in the private list."""
+    counts = {}
+    for row in failed:
+        if (item := visible.get(row["id"])) is not None:
+            item.setdefault("reason", row["reason"])
+            if row.get("tries", 1) > 1:
+                item["tries"] = row["tries"]
+        elif row["id"] not in visible and row["id"] not in listed:
+            count = counts.setdefault(row["reason"], {"reason": row["reason"], "assets": 0, "tries": 0})
+            count["assets"] += 1
+            count["tries"] += row.get("tries", 1)
+    rows = sorted(counts.values(), key=lambda row: -row["assets"])
+    return "background" if proven else "unknown", rows, sum(row["assets"] for row in rows)
+
+
+def _assets(report, visible, limited, failed=(), proven=False):
     assets = _mapping(report.get("asset_report"))
     groups = {name: [] for name in GROUPS}
     coverage = _rows(_mapping(report.get("visual")).get("captures")) and not limited
@@ -171,18 +202,25 @@ def _assets(report, visible, limited):
             truncated = True
             break
         groups["unknown"].append(_sample(_mapping(row)))
+    name, rows, unlisted = _unlisted(failed, visible, failures, proven)
+    room = MAX_SAMPLES - len(groups[name])
+    groups[name] += rows[:room]
+    truncated = truncated or len(rows) > room
     named = max(_count(report.get("asset_failure_count")),
                 _count(_mapping(report.get("asset_access")).get("failed")))
-    total = max(named, _count(report.get("assets_failed")) - len(anonymous))
-    if total > len(failures):
+    # assets_failed counts tries: one asset can be asked for again in every frame.
+    tried = 0 if failed and not report.get("asset_failures_truncated") else _count(report.get("assets_failed"))
+    total = max(named, tried - len(anonymous))
+    listed = len(failures) + unlisted + sum(row["id"] in visible and row["id"] not in failures for row in failed)
+    if total > listed:
         truncated = True
         if len(groups["unknown"]) < MAX_SAMPLES:
-            groups["unknown"].append({"unattributed": total - len(failures)})
+            groups["unknown"].append({"unattributed": total - listed})
     return dict(groups, truncated=truncated)
 
 
-def describe(report):
-    """Summarize a full, validated report before the capture list is shortened."""
+def describe(report, failed=()):
+    """Summarize a full, validated report before the capture list is shortened. failed has one row for each asset."""
     visual = _mapping(report.get("visual"))
     shots = _rows(visual.get("captures"))
     expected = _count(visual.get("frames"))
@@ -190,6 +228,7 @@ def describe(report):
     limited = bool(report.get("partial") or omitted or expected > MAX_FRAMES or visual.get("frames_at_last_step")
                    or expected and not isinstance(visual.get("captures"), list))
     frames, visible, sources = {}, {}, set()
+    steps = _steps(report)
     for index, shot in enumerate(shots[:MAX_FRAMES], 1):
         if not isinstance(shot, dict):
             limited = True
@@ -198,7 +237,7 @@ def describe(report):
         if not 1 <= number <= MAX_FRAMES or number in frames:
             limited = True
             continue
-        frames[number] = _frame(shot, number, visible, sources)
+        frames[number] = _frame(shot, number, visible, sources, steps.get(number))
     if not limited:
         for number in range(1, expected + 1):
             if number not in frames:
@@ -213,7 +252,8 @@ def describe(report):
         status = "unknown"
     else:
         status = "no_issues_reported"
-    result = {"status": status, "frames": rows, "assets": _assets(report, visible, limited)}
+    proven = bool(shots) and not limited and not any(row.get(key) for row in rows for key in UNTOLD)
+    result = {"status": status, "frames": rows, "assets": _assets(report, visible, limited, failed, proven)}
     if omitted:
         result["frames_omitted"] = omitted
     return result
@@ -231,7 +271,8 @@ def compact(quality):
         sample["frames_omitted"] = omitted
     if len(json.dumps(sample, separators=(",", ":"))) > 1500:
         for key in GROUPS:
-            groups[key] = [{k: row[k] for k in ("id", "kind", "reason", "unattributed") if k in _mapping(row)}
+            groups[key] = [{k: row[k] for k in ("id", "kind", "reason", "assets", "tries", "steps", "unattributed")
+                            if k in _mapping(row)}
                            for row in groups[key]]
         groups["truncated"] = True
         sample["frames"] = [{k: row[k] for k in ("frame", "status") if k in _mapping(row)} for row in frames[:3]]
