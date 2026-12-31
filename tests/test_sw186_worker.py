@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -103,6 +104,36 @@ class WorkerSelection(unittest.TestCase):
             self.assertEqual(result["worker_mode"], "dedicated")
             self.assertEqual(result["worker_peak_bytes"], 4096)
             self.assertEqual(result["worker_fallback"], "worker inputs unavailable")
+
+    def test_a_reused_process_gives_its_memory_only_to_the_play_it_died_in(self):
+        worker = play_pool._Worker(SimpleNamespace())
+        worker.process = mock.Mock()
+        job = playtest.Job.__new__(playtest.Job)
+        job.lock, job._io_ready, job.cancelled = threading.Lock(), threading.Event(), False
+
+        def close():
+            worker.worker_peak_bytes, worker.worker_limit_bytes = 3000 << 20, 3 << 30
+
+        worker.close_tree = close
+        with self.assertRaises(subprocess.TimeoutExpired):
+            worker.exchange(job, b"{}", 0)
+        worker.kill()
+        self.assertEqual((job.worker_peak_bytes, job.worker_limit_bytes), (3000 << 20, 3 << 30))
+        kept = play_pool._Worker(SimpleNamespace())
+        kept.close_tree = mock.Mock()
+        kept.kill()
+        self.assertIsNone(kept.failed)
+
+    def test_the_time_before_the_game_is_told_when_it_was_long(self):
+        self.respond()
+
+        def slow(job):
+            job.admitted -= 4
+
+        job = playtest.Job({"file": str(self.place), "_binary": self.binary, "worker": "dedicated"}, prepare=slow)
+        self.assertTrue(job.wait(10))
+        self.assertGreaterEqual(job.result["prepare_ms"], 4000)
+        self.assertNotIn("prepare_ms", self.play(worker="dedicated"))
 
     def test_dedicated_timeout_does_not_retry(self):
         self.child.side_effect = subprocess.TimeoutExpired("play_test", 5)

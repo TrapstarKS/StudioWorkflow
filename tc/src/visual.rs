@@ -456,6 +456,8 @@ impl Input {
 
 pub struct Session {
     pub shots: Vec<Value>,
+    /// MB held before and after each picture. A video only counts in the peak of the whole Play.
+    pub(super) memory: Vec<[usize; 2]>,
     journal: Option<progress::Journal>,
     pub frames: u32,
     pub(super) incomplete_assets: bool,
@@ -482,6 +484,7 @@ impl Session {
     pub fn new(dir: PathBuf, size: [u32; 2], insets: [f32; 4], deadline: Instant) -> Self {
         Self {
             shots: vec![],
+            memory: vec![],
             journal: progress::Journal::open(&dir),
             frames: 0,
             incomplete_assets: false,
@@ -554,6 +557,17 @@ impl Session {
     }
 
     pub(super) fn capture(
+        &mut self, source: Source<'_>, spec: &Shot, step: usize, round: u32, video_tick: Option<u64>,
+    ) -> Result<Value, String> {
+        let [before, _] = crate::play_serve::held_mb();
+        let result = self.picture(source, spec, step, round, video_tick);
+        if video_tick.is_none() {
+            self.memory.push([before, crate::play_serve::held_mb()[0]]);
+        }
+        result
+    }
+
+    fn picture(
         &mut self, source: Source<'_>, spec: &Shot, step: usize, round: u32, video_tick: Option<u64>,
     ) -> Result<Value, String> {
         let (shared, time) = match source {

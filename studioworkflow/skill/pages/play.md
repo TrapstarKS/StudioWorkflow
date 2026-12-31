@@ -27,10 +27,11 @@
 ## Wait and read
 
 - `wait` (default 45 s, max 600) waits for results. Poll by exact `run_id` without launch options. Use `cancel: true` only on your job. Unread reports last 30 min.
-- Inspect `queue_ms`, `time.phases_ms`, `worker_mode`, `worker_fallback` and `worker_retired` for delays.
+- Inspect `queue_ms`, `queue_reason`, `prepare_ms`, `time.phases_ms`, `worker_mode`, `worker_fallback` and `worker_retired` for delays.
 - With `truncated`, ask for `report_offset: 0` and follow `next_offset` to null, then join `report_json`.
-- Read `ok`, `stopped`, `errors`, `failed_step`, `problems` and `not_covered`. Treat `partial` or `log_incomplete` as failure. Inspect `failure_kind`, `last_step` and `os_diagnostic` before any further action. Never retry automatically.
+- Read `ok`, `stopped`, `errors`, `failed_step`, `problems` and `not_covered`. Treat `partial` or `log_incomplete` as failure. Inspect `stop_reason` (`game_time`, `real_time`, `memory`, `process_died`...), `failure_kind`, `last_step` and `os_diagnostic` before any further action. Never retry automatically.
 - `save_report: true` keeps a summary. Read its `report_id` with `play-report --id ID` or supply it as `baseline` for the same scenario. `comparison_errors` compares console and asset failures without changing `ok`.
+- `assets_failed` counts tries, `asset_failure_count` assets. In `quality.assets` only `visible` rows are missing from a picture.
 - Inspect `quality` and the PNGs. Use `sheet: true` with capture steps or `play-sheet a.png b.png --output pair.html` on existing images.
 - `strict_apis: true` needs `api_diagnostics` `pass` and `complete: true` on every run. It covers recorded gaps only.
 

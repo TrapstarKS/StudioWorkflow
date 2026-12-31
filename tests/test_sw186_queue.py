@@ -128,6 +128,7 @@ class PlayQueue(unittest.TestCase):
                 status = play_queue.control(self.other, "status")
                 self.assertEqual((status["active"], status["waiting"]), (2, 0))
                 self.assertGreater(job.queue_status["queue_ms"], 0)
+                self.assertEqual(job.queue_status["reason"], "paused")
                 self.assertNotIn("position", job.queue_status)
 
     def test_waiter_for_a_full_project_does_not_block_unrelated_projects(self):
@@ -149,6 +150,7 @@ class PlayQueue(unittest.TestCase):
         with play_queue.reserve(Job(self.root)):
             with self.assertRaises(playtest.Cancelled), play_queue.reserve(job):
                 self.fail("A cancelled Play began")
+            self.assertEqual(job.queue_status["reason"], "project limit of 1")
             status = play_queue.control(self.root, "status", task="queued")
             self.assertEqual((status["active"], status["waiting"], status["remaining"]), (1, 0, 1))
 
@@ -156,8 +158,10 @@ class PlayQueue(unittest.TestCase):
         delays = self.clock()
         play_queue.control(self.root, "configure", limit=1, task="late", budget=1, confirm=True)
         with play_queue.reserve(Job(self.other)):
-            with self.assertRaises(TimeoutError), play_queue.reserve(Job(self.root, queue_wait=2, task="late")):
+            late = Job(self.root, queue_wait=2, task="late")
+            with self.assertRaises(TimeoutError), play_queue.reserve(late):
                 self.fail("A full queue admitted another Play")
+            self.assertEqual(late.queue_status["reason"], "computer limit of 1")
             self.assertAlmostEqual(sum(delays), 2, places=4)
             self.assertGreater(max(delays), delays[0])
             self.assertLessEqual(max(delays), 0.5)
