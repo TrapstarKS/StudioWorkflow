@@ -14,6 +14,7 @@ Run `doctor` under the failing Python to check every place and the selected `rbx
 | `session_lost`, a timeout of a write | Jobs can be lost. Read `history(operation=ID)` and the target. Never send it by another connector |
 | `studio_open` (exit 4) | Leave Studio running. The answer names its PID and the reason. Read the saved copy, and `connect` once it closed |
 | `studio_unidentified` (exit 5) | That PID did not say its place. Use the saved copy, and `connect` once it opens one or closes |
+| `editor_differs` | Nothing was sent: `expect` named another editor. Read the target and `edit_session` in `status` |
 | `studio_identification_timeout` | Automatic recovery ended for that session, also across restarts. Keep the edits and wait for a new verified session |
 | `already active` | The place has an owner: keep it |
 | `Observer session ended` | That session never comes back. Go on with a new one and its complete inventory. `superseded` there means equal text, not an earlier delivery |

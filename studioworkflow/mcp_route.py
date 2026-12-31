@@ -587,6 +587,7 @@ def write(host, game, place, operation, fields, studio=None):
 
 def write_studio(host, game, place, operation, fields, absent):
     """The edit goes to the open Studio, because `absent` says that no observer has the place."""
+    expected = getattr(game, "expected", None)
     game = getattr(game, "shared", None) or game  # a connection opened from the copy would stay open, one for each edit
     if operation == "run" and fields.get("read_only"):
         raise host.ToolError(f"{absent} read_only needs the observer's scratch copy, which Studio does not have. "
@@ -597,6 +598,7 @@ def write_studio(host, game, place, operation, fields, absent):
                              "execute_luau with arguments.datamodel_type.") from absent
     if view.state in ("recovering", "unverified", "refreshing") or view.source == edit_owner.OBSERVER and view.ready:
         raise edit_owner.refusal(view, host.ToolError, code="edit_owner_changed", note=NOT_SENT) from absent
+    edit_owner.require_expected(view, STUDIO, expected, host.ToolError, NOT_SENT)
     if not studio_running():
         raise host.ToolError(f"No editor has this place open. {NOT_SENT} An instance edit is not kept for later, "
                              "unlike a script file. connect joins without Studio, and studio action=open opens it. "
@@ -612,6 +614,10 @@ def write_studio(host, game, place, operation, fields, absent):
         raise host.ToolError(f"{error}. {NOT_SENT}") from error
     turn = take_turn(host, game)
     left = False
+    latest = edit_owner.read(game, place)  # an observer can have joined while this call waited for its turn
+    if (latest.state, latest.session) != (view.state, view.session):
+        turn.release()
+        raise edit_owner.refusal(latest, host.ToolError, code="edit_owner_changed", note=NOT_SENT) from absent
     try:
         reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True)
         left = True

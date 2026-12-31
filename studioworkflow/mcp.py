@@ -209,6 +209,7 @@ class Game:
     pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
     shared = None  # and the Game it was copied from, whose Studio connection it uses
     call = None  # and the id of that call in the undo history of the observer
+    expected = None  # and the route or edit_session that the call named
 
     def live(self, place, operation, **fields):
         if operation == "save_version":
@@ -236,6 +237,8 @@ class Game:
         owner = edit_owner.read(self, place, observer=status)
         if writing and (not owner.ready or owner.source != edit_owner.OBSERVER or owner.read_only):
             raise edit_owner.refusal(owner, ToolError, note=mcp_route.NOT_SENT)
+        if writing:
+            edit_owner.require_expected(owner, mcp_route.OBSERVER, self.expected, ToolError, mcp_route.NOT_SENT)
         if owner.source == edit_owner.PLUGIN:
             raise NotLive("Studio plugin session, no observer instance API")
         body = json.dumps({"op": operation, **{k: v for k, v in fields.items() if v is not None}}).encode()
@@ -3117,8 +3120,20 @@ def read_instances(game, a, operation, **fields):
         return mcp_route.read(sys.modules[__name__], game, place, operation, path_fields(fields))
 
 
+def expecting(game, a):
+    """The game for a call that names its editor. The check runs where the edit leaves."""
+    if (wanted := a.get("expect")) is None:
+        return game
+    if not isinstance(wanted, str) or not re.fullmatch("(observer|studio)(-[0-9a-f]{12})?", wanted):
+        raise ToolError(f'expect takes "observer", "studio" or the edit_session of status. {mcp_route.NOT_SENT}')
+    own = mcp_route.one_session(sys.modules[__name__], game)
+    own.expected = wanted
+    return own
+
+
 def edit_instances(game, a, operation, **fields):
     from . import mcp_batch
+    game = expecting(game, a)
     place = game.place(a.get("place"))
     # Both editors take no path for the place itself.
     needed = {"set": "path", "delete": "path", "create": "parent"}.get(operation)
@@ -3263,6 +3278,7 @@ def edit_several(game, a, operation):
     host = sys.modules[__name__]
     edits = mcp_batch.deletions(host, a) if operation == "delete" else mcp_batch.edits_of(host, a, operation)
     place = game.place(a.get("place"))
+    game = expecting(game, a)
     return going_on(game, place, f"{operation}_instances", lambda own: mcp_batch.write(host, own, place, operation, edits))
 
 
@@ -5777,6 +5793,7 @@ def tool_help(game, a):
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
 PLACE = {"place": S}  # status says what it is, and a wrong one is answered with the configured names
 CONFIRM = {"confirm": {**B, "description": "only when the user asked for it"}}
+EXPECT = {"expect": {**S, "description": "send only to this editor: observer, studio or the edit_session of status"}}
 PATH = {"path": {**S, "description": "dotted path, e.g. Workspace.Map.Door (~2 picks a duplicate name). A read also takes a script file path"}}
 FILE = {"path": {**S, "description": "script file, relative to studio/<place>/Files"}}
 EDITS = {**A, "items": O, "maxItems": 100}
@@ -6118,25 +6135,25 @@ TOOLS = {
                                             "status: sent (applied_in_studio in Studio), partial, refused (the "
                                             "others still go), unknown or not_sent (nothing leaves after an "
                                             "unknown one).",
-                       {**PLACE, **PATH, "properties": O, "edits": EDITS}),
+                       {**PLACE, **PATH, "properties": O, "edits": EDITS, **EXPECT}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
                         "files; for script files already saved use apply create=true). Same editors and answer as "
                         "set_properties. Several: edits [{parent, class, name, properties, source}], up to 100, parents "
                         "first. parent, class and properties beside edits are the defaults.",
-                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS}),
+                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS, **EXPECT}),
     "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has "
                                               "the place (undo restores it while the observer is connected, Ctrl+Z "
                                               "in Studio). confirm is needed every time, also for an instance this "
                                               "session created. Several: paths (up to 100), as they are before "
                                               "the call, with one confirm and the results of set_properties.",
-                        {**PLACE, **PATH, "paths": {**A, "items": S}, **CONFIRM}),
+                        {**PLACE, **PATH, "paths": {**A, "items": S}, **EXPECT, **CONFIRM}),
     "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in "
                                   "the observer or, when Studio has the place, there (no undo here): output, error "
                                   "with line and the return value. Changes replicate to collaborators, so they need "
                                   "confirm, answer like set_properties and must not be repeated before reading the "
                                   "place back. read_only=true runs on the observer's scratch copy "
                                   "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
-                  {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
+                  {**PLACE, "code": S, "read_only": B, "timeout": N, **EXPECT, **CONFIRM}),
     "play_test": (tool_play_test, 'Headless Play from file, source="saved", "last" (last export) or live '
                                   '(default, needs connect). Local DataStores, HTTP off unless allow_http, never '
                                   'saves or publishes. validate_only checks inputs offline. A plain run ends when '
