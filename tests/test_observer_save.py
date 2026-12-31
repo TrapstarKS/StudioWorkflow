@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, change, edit_owner, mcp, mcp_bridge, observer_save, studio, studio_lifecycle, syntax
+from studioworkflow import bridge, change, edit_owner, mcp, mcp_bridge, mcp_health, observer_save, studio, studio_lifecycle, syntax
 
 if __package__:
     from . import test_mcp_studio_session as sessions
@@ -126,6 +126,7 @@ class ObserverCase(unittest.TestCase):
         self.enterContext(patch.object(studio.packages, "call", side_effect=AssertionError))
         self.process = self.enterContext(patch.object(studio, "_observer_started", return_value=1.0))
         self.held = self.enterContext(patch.object(observer_save, "_held", return_value=True))
+        self.enterContext(patch.object(mcp_health, "mixed", return_value=None))  # these answers name no version
         self.health = self.enterContext(patch.object(observer_save.installation, "probe_bridge"))
         self.connection = self.enterContext(patch.object(observer_save.http.client, "HTTPConnection"))
         self.transport = self.connection.return_value
@@ -392,6 +393,27 @@ class SaveTests(ObserverCase):
         result = self.save()
         self.assert_blocked(result)
         self.assertEqual(result["code"], "sync_pending")
+        self.assertEqual(result["pending"], [{"path": self.path, "kind": "operation_unconfirmed"}])
+        self.assertEqual(observer_save.sync_fields(result), {"sync": result["sync"], "pending": result["pending"]})
+
+    def test_a_blocked_save_names_the_files_that_wait(self):
+        """The same in a save through Studio, whose error carries them."""
+        self.ws.work_file("main", self.path).write_text(self.after, encoding="utf-8")
+        with self.ws.connect() as db:
+            for n in range(7):
+                db.execute("INSERT INTO autosync(place,path,changed_at,state) VALUES('main',?,0,'pending')", (f"Workspace/{n}.luau",))
+        waiting = [{"path": f"Workspace/{n}.luau", "kind": "bridge_pending"} for n in range(5)]
+        result = self.save()
+        self.assert_blocked(result)
+        self.assertEqual(result["pending"], waiting)
+        session = studio._session(self.ws, "main")
+        session = studio.replace(session, edit=True)
+        with patch.object(studio, "_session", return_value=session), self.assertRaises(studio._Unsaved) as raised:
+            studio._require_session(self.ws, "main", session)
+        self.assertEqual(studio._problem(raised.exception, "saving")["pending"], waiting)
+        with self.ws.connect() as db:
+            db.execute("DELETE FROM autosync")
+        self.assertEqual(self.save()["pending"], [{"path": self.path, "kind": "local_change"}])
 
     def test_pid_reused_during_connect(self):
         self.transport.connect.side_effect = lambda: setattr(self.process, "return_value", 1.5)

@@ -134,7 +134,9 @@ def ordered(name, a, project, aliases):
     def keys(kind):
         return frozenset((kind, project, alias) for alias in aliases)
 
-    write, synced, live = keys("write"), keys("sync"), keys("live")
+    # Every write but connect can change what a saved version or an earlier export holds.
+    saves = keys("saves")
+    write, synced, live = keys("write") | saves, keys("sync"), keys("live")
     window, cloud = frozenset({("studio", project)}), frozenset({("cloud", project)})
     if name == "wait_synced" or name == "finish" and a.get("save", False) is False:
         return Plan(holds=synced, project=project)
@@ -142,7 +144,8 @@ def ordered(name, a, project, aliases):
             name == "live_luau" and a.get("read_only") is True):
         return Plan(holds=live, project=project)
     if name in ("play_test", "seed_assets"):
-        return Plan(after=write | synced, project=project)
+        saved = a.get("source") in ("saved", "last") and not a.get("local_scripts")
+        return Plan(after=saves if saved else write | synced, project=project)
     if name == "rbxl_query":
         exports = frozenset({("export", project)})
         return Plan(after=exports, holds=exports, project=project)
@@ -154,6 +157,8 @@ def ordered(name, a, project, aliases):
         return Plan(after=write | synced | live, holds=write, project=project)
     if name == "change" and a.get("save"):
         return Plan(after=write | window, holds=write | window, project=project)
+    if name == "connect":
+        return Plan(after=write, holds=keys("write"), project=project)
     if name in PLACE_WRITES or name == "undo":
         return Plan(after=write, holds=write, project=project)
     if name in ("live_luau", "checkpoint"):

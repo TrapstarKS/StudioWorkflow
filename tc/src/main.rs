@@ -13,14 +13,14 @@ mod saved;
 use studioworkflow_tc::{overlay, play};
 
 use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
-use kiu_net::client::{Client, Level, State};
+use kiu_net::client::{Client, Level, State, end_code, server_code};
 use kiu_net::drafts::DraftStore;
 use kiu_net::guard::StudioLook;
 use kiu_net::live::{JoinStage, LiveSession, Mode};
 use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -210,12 +210,50 @@ impl Status {
         }
     }
 
+    /// Record what the last look at the open Studios rests on. A free place needs no explanation.
+    fn studio_check(&mut self, checks: &StudioChecks, found: StudioLook) {
+        let mut check = checks.seen.lock().unwrap().clone();
+        if found == StudioLook::Free {
+            check = Value::Null;
+        } else if check["verdict"] != verdict_name(found) {
+            check = json!({"verdict": verdict_name(found), "at": now()});
+            if found == StudioLook::Unknown {
+                check["by"] = json!("timeout");
+            }
+        }
+        self.set("studio_check", check);
+    }
+
     fn finish_if_studio_blocks(&mut self, verdict: StudioLook) -> Option<i32> {
         match verdict {
             StudioLook::Free => None,
             StudioLook::Open => Some(self.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN)),
             StudioLook::Unknown => Some(self.finish("exited", UNIDENTIFIED, EXIT_STUDIO_UNIDENTIFIED)),
         }
+    }
+
+    /// The end of a Team Create session, for the record and the log. Codes and numbers only: the text of a
+    /// disconnect can hold what the server or the place wrote.
+    fn session_end(&mut self, client: &Client, reason: &'static str, stage: &str, since: Instant, watch: Option<&Watch>) {
+        let mut end = json!({"reason": reason, "stage": stage, "at": now(), "after_s": seconds(since)});
+        if let State::Ended(text) = &client.state && let Some(code) = server_code(text) {
+            end["server_code"] = json!(code);
+        }
+        if let Some(class) = client.last_warning {
+            end["warning"] = json!(class);
+        }
+        let (queued, left) = client.outgoing();
+        if queued > left {
+            end["not_left"] = json!(queued - left);
+        }
+        if let Some(batch) = watch.and_then(|w| w.batches.iter().find(|b| left > b.from)) {
+            end["last_batch"] = json!({
+                "op": batch.op, "edits": batch.to - batch.from, "left": left.min(batch.to) - batch.from, "age_s": seconds(batch.at),
+            });
+        }
+        self.event(&format!("session_end {end}"));
+        self.set("last_end", end);
+        self.set("copy", Value::Null);
     }
 
     fn finish(&mut self, state: &str, reason: &str, code: i32) -> i32 {
@@ -261,7 +299,8 @@ impl Status {
         self.written = Instant::now();
         let temporary = self.file.with_extension(format!("{}-{}.tmp", std::process::id(), self.value["updated"]));
         if let Ok(mut file) = File::create_new(&temporary) {
-            let wrote = serde_json::to_vec_pretty(&self.value).is_ok_and(|bytes| file.write_all(&bytes).is_ok());
+            // Without the flush a power cut can leave the renamed file full of zeros.
+            let wrote = serde_json::to_vec_pretty(&self.value).is_ok_and(|bytes| file.write_all(&bytes).is_ok()) && file.sync_all().is_ok();
             drop(file);
             if wrote && fs::rename(&temporary, &self.file).is_ok() {
                 return true;
@@ -282,9 +321,11 @@ fn log_messages(client: &mut Client, status: &mut Status) {
             Level::Error => warning = Some("team_create_error"),
         }
     }
-    if let Some(tag) = warning && status.value["last_warning"] != tag {
-        status.event(tag);
+    let class = client.last_warning;
+    if let Some(tag) = warning && (status.value["last_warning"] != tag || status.value["last_warning_class"] != json!(class)) {
+        status.event(&format!("{tag} class={}", class.unwrap_or("other")));
         status.set("last_warning", json!(tag));
+        status.set("last_warning_class", json!(class));
     }
 }
 
@@ -293,6 +334,34 @@ fn log_messages(client: &mut Client, status: &mut Status) {
 struct Session {
     client: Client,
     doc: Doc,
+    watch: Watch,
+}
+
+/// What the monotonic clock says of a session.
+struct Watch {
+    live: Instant,
+    // the last instance that the server added, moved or removed in this copy
+    moved: Instant,
+    // since when no edit waits in the outgoing queue
+    idle: Option<Instant>,
+    // the newest first
+    batches: VecDeque<Batch>,
+}
+
+/// The edits of one write: their places in the outgoing queue.
+struct Batch {
+    op: &'static str,
+    from: u64,
+    to: u64,
+    at: Instant,
+}
+
+const BATCHES: usize = 8;
+// The network side takes up to 1.5 s each to empty the queue, to hear that the server has it and to say goodbye.
+const LEAVE: Duration = Duration::from_secs(5);
+
+fn seconds(since: Instant) -> Value {
+    json!((since.elapsed().as_secs_f64() * 10.0).round() / 10.0)
 }
 
 enum Ended {
@@ -351,9 +420,11 @@ fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Sta
 
 const STUDIO_LOOK: Duration = Duration::from_secs(1);
 const STUDIO_DOUBT: Duration = Duration::from_secs(20);
+const STUDIO_WAIT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
 const QUERY_LIMIT: Duration = Duration::from_secs(2);
 const STOP_POLL: Duration = Duration::from_millis(50);
 const UNIDENTIFIED: &str = "studio_unidentified";
+const WAITING_STUDIO: &str = "waiting_studio";
 
 #[derive(Default)]
 struct Doubt {
@@ -390,6 +461,8 @@ struct Query {
 struct StudioChecks {
     requests: mpsc::SyncSender<Query>,
     doubt: Arc<Mutex<Doubt>>,
+    /// What the last finished look saw, from `checked`.
+    seen: Arc<Mutex<Value>>,
     stop: PathBuf,
     guarded: bool,
 }
@@ -410,7 +483,7 @@ impl StudioChecks {
                 }
             }
         });
-        Self { requests, stop, doubt: Arc::default(), guarded: true }
+        Self { requests, stop, doubt: Arc::default(), seen: Arc::default(), guarded: true }
     }
 
     fn limit(&self, until: Instant) -> Instant {
@@ -483,6 +556,7 @@ impl StudioChecks {
 fn settle(checks: &StudioChecks, status: &mut Status) -> StudioLook {
     loop {
         let found = checks.look();
+        status.studio_check(checks, found);
         let waiting = status.value["last_error"] == UNIDENTIFIED;
         if found != StudioLook::Unknown {
             if waiting {
@@ -506,6 +580,38 @@ fn settle(checks: &StudioChecks, status: &mut Status) -> StudioLook {
     }
 }
 
+/// An open Studio has this place, or nothing tells which one it has. Stay until it closes, leaves the place or can be
+/// told apart, so that nobody has to connect again. The place's own plugin ends the wait: Studio is the editor then.
+fn await_studio(checks: &StudioChecks, status: &mut Status, mut found: StudioLook) -> StudioLook {
+    while found != StudioLook::Free && !stopping(&checks.stop) {
+        if found == StudioLook::Open && checks.seen.lock().unwrap()["by"] == "plugin" {
+            return found;
+        }
+        let error = if found == StudioLook::Open { "studio_place_or_universe_conflict" } else { UNIDENTIFIED };
+        let told = status.value["join_stage"] == WAITING_STUDIO && status.value["last_error"] == error;
+        if !told {
+            // The bridge follows a change of editor only from an observer that had a session and says so.
+            let first = status.value["session"].as_str().is_none_or(|session| session.ends_with("-s0"));
+            status.set("state", json!(if first { "joining" } else { "reconnecting" }));
+            status.set("join_stage", json!(WAITING_STUDIO));
+            status.set("last_error", json!(error));
+            status.event(&format!("{error}; waiting for the open Studio, then joining"));
+        }
+        status.write(!told);
+        // Only a join in progress has a limit on doubt. This wait has none and joins on nothing but a clear answer.
+        *checks.doubt.lock().unwrap() = Doubt::default();
+        checks.pause(STUDIO_WAIT);
+        found = checks.look();
+        status.studio_check(checks, found);
+    }
+    if found == StudioLook::Free && status.value["join_stage"] == WAITING_STUDIO {
+        status.set("join_stage", Value::Null);
+        status.set("last_error", Value::Null);
+        status.write(true);
+    }
+    found
+}
+
 /// Roblox can take minutes to answer, and the last session of an account to get in ends the one before it. A
 /// Studio that opens this place meanwhile has to be seen first. Dropping the client cancels the join.
 fn enter(mut client: Client, status: &mut Status, stop: &Path, doubt: &Mutex<Doubt>,
@@ -513,12 +619,26 @@ fn enter(mut client: Client, status: &mut Status, stop: &Path, doubt: &Mutex<Dou
     let mut scratch = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
     let started = Instant::now();
     let mut looked = (JoinStage::SignIn, started);
+    let mut stages: Vec<(JoinStage, Instant)> = Vec::new();
+    let reached = |stages: &[(JoinStage, Instant)]| format!("{:?}", stages.last().map_or(JoinStage::SignIn, |s| s.0));
     loop {
         client.poll(&mut scratch, Duration::from_millis(50));
         log_messages(&mut client, status);
         match &client.state {
-            State::Ended(reason) => return Err(ended(reason)),
+            State::Ended(reason) => {
+                let end = ended(reason);
+                let code = match end {
+                    Ended::StudioOpen => "studio_open",
+                    Ended::StudioUnknown => UNIDENTIFIED,
+                    _ => end_code(reason),
+                };
+                status.session_end(&client, code, &reached(&stages), started, None);
+                return Err(end);
+            }
             State::Joining { stage, instances, .. } => {
+                if stages.last().is_none_or(|(last, _)| last != stage) {
+                    stages.push((*stage, Instant::now()));
+                }
                 if *stage <= JoinStage::Handshake && doubt.lock().unwrap().expired(Instant::now()) {
                     return Err(Ended::StudioUnknown);
                 }
@@ -538,13 +658,16 @@ fn enter(mut client: Client, status: &mut Status, stop: &Path, doubt: &Mutex<Dou
         if let Some(dom) = client.take_ready_dom() {
             let mut doc = Doc::new(dom);
             doc.record_bridge = true;
-            status.event(&format!("joined in {:.1} s", started.elapsed().as_secs_f32()));
-            return Ok(Session { client, doc });
+            let ends = stages.iter().skip(1).map(|s| s.1).chain([Instant::now()]);
+            let took: Vec<String> = stages.iter().zip(ends).map(|((stage, at), end)| format!("{stage:?} {:.1}", (end - *at).as_secs_f32())).collect();
+            status.event(&format!("joined in {:.1} s ({})", started.elapsed().as_secs_f32(), took.join(", ")));
+            return Ok(Session::new(client, doc));
         }
         if stopping(stop) {
             return Err(Ended::Stopped);
         }
         if started.elapsed() > Duration::from_secs(300) {
+            status.session_end(&client, "join_timeout", &reached(&stages), started, None);
             return Err(Ended::Lost("join_timeout"));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -564,9 +687,50 @@ fn ended(reason: &str) -> Ended {
 }
 
 impl Session {
+    fn new(client: Client, doc: Doc) -> Self {
+        let now = Instant::now();
+        Session { client, doc, watch: Watch { live: now, moved: now, idle: Some(now), batches: VecDeque::new() } }
+    }
+
+    fn poll(&mut self, budget: Duration) {
+        if self.client.poll(&mut self.doc, budget).structural {
+            self.watch.moved = Instant::now();
+        }
+        let (queued, left) = self.client.outgoing();
+        self.watch.idle = (queued == left).then(|| self.watch.idle.unwrap_or_else(Instant::now));
+    }
+
+    /// Notes the edits that `op` put in the outgoing queue after place `from`.
+    fn batch(&mut self, op: &'static str, from: u64) {
+        let (to, _) = self.client.outgoing();
+        if to > from {
+            self.watch.batches.truncate(BATCHES - 1);
+            self.watch.batches.push_front(Batch { op, from, to, at: Instant::now() });
+        }
+    }
+
+    /// How settled this copy is, with the session it belongs to. An empty queue says that nothing waits here,
+    /// never that the server kept it: only another session shows that.
+    fn settled(&self, session: &str) -> Value {
+        let (queued, left) = self.client.outgoing();
+        let mut copy = json!({"session": session, "outgoing": queued - left, "still_s": seconds(self.watch.moved)});
+        if let Some(idle) = self.watch.idle {
+            copy["idle_s"] = seconds(idle);
+        }
+        copy
+    }
+
+    /// Why the session ended, as a short code, once it has.
+    fn end(&self) -> Option<&'static str> {
+        match &self.client.state {
+            State::Ended(reason) => Some(end_code(reason)),
+            _ => None,
+        }
+    }
+
     fn pending_end(&mut self) -> Option<Ended> {
         if matches!(self.client.state, State::Live) && self.client.has_events() {
-            self.client.poll(&mut self.doc, Duration::from_millis(20));
+            self.poll(Duration::from_millis(20));
         }
         match &self.client.state {
             State::Ended(reason) => Some(ended(reason)),
@@ -579,7 +743,7 @@ impl Session {
         if !events.is_empty() {
             self.client.push_local(&mut self.doc, &events);
         }
-        self.client.poll(&mut self.doc, budget);
+        self.poll(budget);
         match &self.client.state {
             State::Ended(reason) => Some(ended(reason)),
             _ => None,
@@ -613,6 +777,15 @@ impl Session {
             .collect();
         Value::Array(list)
     }
+}
+
+/// The first edits that this session could not send, which hold every save until it is renewed.
+fn unsent(client: &Client) -> Value {
+    if client.unsynced.is_empty() {
+        return Value::Null;
+    }
+    let shown: Vec<String> = client.unsynced.iter().take(3).map(|text| text.chars().take(200).collect()).collect();
+    json!({"count": client.unsynced.len(), "first": shown})
 }
 
 fn document_source(doc: &Doc, r: Ref) -> Option<Cow<'_, str>> {
@@ -981,7 +1154,7 @@ fn commit(session: &mut Session, r: Ref, source: &str, path: &str, stop: &Path) 
     session.doc.set_prop(r, "Source", Some(Variant::String(source.to_string())));
     session.doc.record_history = recording;
     if let Some(end) = session.pump(Duration::from_millis(30)) {
-        return ("rejected", "Team Create session ended before the write".into(), Some(end));
+        return ("rejected", format!("Team Create session ended before the write ({})", session.end().unwrap_or("unknown")), Some(end));
     }
     // A RunContext change can move the file without changing the tree version.
     if target.is_none() || target != session.client.model.server_id(r) || !write_target(&session.doc, r, path) {
@@ -998,14 +1171,17 @@ fn confirm_source(session: &mut Session, r: Ref, source: &str, stop: Option<&Pat
     if stop.is_some_and(stopping) {
         return ("rejected", "Stopped before confirmation".into(), Some(Ended::Stopped));
     }
-    if session.client.commit_draft(&session.doc, r, false).is_err() {
+    let (from, _) = session.client.outgoing();
+    let refused = session.client.commit_draft(&session.doc, r, false).is_err();
+    session.batch("source", from);
+    if refused {
         session.client.discard_draft(&mut session.doc, r);
         return ("rejected", "Team Create refused the commit".into(), None);
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if let Some(end) = session.pump(Duration::from_millis(30)) {
-            return ("rejected", "Team Create session ended during the write".into(), Some(end));
+            return ("rejected", format!("Team Create session ended during the write ({})", session.end().unwrap_or("unknown")), Some(end));
         }
         if stop.is_some_and(stopping) {
             return ("rejected", "Stopped during confirmation".into(), Some(Ended::Stopped));
@@ -1156,6 +1332,8 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
             status.set("instances", json!(session.client.model.instance_count()));
             status.set("scripts", json!(observer.sent.len()));
             status.set("collaborators", session.collaborators());
+            status.set("copy", session.settled(observer.bridge.session()));
+            status.set("unsent", unsent(&session.client));
             status.write(false);
         }
         std::thread::sleep(Duration::from_millis(if paused { 50 } else { 10 }));
@@ -1253,6 +1431,35 @@ fn studio_verdict(health: &Value, alias: &str, place: u64, lookup: impl FnOnce()
     found
 }
 
+fn verdict_name(found: StudioLook) -> &'static str {
+    match found {
+        StudioLook::Free => "free",
+        StudioLook::Open => "open",
+        StudioLook::Unknown => "unknown",
+    }
+}
+
+/// The verdict on the open Studios and what it rests on, without a title, a path or the ID of another place.
+fn checked(health: &Value, alias: &str, universe: u64, place: u64,
+           look: impl FnOnce() -> kiu_net::guard::OpenInStudio) -> (StudioLook, Value) {
+    let mut open = None;
+    let found = place_in_studio(health, alias, universe, place, || open.insert(look()).clone());
+    let mut check = json!({"verdict": verdict_name(found), "at": now(), "by": if open.is_some() { "processes" } else { "plugin" }});
+    let row = &health["status"][alias];
+    if row["plugin_version"].is_string() && row["observer_version"].is_null() && row["heartbeat_age_seconds"].is_number() {
+        check["plugin"] = json!({"pid": row["studio_process"]["pid"], "state": row["state"], "version": row["plugin_version"],
+                                 "heartbeat_age_seconds": row["heartbeat_age_seconds"]});
+    }
+    if let Some(open) = open {
+        let studio = |seen: kiu_net::guard::Evidence| {
+            let age = seen.started.and_then(|at| SystemTime::now().duration_since(at).ok()).map(|age| age.as_secs());
+            json!({"pid": seen.pid, "age_seconds": age, "matched": seen.matched, "from": seen.from, "showing": seen.showing})
+        };
+        check["studios"] = kiu_net::guard::evidence(universe, place, &open).into_iter().map(studio).collect();
+    }
+    (found, check)
+}
+
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
     status.set("session", json!(bridge.session()));
     status.set("epoch", json!(bridge.epoch()));
@@ -1302,9 +1509,14 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
     let drafts = workspace.state.join("tc-drafts").join(workspace.place_id.to_string());
     let mut retry = 0u32;
     let (health, alias, place) = (observer.bridge.health(), options.alias.clone(), workspace.place_id);
+    let seen = Arc::<Mutex<Value>>::default();
+    let last = seen.clone();
     let mut checks = StudioChecks::new(stop.clone(), move || {
-        place_in_studio(&health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio)
+        let (found, check) = checked(&health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio);
+        *last.lock().unwrap() = check;
+        found
     });
+    checks.seen = seen;
     checks.guarded = !options.take_over;
     let mut saves = save::Saves::default();
 
@@ -1313,6 +1525,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
             break 0;
         }
         let found = settle(&checks, status);
+        let found = await_studio(&checks, status, found);
         if stopping(&stop) {
             break 0;
         }
@@ -1331,6 +1544,12 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 status.session(&observer.bridge);
                 let end = run(&mut session, &mut observer, status, &stop, api.as_ref(), &mut saves);
                 saves.disconnected();
+                let mut reason = session.end().unwrap_or("unknown");
+                if session.end().is_none() && (matches!(end, Ended::Stopped) || stopping(&stop)) {
+                    // The process ends next, and with it whatever the network side still had to send.
+                    reason = if session.client.leave(LEAVE) { "stop_requested" } else { "stop_cut_short" };
+                }
+                status.session_end(&session.client, reason, "live", session.watch.live, Some(&session.watch));
                 end
             }
             Err(end) => end,
@@ -1341,9 +1560,13 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 observer.bridge.release();
                 break 0;
             }
-            Ended::StudioOpen => return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN),
+            Ended::StudioOpen => {
+                observer.bridge.release();
+                status.studio_check(&checks, StudioLook::Open);
+            }
             Ended::StudioUnknown => {
                 observer.bridge.release();
+                status.studio_check(&checks, StudioLook::Unknown);
                 status.set("last_error", json!(UNIDENTIFIED));
                 status.write(true);
                 checks.pause(STUDIO_LOOK);

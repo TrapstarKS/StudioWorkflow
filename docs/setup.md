@@ -57,16 +57,16 @@ An explicit `--place` avoids the optional key prompt. A configured key triggers 
 
 ## Native tools
 
-Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.8.6, native setup stops without a matching pin or verified local package. An older ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
+Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.8.7, native setup stops without a matching pin or verified local package. An older ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
 
 | Host | What to expect |
 | --- | --- |
-| Windows x64 | For 1.8.6 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. The 1.8.6 package is experimental: see [Install on a Mac](mac.md). |
+| Windows x64 | For 1.8.7 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. The 1.8.7 package is experimental: see [Install on a Mac](mac.md). |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 | Linux x64 | Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). See [Linux](#linux). |
 
-A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.6.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.7.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
 Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
 
@@ -248,18 +248,18 @@ It only writes `studio-workflows.json` and its lock file in the folder of the ag
 
 ## Stage a separate installation
 
-Use this path to prepare 1.8.6 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
+Use this path to prepare 1.8.7 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
 
 1. Record the current interpreter and module directory from `.studio-workflow/installation.json` and the actual MCP launch command, working directory and workspace route. A shared connector can serve other projects. Check [overrides and the workspace Play copy](mcp.md#binaries) under the connector's OS user. Keep a private backup of owned skills, instructions, staged executable, their permissions and the previous launch settings. Record hashes before switching. Keep credentials, plugin contents and game data out of reports and release files.
 2. Obtain the reviewed wheel and native ZIP for the host. Verify both against independently approved release hashes before use. Use `Get-FileHash -Algorithm SHA256 -LiteralPath PATH` on Windows or `shasum -a 256 "PATH"` on macOS. Check the wheel's version and the ZIP's architecture. For an unpublished candidate, configure the [approved local manifest](#qualify-an-offline-package) for this process only. A ZIP alone cannot establish trust.
 3. In a new private folder containing just the approved artifacts, use the Windows example below. The macOS example requires a separately qualified local build and manifest. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
 
 ```powershell
-if (Test-Path -LiteralPath .\sw-186) { throw "Use a fresh destination" }
-py -3 -I -m venv .\sw-186
+if (Test-Path -LiteralPath .\sw-187) { throw "Use a fresh destination" }
+py -3 -I -m venv .\sw-187
 if ($LASTEXITCODE) { throw "venv failed" }
-$python = (Get-Item -LiteralPath .\sw-186\Scripts\python.exe).FullName
-& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.8.6-py3-none-any.whl
+$python = (Get-Item -LiteralPath .\sw-187\Scripts\python.exe).FullName
+& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.8.7-py3-none-any.whl
 if ($LASTEXITCODE) { throw "wheel failed" }
 & $python -I -m studioworkflow.prebuilt .\StudioWorkflow-windows-x64.zip
 if ($LASTEXITCODE) { throw "native tools failed" }
@@ -269,16 +269,16 @@ if ($LASTEXITCODE) { throw "native tools failed" }
 ```sh
 (
   set -e
-  mkdir sw-186
-  python3 -I -m venv sw-186
-  python="$PWD/sw-186/bin/python"
-  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.8.6-py3-none-any.whl
+  mkdir sw-187
+  python3 -I -m venv sw-187
+  python="$PWD/sw-187/bin/python"
+  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.8.7-py3-none-any.whl
   "$python" -I -m studioworkflow.prebuilt ./StudioWorkflow-macos-arm64.zip
   "$python" -I -m studioworkflow --version
 )
 ```
 
-Expect `1.8.6` and a verified tool directory under `sw-186/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
+Expect `1.8.7` and a verified tool directory under `sw-187/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
 
 ### Activate and roll back
 
@@ -295,6 +295,14 @@ Run `studioworkflow doctor` with the Python used by the failing command. Each `o
 For `observer_record_invalid`, leave the state file intact. Preview with `studioworkflow recover-observer --place ALIAS`. Recovery supports the old stopped record format without a session, epoch or lifetime lock. It checks the place identity, process exit, locks, outstanding operations, receipts and local index. An existing indexed observer must match the process and time range and have no heartbeat.
 
 After approval for that place, add `--confirm` to recheck under lock and archive the record beside the original. An indexed session is retired with a matching stopped record. History and the indexed epoch stay in place. After success, connect once. If recovery refuses, keep the files and review the reported reason.
+
+`observer_record_damaged` is another case: a crash or a power cut left the state file of any version empty, cut or full of NUL bytes. It no longer tells which process wrote it, so the same command looks for the proof elsewhere. It needs all of these:
+
+- The observer named by the index or the log has ended. Its PID is free or belongs to a process with another start time, or this computer started again after the last sign of the observer. The answer gives this as `proof`.
+- Its lifetime lock exists and is free, and nobody asked it to stop or to hand the place over.
+- No save without a receipt, no open Studio operation and no write that this session sent without an answer. Settle a save first with [`studio-resolve-save`](studio.md#save-through-team-create), which also works with a damaged record.
+
+The first proof that is missing is named by `code`, and nothing changes. With `--confirm` the original bytes stay beside the record as `tc-ALIAS.damaged-*.bak`, the session is retired in the index, and a stopped record takes the place of the damaged one. An interrupted recovery is finished by running the same command again. Then connect once.
 
 ## Update
 
@@ -330,9 +338,12 @@ A computer can hold several copies of StudioWorkflow: the one that set a game up
 | --- | --- |
 | The bridge or the Studio plugin is older than the MCP server | The warning gives `update` and its command line, with this server's Python. Run it when authorized and outside Play. |
 | The game was set up by an older copy and its bridge is stopped | The server starts the bridge, with its own version unless a login supervisor of that copy still runs. The answer carries `versions` with the same `update` step. |
+| The bridge runs other code than the MCP server, or the files of the server's copy were replaced while it runs | Reading goes on. Edits, instance writes and saves through that server are refused before anything is sent: `bridge_differs` gives the `update` command, `server_outdated` asks to restart the MCP connector. |
 | The game was set up by a newer copy, or its bridge is newer | An older server never starts that bridge: the call fails with `server_older`. Do not call `update` from there, it would take the game back. Run `claude-plugin --install` with the newer copy's Python, or make that Python the connector's command, and restart the session. |
 
 The copy that set a game up is the `module_directory` of `.studio-workflow/installation.json`. A copy that is no longer on the disk is not compared.
+
+`doctor` lists in `parts` everything that runs or is selected for this workspace: this package, the bridge, the plugin, the observer of each place, and the native readers. Each one has its `version`, `source`, the start of its hash (`sha`) and `state`: `same`, `differs`, `unknown`, `missing` or `not_running`. `unknown` means that the part does not tell, never that it is right. `stops` names the writes that a difference holds back. `status` with `mode: "full"` shows the parts that differ in `versions.differ`.
 
 ### Login and bridge recovery
 

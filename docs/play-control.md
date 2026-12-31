@@ -72,9 +72,10 @@ Check `studioworkflow play-control --action status` before submitting another jo
 | `paused`, `active`, `limit`, `waiting` | Shared pause state, occupied slots, concurrency limit and number waiting. |
 | `project`, `project_active`, `max_project_plays` | Project identifier, occupied slots for this project and the selected workspace's limit. |
 | `owners`, `queue` | Each entry has the host `pid`, project, task and `queue_ms`. Owners also have `elapsed_ms` since admission. Waiters have a one-based `position`. |
+| `queue.reason`, `queue_reason` | In the answer of a waiting job and in its report: `paused`, `computer limit of N`, `project limit of N` or `earlier requests`. The last reason stays in the report. |
 | `tasks`, `remaining` | Each configured task shows `budget`, `used` and `remaining`. Top-level `remaining` is `null` when no configured task is selected. Zero means exhausted. |
 
-`queue_ms` measures time spent waiting for admission in milliseconds. It stops increasing when the job gets a slot. Compare it with the [simulation timings](play-test.md#where-play-spends-time) to see whether a delay occurred before the game started.
+`queue_ms` measures time spent waiting for admission in milliseconds. It stops increasing when the job gets a slot. Compare it with the [simulation timings](play-test.md#where-play-spends-time) to see whether a delay occurred before the game started. `prepare_ms` in the report is the time between the slot and the start of the game process, when it took one second or more.
 
 With `queue_wait` omitted or zero, a busy or paused queue refuses the request. A positive value up to 600 seconds lets the job sleep between checks. Earlier eligible requests get priority. A full project can be skipped so another project can start. An exhausted task fails even with time left. The queue never resubmits a failed Play. A process exit releases its slot automatically.
 

@@ -605,6 +605,7 @@ fn play(
     }
     if finished.is_none() && !log.interrupted() && played + 0.05 < seconds {
         result["stopped"] = json!(format!("the run used its {cap:.0} s of real time after {played:.1} s of the {seconds} s of game time asked: the place is slow to start or to step"));
+        result["stop_reason"] = json!("real_time");
     }
     if !kicked.is_empty() {
         result["summary"] = json!(format!("the game kicked {}: {} (on Roblox they are disconnected)", kicked[0]["player"].as_str().unwrap_or("the player"), kicked[0]["message"].as_str().unwrap_or("")));
@@ -624,9 +625,14 @@ fn play(
     log.annotate(&mut result);
     if !stopped {
         result["stopped"] = json!("engine did not confirm stop");
+        result["stop_reason"] = json!("engine_stopped");
         result[play::FAULT] = json!(play::ENGINE_FAULT);
     }
     play::asset_failures([&log], &mut result);
+    let [_, most] = play_serve::held_mb();
+    if request["report"] == "full" || most >= play_serve::NEAR_LIMIT_MB {
+        result["memory_mb"] = json!(most);
+    }
     if !persist {
         play::leave(engine, shared);
     }

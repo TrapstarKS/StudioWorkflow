@@ -43,7 +43,7 @@ Follow the line of your task and stop at **Done**. Send independent calls in one
 ## Rules that hold everywhere
 
 - **Never repeat a write whose result is unknown**: `delivery_unknown`, `uncertain`, `unconfirmed`, a timeout or a lost reply. Read the target, `history(operation=ID)` or the saved version first.
-- Never stop a Play, close a window or disconnect a session that someone else uses. On `studio_open`, leave Studio running and work on the saved copy.
+- Never stop a Play, close a window or disconnect a session that someone else uses. When `connect` answers `waiting`, leave Studio running and work on the saved copy.
 - `saved_version` and `last_export` in `source` are a file, not the place now. Read `age_seconds`.
 - Name the place, and pin `arguments.studio_id` in `studio_call`.
 - `ok: false` with `steps_ok: true` and no `errors` is not a failed test: only a picture or an asset is missing. Say which.

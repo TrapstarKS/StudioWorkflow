@@ -1,5 +1,6 @@
 """Inspect the installation without creating state or changing a game."""
 
+import contextlib
 import json
 from pathlib import Path
 import shlex
@@ -105,14 +106,23 @@ def _check_observers(workspace, check):
     from . import edit_owner
     for place in workspace.config["places"]:
         owner = edit_owner.read(workspace, place)
-        if owner.why not in ("observer_record_invalid", "observer_lock_invalid", "session_mismatch",
+        with contextlib.suppress(OSError, ValueError, RecursionError):  # without a record it has nothing to tell
+            record = None if owner.ready else edit_owner._record(workspace, place)
+            seen = edit_owner.standing(workspace, place, owner, record and record[2])
+            if seen and "studio_check" in seen:
+                check("observer", False, f"{place}: {seen['reason']}", seen["next"], place=place, code=seen["code"],
+                      studio_check=seen["studio_check"])
+                continue
+        if owner.why not in ("observer_record_invalid", "observer_record_damaged", "observer_lock_invalid", "session_mismatch",
                              "session_invalid", "state_unreadable", "script_path_collision"):
             continue
         failure = owner.lacks()
         fix = failure["next"]
+        preview = command(workspace.root, "recover-observer", "--place", place)
         if owner.why == "observer_record_invalid":
-            preview = command(workspace.root, "recover-observer", "--place", place)
             fix = f"Check whether a stopped legacy observer can be recovered with {preview}. Do not delete its file."
+        elif owner.why == "observer_record_damaged":
+            fix = f"Preview the recovery, which changes nothing and names a missing proof: {preview}. Do not delete the file."
         check("observer", False, f"{place}: {failure['reason']}", fix, place=place, code=owner.why)
 
 
@@ -189,6 +199,7 @@ def doctor(root):
         result["places"] = bridge_places
     _check_observers(target, check)
     _check_reader(check)
+    plugin = {}
     if problem is not None:
         check("service", False, *service_problem(root, config["port"], problem), problem=problem)
         check("plugin_version", False, "Plugin comparison skipped until the workspace bridge can be verified",
@@ -217,6 +228,8 @@ def doctor(root):
         else:
             check("studio", ready, "Open a configured place in Edit mode and accept the plugin's localhost/script permissions; ready means an inventory is complete",
                   studio_fix(root, places))
+    from .mcp_health import parts
+    result["parts"] = parts(target, health if problem is None else None, config["places"], plugin=plugin)
     result["latency"] = {"health_round_trip_ms": round_trip,
                          "heartbeat_age_seconds": {name: item.get("heartbeat_age_seconds")
                                                    for name, item in places.items()}}

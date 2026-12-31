@@ -36,7 +36,7 @@ For several games, the experimental [shared Rust service](docs/setup.md#shared-b
 
 Both setup scripts look for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Require verified SHA-256 pins for the ZIP and all four executables. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. See [installation and repair](docs/setup.md#native-tools).
 
-[1.8.6](docs/release-1.8.6.md) has native tools for Windows x64 and Linux x64, and experimental ones for Apple Silicon. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
+[1.8.7](docs/release-1.8.7.md) has native tools for Windows x64 and Linux x64, and experimental ones for Apple Silicon. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Coordinate any MCP reload after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
@@ -130,7 +130,7 @@ Start with `status` for your place. Use `{"mode":"health"}` where supported or C
 
 If the owner opens or closes this place, [follow the verified session](docs/studio.md#work-alongside-the-owner). [Automatic recovery](docs/studio.md#after-a-manual-close) requires a verified handoff and proof that the identified Studio process exited. A possible conflict with any place in the same universe stops the observer even on the first rejoin. During Play or uncertainty, preserve queues and holds, label cached reads and work outside the mirror. After a handoff or Play, require matching identity, place, session, epoch and a new complete Edit inventory. Never take over, force a disconnect or rejoin on heartbeat loss.
 
-On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` allows 20 seconds of uncertainty across join attempts. After `studio_unidentified` (exit 5), retry once Studio opens a place or closes and the previous owner has fully exited. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
+On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` has no such limit: while an open Studio may have the place it answers `waiting` with the PID, and [joins by itself](docs/studio.md#after-a-manual-close) later. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
 
 Read and edit the files under `studio/<alias>/Files/` with any tool. With automatic sync and a ready Edit inventory, the bridge normally sends a saved file about a second and a half later. Changes from Studio arrive in the same files.
 
@@ -158,7 +158,7 @@ In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-sav
 **Save once in the current Edit session.** Check the route below and any pending request first. After validation and delivery, use `studioworkflow studio-save --place lobby` or MCP `studio(action="save", place="lobby")` if authorized. Skip this call if a final `change` already requested the save. Honor standing save permission within its scope. Publishing always requires its own approval.
 
 - **Team Create observer owns Edit (1.6.1 or later, live behavior unverified).** The [observer route](docs/studio.md#save-through-team-create) requests a version on the same Team Create connection. It requires an updated host and observer, one active writable Edit owner and completed sync. No new session, Studio launch or local upload is needed. Stop on missing support, blocked sync or unclear ownership. Inspect the direct receipt or [batch receipt](docs/workflow.md#change-scripts). Preserve the session after an uncertain result.
-- **Studio already owns Edit.** With Play stopped, keep the existing [Studio save path](docs/studio.md#save-once-in-edit). Inspect the receipt. Never repeat an uncertain request or try a second save method.
+- **Studio already owns Edit.** With Play stopped, keep the existing [Studio save path](docs/studio.md#save-once-in-edit). Inspect the receipt. Never repeat an uncertain request or try a second save method. On both routes `studio-resolve-save` settles a lost answer by reading the saved versions, and edits wait until then.
 - **Saved content.** Plain `studio-saved` checks timing only. With read access, [compare exact bytes](docs/workflow.md#verify-a-saved-script) using `studio-saved --place lobby --version N --path ReplicatedStorage/Inventory.luau` or MCP `studio` action `saved` with `paths` and the receipt's `version`. Where advertised, add [typed `targets`](docs/workflow.md#verify-saved-properties-and-attributes) for selected properties or attributes. Report unsupported or missing evidence separately. A receipt alone cannot verify content.
 
 Run commands in the game folder or pass `--root GAME_FOLDER`. Output is JSON. `studioworkflow` is on PATH inside the checkout's `.venv`; outside it, call `PYTHON -m studioworkflow`. [Commands and recovery](docs/workflow.md) lists every command.
@@ -248,7 +248,7 @@ Inspect the full report at `log` for each `visual.captures[].path`. A large shor
 
 For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.6 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.7 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 
@@ -270,7 +270,9 @@ Logs are in `GAME_FOLDER/.studio-workflow/` (`serve.log`, `supervisor.log`, `lau
 
 ### Team Create observer errors
 
-`doctor` checks each place for broken observer records and identifies the saved-place reader selected by this Python. For a stopped observer from an older installation, preview [legacy recovery](docs/setup.md#recover-a-stopped-legacy-observer) with `studioworkflow recover-observer --place ALIAS`. Keep the original status file in place.
+`status` shows `observer.last_end`: [why the last Team Create session ended](docs/mcp.md#session-ends-and-a-settled-copy) and how much of the last write had left.
+
+`doctor` checks each place for broken observer records and identifies the saved-place reader selected by this Python. It also lists the version of every part that runs here. For a stopped observer from an older installation, or a record that a crash left damaged, preview [its recovery](docs/setup.md#recover-a-stopped-legacy-observer) with `studioworkflow recover-observer --place ALIAS`. Keep the original status file in place.
 
 The observer connects directly to the local bridge on `127.0.0.1`, bypassing proxy settings.
 

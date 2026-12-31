@@ -80,8 +80,8 @@ class Verify(FilesCase):
         os.utime(self.file(FIRST), ns=(info.st_atime_ns, info.st_mtime_ns))
         left = {"count": 1, "files": [{"path": FIRST, "state": "modified"}]}
         self.assertEqual(self.ws._other_files("main", {SECOND}), left)
-        with patch.object(bridge_live, "OTHERS_OPENED", 2):
-            self.assertEqual(self.ws._other_files("main", {SECOND}), None if os.name == "nt" else left)
+        with patch.object(bridge_live, "OTHERS_SECONDS", 0):  # a file has to be opened, and there is no time for it
+            self.assertEqual(self.ws._other_files("main", {SECOND}), {"unknown": "reading"})
         self.enterContext(patch.object(type(self.ws.local_files), "watching", True))
         if os.name != "nt":
             return
@@ -746,10 +746,10 @@ class WrongRequests(FilesCase):
         self.file(paths[-1]).write_bytes(b"return 0\r\n")
         first = json.loads(self.call("changes", place="main")[1])
         rest = json.loads(self.call("changes", place="main", offset=first["next_offset"])[1])
-        self.assertEqual((first["total"], first["by_state"]), (230, {"modified": 230}))
-        self.assertEqual([row["path"] for row in first["changes"] + rest["changes"]], paths)
+        self.assertEqual((first["total"], first["by_state"]), (229, {"modified": 229}))
+        self.assertEqual([row["path"] for row in first["changes"] + rest["changes"]], paths[:-1])
         self.assertNotIn("next_offset", rest)
-        self.assertEqual([row["path"] for row in rest["changes"] if row.get("line_endings_only")], paths[-1:])
+        self.assertEqual(first["line_endings_only"], 1, "it is counted, and is no change")
         with self.ws.connect() as connection:
             connection.execute("UPDATE sessions SET heartbeat=1")
         failed, text = self.call("wait_synced", place="main", paths=paths[:120], timeout=1)

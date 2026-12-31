@@ -13,7 +13,7 @@ import sqlite3
 import time
 import urllib.error
 
-from . import bridge, edit_owner, mcp_route, saved_content
+from . import bridge, edit_owner, mcp_route, observer_save, saved_content
 
 
 MAX_PATHS = 100
@@ -105,12 +105,13 @@ def refused(path, reason):
     return {"path": path, "state": "refused", "reason": str(reason)}
 
 
-def existing(ws, place, path, observed):
+def existing(ws, db, place, path):
     try:
         local = bridge.read_text(ws.work_file(place, path))
     except (OSError, UnicodeError, ValueError):
         local = None
-    same = local is not None and bridge.digest(local) == observed
+    observed = db.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()["source"]
+    same = bridge.same_code(local, observed)
     return {"path": path, "state": "already_exists", "same_source": same, **({} if same else {
         "reason": "The place has this script with another text. wait_synced sends the file or says what holds it."})}
 
@@ -136,6 +137,8 @@ def plan(ws, place, paths):
         ws.require_ready(db, place)
         if ws.outbound_pause(db, place)["paused"]:
             raise ValueError(f"{PAUSED} {mcp_route.NOT_SENT}")
+        if ws.waits_for_save(place):
+            raise ValueError(f"{observer_save.EDITS_WAIT} {observer_save.SETTLE} {mcp_route.NOT_SENT}")
         listed = dict(db.execute("SELECT path,hash FROM scripts WHERE place=?", (place,)).fetchall())
         spelled = {bridge.path_collision_key(path): path for path in listed}
         inside = {folder for path in listed for folder in folders(path)}
@@ -144,7 +147,7 @@ def plan(ws, place, paths):
         packages = packaged(ws, db, place)
         for path in paths:
             if path in listed:
-                rows[path] = existing(ws, place, path, listed[path])
+                rows[path] = existing(ws, db, place, path)
                 continue
             try:
                 script = read_file(ws, place, path)

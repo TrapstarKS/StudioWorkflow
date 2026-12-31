@@ -1,15 +1,19 @@
 """A save asked through Team Create whose receipt was lost, settled by the newest saved version."""
 
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from email.utils import formatdate
 import io
 import json
 from pathlib import Path
 import subprocess
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, mcp, observer_save, studio, studio_lifecycle
+from studioworkflow import bridge, change, mcp, new_scripts, observer_save, packages, studio, studio_lifecycle
 
 try:
     from tests import test_observer_save as base
@@ -78,6 +82,16 @@ class ResolveTests(base.ObserverCase):
         self.assertEqual({k: self.told[0][k] for k in base.TARGET}, base.TARGET)
         self.assertEqual(self.resolve()["state"], "nothing_to_resolve")
         self.reader.assert_called_once()
+
+    def test_a_damaged_observer_record_does_not_keep_the_receipt_open(self):
+        """recover-observer asks for the receipt first, so the receipt cannot ask for the record."""
+        (self.ws.state / "tc-main.json").write_bytes(bytes(670))
+        with patch.object(observer_save, "_held", return_value=True):  # the process that waits for that receipt runs
+            self.assertEqual(observer_save._settle_observer(self.ws, "main", studio._observer_started), "restart_required")
+        with patch.object(observer_save, "_held", return_value=False):
+            result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["observer"]), ("saved", 18, "not_running"))
+        self.assertFalse(self.waiting())
 
     def test_no_version_since_the_request_allows_a_new_save_without_the_content(self):
         del self.versions[18]  # Same scripts, but an instance edit may be what was never saved.
@@ -247,12 +261,109 @@ class ResolveTests(base.ObserverCase):
         self.assertEqual(studio_lifecycle.status(self.ws, "main")["save_requested_at"], self.asked)
         self.assertEqual(self.resolve()["state"], "saved")
 
-    def test_a_studio_receipt_keeps_its_own_rules(self):
+    def test_a_save_that_studio_was_asked_for_tells_no_observer(self):
         self.rewrite(receipt_via="studio-mcp")
         result = self.resolve()
-        self.assertEqual((result["state"], result["code"]), ("blocked", "studio_receipt"))
+        self.assertEqual((result["state"], result["version"]), ("saved", 18))
+        self.assertNotIn("observer", result)
+        self.assertFalse(self.waiting() or self.told)
+
+    def test_a_version_with_other_scripts_is_named_and_never_accepted(self):
+        for via in ("team-create", "studio-mcp"):
+            with self.subTest(via=via):
+                self.rewrite(receipt_via=via)
+                self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+                result = self.resolve()
+                self.assertEqual((result["code"], result["newest_version"]), ("saved_scripts_differ", 18))
+                self.assertNotIn("version", result)
+                self.assertTrue(self.waiting())
+
+    def test_a_version_between_the_request_and_the_newest_is_not_called_the_newest(self):
+        self.versions[19] = (self.asked + 60, {self.path: "0" * 64})
+        result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["newest_version"]), ("saved", 18, 19))
+        self.assertIn("Version 19 is newer", result["next"])
+
+    def local_edit(self):
+        file = self.ws.work_file("main", self.path)
+        file.write_text(self.after, encoding="utf-8", newline="")
+        return bridge.digest(self.after)
+
+    def queued(self):
+        with self.ws.connect() as db:
+            return db.execute("SELECT count(*) FROM operations").fetchone()[0]
+
+    def test_an_edit_waits_for_the_lost_answer_and_goes_once_it_is_settled(self):
+        wanted = self.local_edit()
+        with self.assertRaises(bridge.ApplyConflict) as refused:
+            self.ws.queue_apply("main", self.path)
+        self.assertEqual(refused.exception.details["code"], "save_unconfirmed")
+        self.assertIn("resolve_save", str(refused.exception))
+        self.ws.config["auto_sync"] = True
+        self.assertEqual(self.ws.queue_apply("main", self.path, automatic=True, expected_hash=wanted), {"state": "waiting"})
+        file, = self.ws._wait_answer("main", [self.path])["files"]
+        self.assertEqual((file["state"], "resolve_save" in file["detail"]), ("blocked", True))
+        def changed():
+            with self.ws.connect() as db:
+                change.source(self.ws, db, "main", self.path)
+        for refuse in (changed, lambda: mcp.refuse_unsettled_save(self.game, "main"),
+                       lambda: new_scripts.plan(self.ws, "main", ["ReplicatedStorage/New.luau"])):
+            with self.assertRaisesRegex((ValueError, mcp.ToolError), "resolve_save"):
+                refuse()
+        self.assertEqual(self.queued(), 0)
+        self.assertEqual(self.resolve()["state"], "saved")
+        self.assertEqual(self.ws.queue_apply("main", self.path, automatic=True, expected_hash=wanted)["state"], "queued")
+
+    def test_edits_go_again_where_only_a_newer_version_can_settle_the_save(self):
+        self.local_edit()
+        self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+        self.assert_still_blocked("saved_scripts_differ")
+        self.assertEqual(self.ws.queue_apply("main", self.path)["state"], "queued")
+        self.assertEqual(self.save()["code"], "previous_save_unconfirmed")
         self.assertTrue(self.waiting())
-        self.reader.assert_not_called()
+
+    def test_a_save_that_a_call_still_waits_for_holds_only_the_automatic_edits(self):
+        self.resolve()
+        asked, ended = threading.Event(), threading.Event()
+
+        def other():
+            with studio_lifecycle.operation(self.ws, "main", "save") as operation:
+                operation.update("saving", via="team-create")
+                asked.set()
+                ended.wait(10)
+                operation.finish({"via": "team-create", "state": "saved", "receipt_confirmed": True})
+        saving = threading.Thread(target=other)
+        saving.start()
+        self.assertTrue(asked.wait(10))
+        seen = [studio_lifecycle.holds_edits(self.ws, "main", going=going) for going in (True, False)]
+        ended.set()
+        saving.join(10)
+        self.assertEqual(seen, [True, False])
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+
+    def test_edits_stay_free_after_the_next_refused_save_when_only_a_newer_version_settles(self):
+        self.assertTrue(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+        self.assertEqual(self.resolve()["code"], "saved_scripts_differ")
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        self.assertEqual(self.save()["code"], "previous_save_unconfirmed")
+        self.assertTrue(studio_lifecycle.status(self.ws, "main")["unconfirmed_receipt"])
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        with studio_lifecycle.operation(self.ws, "main", "change"):
+            self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+        # a new save starts without what the settled one left
+        with studio_lifecycle.operation(self.ws, "main", "save") as operation:
+            operation.settle()
+            operation.update("saving", via="team-create")
+            self.assertTrue(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+            operation.finish({"via": "team-create", "state": "unconfirmed"})
+        self.assertTrue(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+
+    def test_a_damaged_record_holds_no_edit_that_nothing_could_release(self):
+        (self.ws.state / "studio-main.state.json").write_bytes(b"\0" * 64)
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main"))
+        with self.assertRaises(studio_lifecycle.InvalidState):
+            studio.save_place(self.ws, "main")
 
     def test_the_cli_reports_a_block_as_a_failure(self):
         self.reader.side_effect = observer_save._Blocked("studio_account_unavailable")
@@ -308,6 +419,97 @@ class ReadSavedTests(unittest.TestCase):
                       dict(versions=[{"version": 1, "created": "yesterday"}]), dict(clock=[]), dict(clock=[["1", "now", 2]])):
             with self.subTest(wrong=wrong), self.assertRaises((ValueError, TypeError)):
                 self.read({**self.LIST, **wrong})
+
+
+class WithoutKeyTests(base.ObserverCase):
+    """studio action=saved in a workspace without package_api_key_file."""
+
+    def setUp(self):
+        super().setUp()
+        packages.read_key.side_effect = packages.APIKeyError("Set package_api_key_file with init --package-key-file PATH")
+        self.ask = self.enterContext(patch.object(observer_save, "_ask_versions", side_effect=self.reader))
+        self.versions = {17: 7200, 18: 600}
+        self.scripts = {self.path: bridge.digest(self.before)}
+
+    def reader(self, ws, place, *options, timeout=None):
+        self.limit = timeout
+        if options[0] == "--version":
+            return {"version": int(options[1]), "scripts": self.scripts}
+        now = time.time()
+        stamp = lambda ago: datetime.fromtimestamp(now - ago, timezone.utc).isoformat()
+        return dict(versions=[{"version": number, "created": stamp(ago)} for number, ago in self.versions.items()],
+                    clock=[[now, formatdate(now, usegmt=True), now]])
+
+    def saved(self, **more):
+        return mcp.call_tool(self.game, "studio", dict(action="saved", place="main", **more))
+
+    def fails(self, error, **more):
+        self.ask.side_effect = error
+        with self.assertRaises(RuntimeError) as raised:
+            self.saved(**more)
+        self.ask.side_effect = self.reader
+        return raised.exception
+
+    def test_the_account_of_studio_dates_the_newest_version(self):
+        result = self.saved()
+        self.assertEqual((result["latest_version"], result["script_edits"]), (18, "none"))
+        self.assertAlmostEqual(result["saved_seconds_ago"], 600, delta=3)
+        self.assertEqual(self.limit, observer_save.LIST_SECONDS)
+        self.assertLess(self.limit, 50)
+
+    def test_a_failure_says_what_is_missing_and_shows_the_last_known_version_as_no_proof(self):
+        first = self.fails(observer_save._Blocked("studio_account_unavailable"))
+        self.assertEqual(first.details["code"], "studio_account_unavailable")
+        self.assertIn("no package_api_key_file", str(first))
+        self.assertIn("Sign in to Studio", str(first))
+        self.assertNotIn("Last known", str(first))
+        self.saved()
+        for error, code in ((observer_save._Blocked("observer_update_required"), "observer_update_required"),
+                            (RuntimeError("studioworkflow-tc is not built"), "reader_unavailable"),
+                            (subprocess.TimeoutExpired("reader", 40), "saved_version_timeout"),
+                            (ValueError("private"), "saved_version_unreadable")):
+            failure = self.fails(error)
+            self.assertEqual((failure.details["code"], failure.details["last_known"]["version"]), (code, 18))
+            self.assertAlmostEqual(failure.details["last_known"]["saved_seconds_ago"], 600, delta=4)
+            self.assertRegex(str(failure), r"Last known: version 18, saved 60\d s ago and read \d s ago. That is not a proof")
+            self.assertNotIn("private", str(failure))
+
+    def test_scripts_are_compared_by_hash_in_one_version(self):
+        self.assertEqual(self.saved(paths=[self.path])["scripts"][0]["contained"], True)
+        old = self.saved(paths=[self.path], version=17)
+        self.assertEqual((old["ok"], old["version"], old["newer_version"]), (True, 17, 18))
+        self.assertIn("Version 18 is newer and was not compared", old["scope"])
+        name = self.path.rpartition("/")[2].partition(".")[0]
+        for scripts, contained, reason in (({self.path: "0" * 64}, False, None), ({}, None, "path_or_source_unavailable"),
+                                           ({**self.scripts, f"ReplicatedStorage/{name}~g{'a' * 32}.luau": "0" * 64}, None,
+                                            "ambiguous_path"),
+                                           ({**self.scripts, "ReplicatedStorage~2/Other.luau": "0" * 64}, None, "ambiguous_path")):
+            self.scripts = scripts
+            result = self.saved(paths=[self.path])
+            row = result["scripts"][0]
+            self.assertEqual((result["ok"], row["contained"], row.get("reason")), (False, contained, reason))
+        self.assertIn("Set package_api_key_file", str(self.fails(self.reader, targets=[
+            {"path": ["Workspace", "Door"], "class": "Part", "property": "Anchored", "type": "Bool", "expected": True}])))
+
+    def test_an_older_version_is_never_taken_for_the_newest_one(self):
+        self.saved()
+        del self.versions[18]
+        failure = self.fails(self.reader)
+        self.assertEqual((failure.details["code"], failure.details["last_known"]["version"]), ("saved_versions_older", 18))
+        self.assertIn("Version 18", self.saved(paths=[self.path], version=17)["scope"])
+        listing = {"assetVersions": [{"path": "assets/1/versions/17", "createTime": "2020-01-01T00:00:00Z"}]}
+        with patch.object(packages, "read_key", return_value="key"), patch.object(packages, "call", return_value=listing) as call:
+            self.assertEqual(studio.save_status(self.ws, "main", timeout=3)["latest_version"], 18)
+            listing["assetVersions"][0]["path"] = "assets/1/versions/19"
+            self.assertEqual(studio.save_status(self.ws, "main", timeout=3)["latest_version"], 19)
+        self.assertEqual(call.call_args.kwargs, {"timeout": 3})
+        self.assertEqual(observer_save.known_version(self.ws, "main")["version"], 19)
+        self.ws.config["places"]["main"]["place_id"] = 2  # another place under the same name
+        self.assertIsNone(observer_save.known_version(self.ws, "main"))
+
+    def test_the_receipt_of_a_save_is_known_too(self):
+        self.assertEqual(self.save()["version"], 17)
+        self.assertEqual(observer_save.known_version(self.ws, "main")["version"], 17)
 
 
 if __name__ == "__main__":

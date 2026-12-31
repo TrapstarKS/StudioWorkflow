@@ -1511,6 +1511,17 @@ enum Stop {
     Log,
 }
 
+impl Stop {
+    fn reason(&self) -> &'static str {
+        match self {
+            Stop::Cap => "game_time",
+            Stop::Budget => "real_time",
+            Stop::Engine(_) => "engine_stopped",
+            Stop::Log => "lost_output",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Outcome {
     ok: bool,
@@ -1782,9 +1793,9 @@ pub fn asset_failures<'a>(logs: impl IntoIterator<Item = &'a PlayLog>, report: &
     let mut lost = false;
     for log in logs {
         lost |= log.failed_lost;
-        for (&id, reason) in &log.failed {
+        for (&id, (reason, tries)) in &log.failed {
             if failed.len() < MAX_FAILED || failed.contains_key(&id) {
-                failed.entry(id).or_insert(reason.as_str());
+                failed.entry(id).or_insert((reason.as_str(), 0)).1 += tries;
             } else {
                 lost = true;
             }
@@ -1793,7 +1804,13 @@ pub fn asset_failures<'a>(logs: impl IntoIterator<Item = &'a PlayLog>, report: &
     if failed.is_empty() && !lost {
         return;
     }
-    let rows: Vec<Value> = failed.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect();
+    let rows: Vec<Value> = failed.iter().map(|(id, (reason, tries))| {
+        let mut row = json!({ "id": id, "reason": reason });
+        if *tries > 1 {
+            row["tries"] = json!(tries);
+        }
+        row
+    }).collect();
     report["asset_failures"] = Value::Array(rows);
     report["asset_failures_truncated"] = json!(lost);
 }
@@ -1844,7 +1861,8 @@ pub struct PlayLog {
     reasons: Map<String, Value>,
     reasons_dropped: usize,
     // Each failed asset id with its first reason.
-    failed: BTreeMap<u64, String>,
+    // the first reason and the number of tries
+    failed: BTreeMap<u64, (String, u64)>,
     failed_lost: bool,
     // What failed under an address that names no id.
     unnamed: Vec<Value>,
@@ -1989,7 +2007,7 @@ impl PlayLog {
             let reason = asset_cause(id.and_then(asset_state), &line.text);
             if let Some(id) = id {
                 if self.failed.len() < MAX_FAILED || self.failed.contains_key(&id) {
-                    self.failed.entry(id).or_insert_with(|| reason.clone());
+                    self.failed.entry(id).or_insert_with(|| (reason.clone(), 0)).1 += 1;
                 } else {
                     self.failed_lost = true;
                 }
@@ -3163,6 +3181,10 @@ struct Played {
     until: Option<Result<f64, String>>,
     watched: Vec<Watched>,
     stopped: String,
+    // what ended the run early, also when `stopped` names the step it ended in
+    stop_reason: Option<&'static str>,
+    place_id: u64,
+    screen: [f32; 2],
     played: f64,
     real: f64,
     log: PlayLog,
@@ -3508,6 +3530,8 @@ fn play_once(
     let items = touched_gaps(snapshot, perf.as_mut());
     let layout_gaps = if audited { layout_gaps(&items) } else { Vec::new() };
     let gaps = engine::limit_gaps(Value::Array(items), plan.limit);
+    let place_id = shared.model.read().place_id;
+    let screen = *shared.viewport.lock();
     drop(shared);
     if !media.persist {
         leave(run.engine, run.shared);
@@ -3530,6 +3554,9 @@ fn play_once(
         until,
         watched: run.watched,
         stopped,
+        stop_reason: run.stop.as_ref().map(Stop::reason),
+        place_id,
+        screen,
         played,
         real,
         log: run.log,
@@ -3626,7 +3653,13 @@ fn summary(plan: &Plan, played: &Played, errors: u64) -> String {
         parts.push(format!("{errors} error{} in the output", if errors == 1 { "" } else { "s" }));
     }
     let missing = if plan.output.is_some() && played.log.assets > 0 {
-        format!("{} asset failures", played.log.assets)
+        // One asset can be asked for again in every frame.
+        match (played.log.failed.len() + played.log.unnamed.len(), played.log.assets) {
+            (assets, tries) if tries > assets && !played.log.failed_lost && played.log.unnamed_lost == 0 => {
+                format!("{assets} asset{} failed in {tries} tries", if assets == 1 { "" } else { "s" })
+            }
+            (_, tries) => format!("{tries} asset failures"),
+        }
     } else if played.visual.as_ref().is_some_and(|v| v["render_incomplete"] == true) {
         "assets missing or pending".into()
     } else {
@@ -3688,6 +3721,9 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         out.insert("watch".into(), watch);
     }
     out.insert("stopped".into(), json!(played.stopped));
+    if let Some(reason) = played.stop_reason {
+        out.insert("stop_reason".into(), json!(reason));
+    }
     let mut time = json!({ "played": round(played.played), "real": round(played.real) });
     if let Some(load) = played.load_ms {
         time["phases_ms"] = json!({
@@ -3827,11 +3863,19 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
         out.push(format!("web: {refused} calls were refused because HTTP is off (http_off); allow_http: true lets the public ones out"));
     }
     if runs.iter().any(|r| r.gaps["total"].as_u64().unwrap_or(0) > 0) {
-        out.push("engine gaps: the APIs in engine_gaps are not implemented here; code using them may act differently in Studio".to_string());
+        out.push("engine gaps: code using these APIs may act differently in Studio".to_string());
+    }
+    for run in runs {
+        let [w, h] = run.screen;
+        let screen = if run.device.is_none() { format!(", {w}x{h} screen") } else { String::new() };
+        let line = format!("simulated values: PlaceId {}{screen}, Stats", run.place_id);
+        if !out.contains(&line) {
+            out.push(line);
+        }
     }
     if plan.speed != Some(1.0) {
         let http = if stage.allow_http { "; HTTP still answers in real time (use speed 1 for flows that wait on it)" } else { "" };
-        out.push(format!("timing: simulated in fixed 60 Hz frames, not real time{http}"));
+        out.push(format!("timing: fixed 60 Hz frames, not real time{http}"));
     }
     let stepped = |field: &str| runs.iter().any(|r| r.steps.iter().any(|s| s.get(field).is_some()));
     if stepped("prompt") {
@@ -3953,6 +3997,10 @@ pub(crate) fn scripted_plan(
     }
     report["not_covered"] = json!(uncovered);
     asset_failures(runs.iter().map(|run| &run.log), &mut report);
+    let [_, most] = crate::play_serve::held_mb();
+    if plan.full || most >= crate::play_serve::NEAR_LIMIT_MB {
+        report["memory_mb"] = json!(most);
+    }
     Ok(report)
 }
 
@@ -3983,6 +4031,9 @@ impl Plan {
             report["video_intervals"] = json!(recording.completed);
             report["sampling_complete"] = json!(recording.completed == video.frames && recording.count == video.frames);
             report["png_bytes"] = json!(recording.png_bytes);
+        }
+        if session.memory.iter().any(|[_, after]| *after >= crate::play_serve::NEAR_LIMIT_MB) {
+            report["memory_mb"] = json!(session.memory);
         }
         report["captures"] = Value::Array(session.shots);
         visual::summarize(&mut report);
@@ -4395,7 +4446,7 @@ mod log_tests {
         let mut report = json!({});
         asset_failures([&first, &second], &mut report);
         assert_eq!(report, json!({
-            "asset_failures":[{"id":9,"reason":"empty"}, {"id":11,"reason":"HTTP 403"}, {"id":12,"reason":"HTTP 404"}],
+            "asset_failures":[{"id":9,"reason":"empty"}, {"id":11,"reason":"HTTP 403","tries":2}, {"id":12,"reason":"HTTP 404","tries":2}],
             "asset_failures_truncated":false,
         }));
         let mut none = json!({});
@@ -4594,7 +4645,8 @@ mod log_tests {
             perf: None, diagnostics: None, visual: None, device: None, ok: true, steps_ok: true,
             load_ms: None, engine_ms: 0, warmup_ms: 0, scenario_ms: 0, finish_ms: 0,
             steps: vec![], failed: None, skipped: 0, until: None, watched: vec![],
-            stopped: "steps done".into(), played: 2.0, real: 0.0, log,
+            stopped: "step 1 failed".into(), stop_reason: Some(Stop::Budget.reason()), place_id: 0, screen: [1280., 720.],
+            played: 2.0, real: 0.0, log,
             gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![], fault: None,
         };
         let report = run_json(&plan, &mut played, &stage);
@@ -4602,6 +4654,10 @@ mod log_tests {
         assert_eq!(report["errors"], json!([{"count":1,"message":"failure","t":2.0}]));
         assert_eq!(report["errors_more"], 1);
         assert_eq!(report["warnings_more"], 2);
+        // the step it ended in does not hide what ended it
+        assert_eq!((&report["stopped"], &report["stop_reason"]), (&json!("step 1 failed"), &json!("real_time")));
+        let told = not_covered(&plan, std::slice::from_ref(&played), &stage);
+        assert!(told.iter().any(|line| line.starts_with("simulated values: PlaceId 0") && line.contains("1280x720")), "{told:?}");
         assert!(report["summary"].as_str().unwrap().contains("2 errors"));
         for key in ["log_incomplete", "problems", "output", "perf", "visual", FAULT] {
             assert!(report.get(key).is_none());

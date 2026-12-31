@@ -37,7 +37,8 @@ def rbxl_command(args):
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
                "properties": args.property, "out": str(args.out.resolve()) if args.out else None,
                "script": str(Path(script).resolve()) if script else None, "code": code, "args": args.arg,
-               "timeout": args.timeout}
+               "files": [str(path.resolve()) for path in args.files] if args.files else None,
+               "timeout": args.timeout, "memory": args.memory}
     for name in ("offset", "max_chars", "decode_attributes", "pattern", "group_by", "context"):
         if getattr(args, name, None) is not None:
             request[name] = getattr(args, name)
@@ -195,6 +196,7 @@ def busy_details(error):
 
 def saved_status(root, place, timeout=None):
     from .bridge import WorkspaceUnavailable, index_busy
+    from .observer_save import tell_known
     from .studio import save_status
 
     deadline = time.monotonic() + 12
@@ -204,7 +206,10 @@ def saved_status(root, place, timeout=None):
             workspace = Workspace(root, read_only=True)
             if place not in workspace.config["places"]:
                 raise unknown_place(place, workspace.config["places"])
-            return save_status(workspace, place, **({"timeout": timeout} if timeout else {}))
+            try:
+                return save_status(workspace, place, timeout=timeout, account=True)
+            except (RuntimeError, ValueError) as error:
+                raise tell_known(error, workspace, place)
         except WorkspaceUnavailable as error:
             # The original first-use initialization is a write. Never retry it.
             if attempt or workspace is not None or busy_details(error):
@@ -361,7 +366,7 @@ def parser():
     for name in ("serve", "run", "stop", "doctor", "uninstall"):
         commands.add_parser(name)
     recover = commands.add_parser("recover-observer", allow_abbrev=False,
-                                  help="check a stopped legacy Team Create observer before archiving its record")
+                                  help="check a stopped Team Create observer before replacing its old or damaged record")
     recover.add_argument("--place", required=True, help="configured place alias")
     recover.add_argument("--confirm", action="store_true", help="archive the verified record and retire its session")
     update = commands.add_parser("update", allow_abbrev=False, help="refresh the plugin and skill or just native binaries")
@@ -452,7 +457,10 @@ def parser():
                       help="run a read-only Luau script (- reads it from stdin) over the file, given as place and game")
     rbxl.add_argument("--code", help="run: the Luau text in place of a script file")
     rbxl.add_argument("--arg", action="append", help="run: repeat for process.args[2] onwards")
+    rbxl.add_argument("--with", action="append", type=Path, dest="files", metavar="FILE",
+                      help="run: repeat for a module or text file that the script may require or read")
     rbxl.add_argument("--timeout", type=int, help="run: seconds the script may take (default 20, up to 50)")
+    rbxl.add_argument("--memory", type=int, help="run: MB the script may use (default 256, up to 1024)")
     rbxl.add_argument("--path", help="dotted instance path from the file's top-level instances, e.g. Workspace.Map")
     rbxl.add_argument("--name", help="find, scan: case-insensitive substring of the instance name")
     rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName; scan: the class and its subclasses")
@@ -481,6 +489,7 @@ def parser():
         command = commands.add_parser(name)
         command.add_argument("--place")
         command.add_argument("--reason", default="")
+    command.add_argument("--send", action="store_true", help="also send the files saved during the pause")
     for name in ("apply", "rebase", "checkout", "release", "resume"):
         command = commands.add_parser(name)
         if name in ("apply", "rebase"):
@@ -542,7 +551,7 @@ def parser():
     progress_option(studio_save)
     readiness_option(studio_save)
     studio_resolve = commands.add_parser(
-        "studio-resolve-save", help="settle a Team Create save whose receipt was lost, by reading the saved version",
+        "studio-resolve-save", help="settle a save whose receipt was lost, by reading the saved versions",
         description=("Read the saved versions with the Studio account that joins the place. The save is settled as saved "
                      "when a version made after the request holds every script of the place, as it was then or as it is "
                      "now, and as not saved when the newest version is from before the request, which allows one new "
@@ -554,7 +563,8 @@ def parser():
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
                      "Use --path to verify selected script contents by hash and --targets for stored properties "
                      "and attributes in the same version. Use --all-scripts separately to compare the entire "
-                     "Files script inventory. Reads only. No save request or proof of authorship."))
+                     "Files script inventory. Reads only. Without an Open Cloud key, all but --targets "
+                     "reads with the Studio account of this computer. No save request or proof of authorship."))
     studio_saved.add_argument("--place", help=PLACE_HELP)
     studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
     studio_saved.add_argument("--targets", action="append", metavar="JSON",
@@ -998,8 +1008,10 @@ def workspace_command(args, resources, read_only, waiting):
         return workspace.query(args.query, args.place, args.limit, full=args.full, observed=args.observed)
     if args.command == "read":
         return workspace.read_source(args.place, args.path, args.start, args.lines, args.max_chars)
-    if args.command in ("pause-outbound", "unpause-outbound"):
-        return workspace.set_outbound_paused(args.command == "pause-outbound", args.reason, args.place)
+    if args.command == "pause-outbound":
+        return workspace.set_outbound_paused(True, args.reason, args.place)
+    if args.command == "unpause-outbound":
+        return workspace.resume_outbound(args.place, args.reason, args.send)
     if args.command == "operation":
         return workspace.operation(args.id)
     if args.command == "verify":

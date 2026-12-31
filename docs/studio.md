@@ -24,13 +24,21 @@ For Studio controls, match a responsive window to the configured place and selec
 
 ### After a manual close
 
-The observer checks for a Studio conflict before joining and again before sending the ticket, including on the first automatic rejoin. A bridge report of another place cannot override a match for the place or its universe. Exit code 4 (`studio_open`) can also mean an old log still suggests a conflict. Leave Studio running and use the saved copy for reads until the conflict clears.
+An open Studio does not make `connect` fail. What it does depends on that Studio:
 
-If the observer cannot tell which place an open Studio is editing, it waits before joining.
+| Studio | `connect` |
+| --- | --- |
+| Has this place, and its plugin calls in | Uses the plugin at once. During Play or a refresh `connected` is true and `edit_refusal` says what the writes wait for |
+| Is on its start page, in a local file, or in another place, also one of the same experience | Joins |
+| Had this place and left it | Joins |
+| Has this place without a working plugin | Answers `waiting`. The observer stays and joins by itself once that Studio closes or leaves the place |
+| Does not say which place it has | The same, until it can be told apart |
 
-The observer allows 20 seconds of uncertainty across all attempts to join. A clear answer stops the clock while login or a network retry continues. If another check is inconclusive, the observer uses the remaining time. It reports `last_error` set to `studio_unidentified` while waiting. If identification times out, the observer exits with code 5 and ignores late answers. Local files and `play_test` with `source="saved"` keep working.
+While it waits, `status` shows `join_stage: "waiting_studio"` and [what ties that Studio to the place](mcp.md#health-and-recovery), with its PID. `last_error` is `studio_place_or_universe_conflict` or `studio_unidentified`. Local files, search, syntax checks and `play_test` with `source="saved"` keep working. There is nothing to repeat: a second `connect` joins the same wait, and `disconnect` ends it.
 
-Call `connect` again after that Studio opens a place or closes. A new attempt requires a verified exit and a free observer lock. A confirmed `studio-close` for the previous plugin session still counts when its process ID is unavailable. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery.
+The observer looks at every open Studio before it joins and again before it sends the ticket, because a second session of one account ends the first. It joins only on a clear answer about all of them, never on a missing one. If the plugin of this place starts to call in, the observer leaves with exit code 4 (`studio_open`) and Studio is the editor. When that Studio closes, the bridge starts the observer again.
+
+A new attempt requires a verified exit of the last observer and a free observer lock. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery. Observers up to 1.8.6 do not wait: they leave with code 4, or with code 5 (`studio_unidentified`) after 20 seconds of doubt.
 
 When the plugin was tied to a specific process, the bridge allows 90 seconds to identify an unreadable process, an unknown window or the original Studio back on its start page. The first inconclusive check starts the clock. At the deadline, `auto_reconnect.state` becomes `unverified` with reason `studio_identification_timeout`. An observer that the bridge started and that leaves with exit code 5 ends the attempt with the same reason. The workspace index preserves the deadline and the decision across bridge restarts. That session cannot trigger another automatic attempt. Preserve pending edits and wait for a new verified session. A known window still on the place continues to block the join for as long as it stays open.
 
@@ -94,7 +102,7 @@ The catalog observed on December 17, 2026 included `list_plugin_actions`, `list_
 
 These commands and the StudioWorkflow `studio` actions manage configured places. They are separate from `studio_call` requests to Studio's own place tools. In particular, `studio` action `open` disconnects the shared observer and `close` can save and quit Studio. Leave both alone during Play.
 
-Managed open, save, close and connect share a per-place lock and a recorded operation state. Check `places[alias].lifecycle` in [health](mcp.md#health-and-recovery). An active or pending request can outlast the call that started it. Inspect the original operation before repeating anything. Use MCP [background open or close](mcp.md#monitor-an-approved-studio-operation) only if the schema supports jobs and `wait`. Poll with the returned `job_id`.
+Managed open, save, close and connect share a per-place lock and a recorded operation state. A `connect` while another one runs waits for that one and answers with its state. Check `places[alias].lifecycle` in [health](mcp.md#health-and-recovery). An active or pending request can outlast the call that started it. Inspect the original operation before repeating anything. Use MCP [background open or close](mcp.md#monitor-an-approved-studio-operation) only if the schema supports jobs and `wait`. Poll with the returned `job_id`.
 
 `studioworkflow studio-open --place lobby` requests Edit. On Windows it launches minimized, [outside the process tree](setup.md#login-and-bridge-recovery) of the caller so that ending the session does not end Studio, and watches for a fresh Edit heartbeat from a new plugin session. The focus guard can finish on that heartbeat, after a 20-second settling interval following window detection or at the 90-second watch limit. It respects explicit window selection. On macOS it launches hidden, without taking focus, and watches for the same heartbeat, a Studio that never started or closed, and a login window. Check `focus_guard` (Windows) or `launch_watch` (macOS) and `timings`. With `plugin_ready`, wait for the complete inventory using `wait-ready --place lobby`. Even with `ready`, check current sync before editing. For `plugin_timeout`, `opened_in_existing_process`, `needs_login`, `launch_failed` or an unconfirmed launch, inspect the intended window, plugin and bridge before opening again. Headless Play needs no Studio launcher.
 
@@ -116,7 +124,7 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `state` | How to interpret the result |
 | --- | --- |
 | `saved` | Require `receipt_confirmed: true` and a positive integer `version`. Use that exact version for [script verification](workflow.md#verify-a-saved-script) and [supported fields](workflow.md#verify-saved-properties-and-attributes). |
-| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. With `file_held` a hold keeps a file, also one that equals the place: `held` names the files and `action` the call that ends the hold. With `sync_paused` the sync of the place is paused. |
+| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. With `file_held` a hold keeps a file, also one that equals the place: `held` names the files and `action` the call that ends the hold. With `sync_paused` the sync of the place is paused. With `sync_pending`, `pending` names up to five files and the kind of work that each waits for. |
 | `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
@@ -124,15 +132,15 @@ The observer process remembers up to 4,096 distinct save request IDs in memory w
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 
-**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match of selected files cannot clear it: only the check below does. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
+**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. Edits of the place wait too, because an edit after the lost answer would hide which version the save made: automatic delivery stops, and `apply` and `change` refuse with the way out. A content match of selected files cannot clear it: only the check below does. Pending saves of unknown origin have the same protection. A save asked through Studio (`via: "studio-mcp"`) whose answer was lost has the same block and the same way out.
 
-**Settle an unconfirmed save.** `studioworkflow studio-resolve-save --place lobby` or MCP `studio` with `{"action":"resolve_save","place":"lobby"}` reads the saved versions since the request with the Studio account of this computer, the one that joins the place. It needs neither Studio nor an Open Cloud key. It never saves, publishes or closes.
+**Settle an unconfirmed save.** `studioworkflow studio-resolve-save --place lobby` or MCP `studio` with `{"action":"resolve_save","place":"lobby"}` settles a save of either route. It reads the saved versions since the request with the Studio account of this computer, the one that joins the place. It needs neither an open Studio nor an Open Cloud key. It never saves, publishes or closes.
 
 The time comes first. If the newest version is from before the request, nothing was saved. Otherwise up to three versions from after the request are read, and all their scripts are compared with those that the place had when the save was asked, and with those it has now. An edit made after the save does not hide it, and the place does not have to be connected.
 
 | `state` | What was proven |
 | --- | --- |
-| `saved` | `version` was made after the request and holds every script of the place, as it was then or as it is now. The block is gone. `different` and `paths` name the scripts that changed since. |
+| `saved` | `version` was made after the request and holds every script of the place, as it was then or as it is now. The block is gone. `different` and `paths` name the scripts that changed since. `newest_version` is there when a later version exists, which nothing here compared. |
 | `not_saved` | The newest version is from before the request. The block is gone and one new save may be requested, with the usual approval. |
 | `blocked` | Nothing was proven and nothing changed. Read `code` and `next`. |
 
@@ -144,8 +152,11 @@ The time comes first. If the newest version is from before the request, nothing 
 | `request_time_unknown` | An older StudioWorkflow recorded the save without its time, and no version is surely newer. |
 | `sync_pending` | The place is not connected, and the scripts recorded with the request are in none of the versions, or were not recorded by an older StudioWorkflow. Connect, wait for a complete inventory and ask again. |
 | `observer_busy` | The observer still waits for Team Create, or is reconnecting. |
+| `saved_versions_older` | Roblox listed fewer versions than it had already named here, so the list proves nothing. Ask again in a minute. |
+| `studio_account_unavailable`, `saved_versions_refused` | No Roblox Studio is signed in on this computer, or its account cannot list the versions of this place. |
+| `observer_update_required` | The reader of saved versions is missing or older. `update --binaries` replaces it. |
 
-A later save by Team Create itself, which follows an edit, settles the middle three. `connect` is not refused while a Team Create save waits, since joining saves nothing.
+A later save by Team Create itself, which follows an edit, or one that the user makes in Studio settles `saved_scripts_differ`, `version_time_uncertain` and `request_time_unknown`. After one of those three edits are sent again, so that this save can come, while saves and closing stay blocked. `connect` is not refused while a Team Create save waits, since joining saves nothing.
 
 The answer covers scripts. Instance edits stay unverified (`instance_edits_verified: false`): one made after the version is not in it, and `instance_edits_from_this_server` names one sent from here. `observer: "restart_required"` means that the running observer did not take the message and still refuses saves. Asking again repeats the message, and a disconnect and connect always helps.
 
@@ -153,11 +164,11 @@ The answer covers scripts. Instance edits stay unverified (`instance_edits_verif
 
 On Windows and macOS, StudioWorkflow selects one matching cloud place, verifies that Play has stopped and rechecks the session. Seeing Edit in the list of targets alone cannot establish that Play has stopped. When Studio offers `save_place`, StudioWorkflow **asks once**. Use `--notes "title"` only to request a version title through this direct Studio tool. This path also applies when Studio needs to save before an authorized close.
 
-Inspect `via` and `state` even after CLI exit zero. With `via: "studio-mcp"` and a direct receipt, `saved` means Studio reported a save and `nothing_new` means it found nothing to save. Inspect any `version`, `message` or `notesError`. Stop on `busy`, `needs_user_action`, `not_open` or `failed`. A lost or unrecognized reply can yield `unconfirmed`. Check the original session, dialogs and saved content. Never repeat a save or switch methods while the outcome is uncertain.
+Inspect `via` and `state` even after CLI exit zero. With `via: "studio-mcp"` and a direct receipt, `saved` means Studio reported a save and `nothing_new` means it found nothing to save. Inspect any `version`, `message` or `notesError`. Stop on `busy`, `needs_user_action`, `not_open` or `failed`. A lost or unrecognized reply can yield `unconfirmed`. Check the original session, dialogs and saved content. Never repeat a save or switch methods while the outcome is uncertain. A second save of the place is refused with `previous_save_unconfirmed` until `resolve_save` [settles it](#save-through-team-create).
 
 After a lost reply, a pending recorded script edit can trigger up to 18 seconds of read-only cloud checks within the remaining deadline. This requires a baseline and a stable, verified session. A **standalone save** can return `state: "saved"` with `version`, `proof: "cloud_version_after_script_edit"`, `receipt_confirmed: false` and `safe_to_close: false`. Only the timing is known. A newer cloud version followed the request and the edit. Its writer, notes, exact contents and instance edits remain unknown. A malformed or non-advancing receipt can leave the result `unconfirmed`.
 
-Keep the session open in either case. With read permission, inspect the version and [compare the selected script hashes](workflow.md#verify-a-saved-script). Check instance edits separately. Matching hashes establish the script contents at that version. They cannot confirm the receipt or lift the [close block](#close-after-verification).
+Keep the session open in either case. With read permission, inspect the version and [compare the selected script hashes](workflow.md#verify-a-saved-script). Check instance edits separately. Matching hashes of selected files establish their contents at that version. They cannot confirm the receipt or lift the [close block](#close-after-verification). `resolve_save` compares every script and can.
 
 An ambiguous window, unreadable state or failed save cannot trigger a fallback. If a verified session lacks `save_place`, Windows can check Team Create autosave. On macOS, `via: "file_menu"` uses **File > Save to Roblox** and watches for a newer cloud version for up to 90 seconds. That version can be an autosave, so MCP adds `receipt_confirmed: false` and `next`: compare its content before you report a save. An MCP call that waits longer than 50 seconds answers `running` with a `job_id` for action `wait`, and the save is not asked again. A missing StudioMCP launcher allows only a read-only check on Windows and requires user action on macOS.
 
@@ -176,7 +187,7 @@ On this route MCP adds `read_only: true` and `next` even for `saved`. Follow `ne
 
 Only the `saved` fallback result includes a top-level `version`. `save_status.latest_version` identifies the latest version observed, even when the edit remains unverified. A failed cloud read leaves the result unknown.
 
-With cloud read permission, recheck using `studioworkflow studio-saved --place lobby` or MCP `studio` with `{"action":"saved","place":"lobby"}`. These reads return `script_edits` and `latest_version` directly. `safe_to_close` compares timestamps and can be true with `none` or `unsettled`. [Compare script hashes by path](workflow.md#verify-a-saved-script) and inspect instance properties and manual edits in that exact version.
+Recheck using `studioworkflow studio-saved --place lobby` or MCP `studio` with `{"action":"saved","place":"lobby"}`. With a `package_api_key_file` the workspace reads through Open Cloud. Without one it reads with the Studio account signed in on this computer, and a failure names what is missing. When Roblox does not answer, the error gives the last version known here with its age. That is not a proof. These reads return `script_edits` and `latest_version` directly. `safe_to_close` compares timestamps and can be true with `none` or `unsettled`. [Compare script hashes by path](workflow.md#verify-a-saved-script) and inspect instance properties and manual edits in that exact version.
 
 ### Compare all scripts in one saved version
 
@@ -200,7 +211,7 @@ The local snapshot can include edits made after the save. A match says nothing a
 
 `studioworkflow studio-close --place lobby` requires separate authorization to save and to close. For an open window it requires StudioMCP, a fresh complete Studio plugin session in Edit, matching epoch and snapshot, and no outstanding sync work. Verify object changes independently before requesting closure.
 
-Check `places[alias].lifecycle.code` in [MCP health](mcp.md#health-and-recovery) first. With `lifecycle_invalid` or `lifecycle_unavailable`, the record cannot establish whether an operation is running or a receipt was lost. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. With a valid record, `unconfirmed_receipt: true` means a previous save still lacks a receipt. While Studio is open, both `close` and `close_place` are blocked even if a later read shows `script_edits: "saved"` or `safe_to_close: true`. Keep Studio open and preserve the lifecycle record. During managed close, verified absence can clear a pending StudioMCP block without confirming the save. It cannot clear the [Team Create block](#save-through-team-create).
+Check `places[alias].lifecycle.code` in [MCP health](mcp.md#health-and-recovery) first. With `lifecycle_invalid` or `lifecycle_unavailable`, the record cannot establish whether an operation is running or a receipt was lost. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. With a valid record, `unconfirmed_receipt: true` means a previous save still lacks a receipt. While Studio is open, both `close` and `close_place` are blocked even if a later read shows `script_edits: "saved"` or `safe_to_close: true`. Keep Studio open and preserve the lifecycle record. [`resolve_save`](#save-through-team-create) settles it on both routes. During managed close, verified absence can clear a pending StudioMCP block without confirming the save. It cannot clear the Team Create block.
 
 When no receipt is pending, managed close checks the cloud version.
 
@@ -208,7 +219,7 @@ When no receipt is pending, managed close checks the cloud version.
 - With `none`, closing requires a direct `save_place` response of `Saved` or `NotNeeded` even if `safe_to_close` is true. Without that tool, closing stops with `not_saved` on either platform. No menu or autosave wait follows.
 - With `pending`, closing asks Studio to save once if possible. Only when the verified session lacks `save_place` does it use the platform fallback. On Windows the default autosave wait here is up to 300 seconds. A pending or unsettled edit at expiry yields `not_saved`. Unconfirmed operations can block closure before any save attempt.
 
-If the save reply is lost **during close**, look for `state: "not_saved"`, `code: "save_unconfirmed"` and `save.state: "unconfirmed"`. A newer cloud version may appear as `save.observed_version`. With read permission, use that number as `version` to [compare script hashes](workflow.md#verify-a-saved-script). Verify instance edits separately. A match cannot clear the missing receipt. The window stays open. Never repeat the save, clear state or force a close.
+If the save reply is lost **during close**, look for `state: "not_saved"`, `code: "save_unconfirmed"` and `save.state: "unconfirmed"`. A newer cloud version may appear as `save.observed_version`. With read permission, use that number as `version` to [compare script hashes](workflow.md#verify-a-saved-script). Verify instance edits separately. A match of selected files cannot clear the missing receipt: `resolve_save` reads every script and can. The window stays open. Never repeat the save, clear state or force a close.
 
 After a confirmed `saved` or `nothing_new`, closing checks the cloud timing again. A stale version blocks closing even after a direct save. StudioWorkflow rechecks Play state, session, original window and process identity before requesting a graceful exit. It never forces a quit.
 

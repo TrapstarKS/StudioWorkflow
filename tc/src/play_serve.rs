@@ -41,35 +41,78 @@ fn settle_heap() {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct Counters {
+    size: u32,
+    faults: u32,
+    peak: usize,
+    resident: usize,
+    pools: [usize; 4],
+    committed: usize,
+    peak_committed: usize,
+}
+
+/// Zeros when the system does not say.
+#[cfg(windows)]
+fn counters() -> Counters {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, info: *mut Counters, len: u32) -> i32;
+    }
+    let mut info = Counters { size: size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: the handle of this process needs no closing, and `info` has the size it tells.
+    let told = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut info, info.size) };
+    if told == 0 { Counters::default() } else { info }
+}
+
+#[cfg(not(windows))]
+fn status_bytes(status: &str, name: &str) -> usize {
+    status.lines().find_map(|line| line.strip_prefix(name)?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())
+        .map_or(0, |kib| kib << 10)
+}
+
 /// 0 when the system does not say. The host measures by itself.
 fn resident() -> usize {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        #[derive(Default)]
-        struct Counters {
-            size: u32,
-            faults: u32,
-            peak: usize,
-            resident: usize,
-            others: [usize; 6],
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-            fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, info: *mut Counters, len: u32) -> i32;
-        }
-        let mut info = Counters { size: size_of::<Counters>() as u32, ..Default::default() };
-        // SAFETY: the handle of this process needs no closing, and `info` has the size it tells.
-        let told = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut info, info.size) };
-        if told == 0 { 0 } else { info.resident }
+        counters().resident
     }
     #[cfg(not(windows))]
     {
-        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-        status.lines().find_map(|line| line.strip_prefix("VmRSS:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())
-            .map_or(0, |kib| kib << 10)
+        status_bytes(&fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmRSS:")
     }
+}
+
+/// A Play that holds this much is told: a worker process ends at 3 GiB, see `play_pool.py`.
+pub(super) const NEAR_LIMIT_MB: usize = 2048;
+
+/// MB that this process holds now, and the most it held, by what its system limits: committed memory on Windows, the
+/// footprint on macOS, resident memory on Linux. Zeros when the system does not say.
+pub(super) fn held_mb() -> [usize; 2] {
+    #[cfg(windows)]
+    let [now, most] = {
+        let info = counters();
+        [info.committed, info.peak_committed]
+    };
+    #[cfg(target_os = "macos")]
+    let [now, most] = {
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: the flavor names the struct that the pointer leads to, and zeros are a valid one.
+        let info = unsafe {
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast());
+            info.assume_init()
+        };
+        [info.ri_phys_footprint as usize, info.ri_lifetime_max_phys_footprint as usize]
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let [now, most] = {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        [status_bytes(&status, "VmRSS:"), status_bytes(&status, "VmHWM:")]
+    };
+    [now >> 20, most >> 20]
 }
 
 /// The host measures this process a few seconds after a report that says `settling`, when the memory of its Play has

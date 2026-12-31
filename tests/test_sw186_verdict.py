@@ -89,6 +89,7 @@ class BriefAssets(unittest.TestCase):
     def test_verdict_retains_status_and_phase_times_without_repeat_lists(self):
         phases = {"load": 15, "engine": 23, "warmup": 0, "scenario": 200, "finish": 6}
         report = dict(refused(), worker_fallback="profile", time={"real": 0.244, "phases_ms": phases},
+                      local_scripts={"changed": 1, "skipped": ["A.luau is new, but its parent is missing"]},
                       asset_failures_truncated=True, problems={"errors": 14, "groups": [{"message": "broken"}]})
         answer = playtest.verdict(report)
         for key in ("ok", "steps_ok", "render_incomplete", "asset_auth", "assets_failed", "worker_fallback",
@@ -97,6 +98,7 @@ class BriefAssets(unittest.TestCase):
         self.assertEqual(answer["time"], {"phases_ms": phases})
         self.assertEqual(answer["error_count"], 14)
         self.assertEqual(answer["errors"][0]["message"], "broken")
+        self.assertEqual(answer["scripts_skipped"], ["A.luau is new, but its parent is missing"])
         self.assertFalse(answer.keys() & {"asset_report", "asset_access", "visual"})
         self.assertLess(len(json.dumps(answer)), 1000)
 

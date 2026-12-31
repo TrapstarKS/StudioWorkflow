@@ -118,14 +118,27 @@ class ObserverEditTests(ObserverCase):
 
     def test_a_session_that_ends_and_a_late_call_leave_the_rest_unsent(self):
         ended = sent("Workspace.B")
-        ended["delivery"]["status"] = "session_ended"
+        said = {"not_left": ["set Workspace.B.Size"], "first_error": {"target": "Workspace.B", "reason": "x"}}
+        ended["delivery"].update(status="session_ended", end_reason="timeout",
+                                 batches=[{"batch": 1, "queued": 2, "left": 1, **said}])
         self.answers["Workspace.B"] = ended
         answer = self.call("set_properties", edits=self.EDITS)
         self.assertEqual(statuses(answer), ["sent", "session_ended", "not_sent"])
+        self.assertEqual(answer["results"][1], {"status": "session_ended", "path": "Workspace.B",
+                                                "end_reason": "timeout", **said})
         self.asked.clear()
         with mock.patch.object(mcp_route, "BATCH_SECONDS", 0):
             answer = self.call("set_properties", edits=self.EDITS)
         self.assertEqual((statuses(answer), len(self.asked)), (["sent", "not_sent", "not_sent"], 1))
+
+    def test_an_edit_that_is_still_leaving_is_not_called_sent(self):
+        late = sent("Workspace.B")
+        late["delivery"]["batches"] = [{"batch": 1, "queued": 90, "left": 64}]
+        self.answers["Workspace.B"] = late
+        answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(statuses(answer), ["sent", "unconfirmed", "sent"])
+        self.assertEqual(answer["delivery"]["status"], "partial")
+        self.assertIn("observer.copy.outgoing", answer["note"])
 
     def test_a_cancelled_call_sends_nothing_more(self):
         with mock.patch.object(self.game, "live", side_effect=[

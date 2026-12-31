@@ -210,6 +210,9 @@ class CutAnswerTests(StateCase):
                         mock.patch.object(game, "bridge_alive", return_value=True):
                     result = self.wait(game, path="A.luau", timeout=30)
                     listed = self.wait(game, timeout=30)
+                for answer in (result, listed):
+                    self.assertIsNone(answer.pop("place_in_sync"))
+                    self.assertTrue(answer.pop("place_unknown"))
                 self.assertEqual(result, {"path": "A.luau", "state": "unverified", "note": mcp.UNDATED_NOTE})
                 self.assertEqual(listed, {"files": [], "all_synced": False, "note": mcp.UNDATED_NOTE})
         self.pauses.assert_not_called()

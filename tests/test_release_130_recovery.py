@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import __main__ as cli, mcp
+from studioworkflow import __main__ as cli, mcp, observer_save
 from studioworkflow.bridge import Workspace
 
 
@@ -88,7 +88,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(mcp.tool_studio(game, inspect)["script_edits"], "none")
         self.assertEqual(game.cli.call_args_list, [
             mock.call("studio-save", "--place", "demo"),
-            mock.call("studio-saved", "--place", "demo"),
+            mock.call("studio-saved", "--place", "demo", "--timeout", observer_save.LIST_SECONDS),
         ])
 
     def test_saved_content_example_pins_the_intended_version_and_local_source(self):

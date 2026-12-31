@@ -762,6 +762,7 @@ class Job:
         request = dict(asset_options(request))
         self.options = {}
         self.queue_status = {}
+        self.admitted = self.launched = None
         self.scenario_source = None
         if not seed_only:
             play_options.validate(request, resolved=True)
@@ -836,6 +837,7 @@ class Job:
                     from . import play_queue
                     stack.enter_context(play_queue.reserve(self))
                     self.raise_if_cancelled()
+                self.admitted = time.monotonic()
                 if self.request.get("local_scripts"):
                     from . import play_pool_scripts
                     self.script_snapshot = stack.enter_context(play_pool_scripts.snapshot(self))
@@ -854,6 +856,11 @@ class Job:
                 if isinstance(self.result, dict) and not self.seed_only:
                     if "queue_ms" in self.queue_status and ("queue_wait" in self.options or "task" in self.options):
                         self.result["queue_ms"] = self.queue_status["queue_ms"]
+                        if "reason" in self.queue_status:
+                            self.result["queue_reason"] = self.queue_status["reason"]
+                    # Export, download and script checks: time.phases_ms starts after them.
+                    if self.launched and (spent := round((self.launched - self.admitted) * 1000)) >= 1000:
+                        self.result["prepare_ms"] = spent
                     if not self.cancelled and (self.options.get("save_report") or self.options.get("baseline")):
                         from . import play_baseline, play_history
                         play_baseline.attach(self)
@@ -1345,6 +1352,11 @@ def _asset_report(request, result):
             count = report.get("assets_failed")
             counted = _integer(count, 1, 2**64 - 1)
             heading = f"{count} asset load failures. " if counted else ""
+            # One asset can be asked for again in every frame.
+            rows = report.get("asset_failures")
+            if (counted and not no_id and isinstance(rows, list) and 0 < len(rows) < count
+                    and report.get("asset_failures_truncated") is False):
+                heading = f"{len(rows)} assets failed to load in {count} tries. "
             if no_id and counted:
                 alone = no_id >= count
                 hint = (("None of them names an asset ID" if alone else f"At least {no_id} of them name no asset ID")
@@ -1446,6 +1458,11 @@ def compact_details(report, limit=1500):
     return result
 
 
+def near_memory_limit(report):
+    """A worker on Windows ends at 3072 MB. Below two thirds of that the number says nothing."""
+    return type(report.get("memory_mb")) is int and report["memory_mb"] >= 2048
+
+
 def verdict(report):
     """Compact only after publication, validation, redaction and performance accounting."""
     result = {"ok": report.get("ok") is True}
@@ -1454,9 +1471,16 @@ def verdict(report):
                 "place_cache_hit", "worker_retired", "worker_fallback", "perf_id", "log", "cancelled", "captures_removed"):
         if report.get(key) is not None:
             result[key] = report[key]
-    for key in ("queue_ms", "worker_peak_bytes", "elapsed_ms", "timeout_ms", "exit_code"):
+    for key in ("queue_ms", "prepare_ms", "worker_peak_bytes", "elapsed_ms", "timeout_ms", "exit_code"):
         if type(report.get(key)) in (int, float):
             result[key] = report[key]
+    if near_memory_limit(report) or "failure_kind" in report and "memory_mb" in report:
+        result["memory_mb"] = report["memory_mb"]
+    scripts = report.get("local_scripts")
+    if isinstance(scripts, dict) and isinstance(skipped := scripts.get("skipped"), list) and skipped:
+        result["scripts_skipped"] = [str(row)[:160] for row in skipped[:3]]
+        if len(skipped) > 3:
+            result["scripts_skipped"].append(f"+{len(skipped) - 3} more")
     # MCP adds hints after compaction. A Studio request must not receive guest advice.
     if report.get("asset_auth") == "studio":
         result["asset_auth"] = "studio"
@@ -1471,7 +1495,8 @@ def verdict(report):
     if isinstance(report.get("place_source"), dict) and "not_latest" in report["place_source"]:
         result["place_source"] = report["place_source"]
     result.update(compact_details(report))
-    for key in ("summary", "asset_summary", "error", "profile_note", "worker_mode", "report_id", "failure_kind",
+    for key in ("summary", "asset_summary", "error", "profile_note", "worker_mode", "report_id", "stop_reason", "queue_reason",
+                "failure_kind",
                 "os_diagnostic", "exit_code_hex"):
         if isinstance(report.get(key), str):
             result[key] = report[key][:240].partition("\n")[0]
@@ -1645,7 +1670,9 @@ def _play(request, job):
         if job is not None and "perf" in request:
             from . import performance
             stack.enter_context(performance.track_executable(job, command[0]))
-        invoked = time.monotonic() if recoverable else None
+        invoked = time.monotonic()
+        if job is not None:
+            job.launched = invoked
         try:
             result = _invoke(job, command, request, timeout, environment, comparing=comparing)
         except ValueError as error:
@@ -1660,11 +1687,16 @@ def _play(request, job):
             code = error.exit_code if isinstance(error, play_process.MissingReport) else None
             # A successful exit must return the complete comparison contract.
             if not recoverable or (comparing and code == 0):
+                note = play_recovery.memory_note(job, code)
+                if isinstance(error, subprocess.TimeoutExpired):
+                    raise play_process.HostDeadline(timeout, note) from error
+                if note:
+                    raise play_process.MissingReport(str(error) + note, code) from error
                 raise
             return play_recovery.recover(captures, request["steps"], plan, job, code, full=full, video=video,
                                          timed_out=isinstance(error, subprocess.TimeoutExpired),
                                          started=invoked, timeout=timeout)
-    for key in ("baseline_data", "report_id", "quality", "comparison_errors", "sheet", "queue_ms"):
+    for key in ("baseline_data", "report_id", "quality", "comparison_errors", "sheet", "queue_ms", "queue_reason", "prepare_ms"):
         result.pop(key, None)
     result.pop("worker_fallback", None)
     result.pop("worker_mode", None)
@@ -1685,8 +1717,8 @@ def _play(request, job):
     if history:
         from . import play_baseline
         job.baseline_data = play_baseline.summarize(result)
-    play_assets.collect(result, None if request.get("mode") == "check" else job,
-                        captures=captures if "capture_dir" in request else None)
+    failed = play_assets.collect(result, None if request.get("mode") == "check" else job,
+                                 captures=captures if "capture_dir" in request else None)
     # Edit renders the requested views directly, without executing Play steps.
     issue = enforce_play_status(result, request, edit=bool(plan) and _capture_mode(request) == "edit")
     if issue and history:
@@ -1714,7 +1746,11 @@ def _play(request, job):
             if not result["video"]["ok"]:
                 result["ok"] = False
         from . import play_quality
-        result["quality"] = play_quality.describe(result)
+        result["quality"] = play_quality.describe(result, failed)
+        groups = result["quality"]["assets"]
+        if (groups["background"] and not any(groups[key] for key in ("visible", "unknown", "truncated"))
+                and isinstance(result.get("asset_note"), str)):
+            result["asset_note"] += " No picture shows any of them."
         if options.get("sheet"):
             from . import play_sheet
             job.captures = captures
@@ -1725,7 +1761,7 @@ def _play(request, job):
         result["binary"] = str(binary)
         captures.publish(log, json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"), job)
         if not full:
-            fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
+            fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "stop_reason", "time", "steps", "steps_skipped",
                       "visual", "video", "place_cache_hit", "worker_retired", "worker_fallback",
                       "worker_mode", "worker_peak_bytes",
                       "assets_failed", "asset_counts",
@@ -1742,6 +1778,8 @@ def _play(request, job):
                 fields += ("perf", "device", "probe", "error", "errors", "errors_more",
                            "cancelled", "warnings", "warnings_more", "problems", "http_refused", "engine_gaps",
                            "profile", "profile_note", "runs")
+            if near_memory_limit(result):
+                fields += ("memory_mb",)
             details = compact_details(result)
             result = {key: result[key] for key in fields if key in result}
             result.update(details)

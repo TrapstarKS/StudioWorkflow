@@ -345,6 +345,39 @@ class WorkflowTest(unittest.TestCase):
         result = reconcile(base, base.replace("a\r", "A\r"), base.replace("h\r", "H\r"))
         self.assertEqual(result["content"], "A\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nH\r\n")
 
+    def test_line_endings_alone_are_no_edit_of_either_side(self):
+        base = "a\nb\nc\nd\ne\nf\ng\nh\n"
+        crlf, mine, theirs = base.replace("\n", "\r\n"), base.replace("a\n", "A\n"), base.replace("h\n", "H\n")
+        self.assertEqual(reconcile(base, crlf, theirs), {"action": "take_studio", "content": theirs})
+        self.assertEqual(reconcile(base, mine, crlf), {"action": "keep_local", "content": mine})
+        both = mine.replace("h\n", "H\n")
+        self.assertEqual(reconcile(base, mine.replace("\n", "\r\n"), theirs), {"action": "merge", "content": both})
+        self.assertEqual(reconcile(base, mine, theirs.replace("\n", "\r\n")),
+                         {"action": "merge", "content": both.replace("\n", "\r\n")})
+        self.assertEqual(reconcile(base, base.replace("a\n", "X\r\n"), mine)["action"], "conflict")
+
+    def test_a_folder_that_becomes_a_module_keeps_its_children(self):
+        child, module = "ReplicatedStorage/Shop/Items.luau", "ReplicatedStorage/Shop.luau"
+
+        def item(identity, source="return 1\n", path=child):
+            return {**self.record(source, path), "metadata": {"instance_id": identity}}
+        for local in (None, "return 'mine'\n"):
+            with self.subTest(local=local):
+                self.snapshot([item("under the folder")])
+                file = self.workspace.work_file("main", child)
+                if local:
+                    atomic_write(file, local)
+                self.post("/changes", scripts=[item("the module", "return {}\n", module), item("under the module")])
+                self.post("/heartbeat")
+                self.assertEqual(read_text(self.workspace.work_file("main", module)), "return {}\n")
+                self.assertEqual(read_text(file), local or "return 1\n")
+                if local:  # written for a script that is gone
+                    with self.assertRaisesRegex(ValueError, "identity"):
+                        self.workspace.queue_apply("main", child)
+                self.post("/changes", deleted=[module])
+                self.assertFalse(self.workspace.work_file("main", module).exists())
+                self.assertEqual(read_text(file), local or "return 1\n")
+
     def test_checkout_protects_file_even_before_first_keystroke(self):
         self.snapshot()
         self.workspace.checkout("main", self.path)

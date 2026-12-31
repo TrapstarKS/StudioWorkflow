@@ -2,6 +2,8 @@
 
 from contextlib import closing
 from dataclasses import dataclass, field
+import hashlib
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -13,6 +15,7 @@ from . import bridge
 
 PLUGIN = "studio-plugin"
 OBSERVER = "team-create-observer"
+ROUTES = {OBSERVER: "observer", PLUGIN: "studio"}
 # An OS lock is probed by taking it for an instant. Two threads of one process probing together would each read the
 # other's probe as an owner, so every probe holds this.
 PROBE = threading.RLock()
@@ -51,6 +54,14 @@ REASONS = {
     "observer_record_invalid": ("The observer's status file is missing, incomplete or of another place",
                                 "For an old stopped observer, preview studioworkflow recover-observer --place <place>. "
                                 "Show .studio-workflow/tc-<place>.json to the user. Do not delete it."),
+    "observer_record_damaged": ("The observer's status file is cut, empty or full of NUL bytes",
+                                "Preview studioworkflow recover-observer --place <place>: it names what --confirm would do "
+                                "or the proof that is missing. Do not delete the file."),
+    "observer_record_readable": ("The observer's record can be read, so there is nothing to recover",
+                                 "Call status, then connect once, when authorized."),
+    "observer_identity_unknown": ("Neither the index nor the log says which observer wrote the damaged record, and the "
+                                  "computer has not restarted since", LOOK + " A restart of the computer is a proof too."),
+    "studio_operation": ("Another open, save or close of this place has not ended", AGAIN),
     "session_mismatch": ("The index and the observer's record name different sessions", STAYS),
     "session_not_retired": ("The last session in the index was not closed, so it may still own Edit", STAYS),
     "observer_stopping": ("A disconnect was asked and the observer has not confirmed it", STAYS),
@@ -63,16 +74,16 @@ REASONS = {
     "studio_silent": ("The Studio plugin stopped calling in without saying goodbye",
                       AGAIN + " If auto_reconnect shows there, let it finish."),
     "studio_exit_unproven": ("The Studio plugin said goodbye, but nothing proves that its Studio process ended",
-                             "Wait for the plugin to call in again or for that Studio to close, then call status."),
+                             "Call connect once: it uses the plugin if that calls in again, or joins by itself after that "
+                             "Studio closes or leaves the place."),
     "studio_owns_edit": ("Studio has this place open", "Call status and keep using that session."),
     "studio_has_place": ("The observer left because Studio opened this place", "Wait for the Studio plugin, then call status."),
     "studio_may_have_place": ("An open Roblox Studio may have this place",
-                              "Leave that Studio alone and call connect again after it closes or opens another place."),
+                              "Leave that Studio alone and call connect again after it closes."),
     "studio_unverified": ("Cannot tell which place the open Roblox Studio has",
                           "Leave that Studio alone and call connect again after it shows its place or closes."),
     "receipt_unconfirmed": ("The last save of this place has no confirmed receipt",
-                            "Do not save or close again. studio action=resolve_save settles a save asked through "
-                            "Team Create, and action=saved with paths checks one asked through Studio."),
+                            "Do not save or close again. studio action=resolve_save reads the saved versions and settles it."),
     # The index.
     "inventory_incomplete": ("The place inventory is still being received", AGAIN),
     "plugin_transport_error": ("The Studio plugin reported a transport error after its last inventory", AGAIN),
@@ -84,6 +95,9 @@ REASONS = {
     "index_busy": ("The local index is busy", "Call status again in 3 s."),
     "state_unreadable": ("The workspace state cannot be read", "Check the .studio-workflow folder and its permissions."),
     # The request itself.
+    "outbound_paused": ("Outbound sync is paused", "Ask the user, then resume it with pause_sync paused=false."),
+    "editor_differs": ("The edit expects another editor or session than the one that has this place",
+                       "Read the target again, then use the edit_session that status shows."),
     "edit_owner_changed": ("The Edit owner of this place changed during the request", "Call status before asking again."),
     "workspace_changed": ("studio-workflow.json changed during the request", "Restart this connector, then call status."),
     "cancelled": ("The request was cancelled", "Call status before asking again."),
@@ -116,7 +130,16 @@ class View:
         ready = self.ready and bridge_ready
         return {"connection": self.source if ready else "none",
                 "edit_state": "recovering" if self.ready and not ready else self.state,
-                "instance_api": ready and self.source == OBSERVER and port is not None}
+                "instance_api": ready and self.source == OBSERVER and port is not None,
+                **({"edit_session": self.session} if ready and self.session else {})}
+
+    @property
+    def session(self):
+        """Names the route and the session of an editor that is ready, for an edit to expect. "" without one."""
+        if not self.ready or len(self.identity) < 2:
+            return ""
+        digest = hashlib.sha256(json.dumps(self.identity[:2]).encode()).hexdigest()[:12]
+        return f"{ROUTES[self.source]}-{digest}"
 
     def lacks(self, code=None):
         """{code, reason, next}. `code` says what else was wrong when the view itself would do."""
@@ -137,14 +160,114 @@ def refusal(view=None, kind=ValueError, *, code=None, note=""):
     return error
 
 
-def standing(ws, place, view, observer=None):
-    """Why this view has no Edit owner, as connect would say it now, or None when nothing is missing."""
-    if view.ready or view.vacant:
+def require_expected(view, route, expected, kind, note):
+    """Refuses an edit that names another route, or another session of it, than the one it would go to."""
+    if not expected or expected in (route, view.session):
+        return
+    found = view.session if view.session.startswith(route) else f"{route}, without a synced session"
+    reason, step = REASONS["editor_differs"]
+    error = kind(f"{reason} [editor_differs]. Expected {expected}, found {found}. {note} Next: {step}")
+    error.details = {"code": "editor_differs", "action": step}
+    raise error
+
+
+# None of it asks an editor, and mcp_lanes lets it run beside a connect.
+LOCAL = ("read, search, check_syntax, changes, place_diff, rbxl_query, play_test with file or source=saved, explorer "
+         "and get_instance (read source and age_seconds), and edits to Files/, which are sent once Edit is ready")
+
+
+def meanwhile(view):
+    """What works and what does not while a place has no Edit owner that can write."""
+    if view.vacant or view.state == "offline" or view.ready and view.source == PLUGIN:
+        return {"works": LOCAL + ". An instance edit goes to an open Studio that shows this place",
+                "blocked": "sending Files/, apply"}
+    return {"works": LOCAL, "blocked": "sending Files/, apply, instance edits, live_luau, save"}
+
+
+_WORDS = {"matched": ("place", "universe", "nothing", "unknown"), "from": ("own_log", "launch", "possible_log"),
+          "showing": ("place", "another_place", "no_place"), "by": ("plugin", "processes", "timeout"),
+          "state": ("ready", "refreshing", "play", "restart_required", "offline")}
+_NUMBERS = ("pid", "age_seconds", "heartbeat_age_seconds")
+_SOURCES = {"own_log": "its own log", "launch": "how it was started", "possible_log": "a log that may be its own"}
+
+
+def _told(row):
+    if not isinstance(row, dict):
+        return {}
+    return {**{key: row[key] for key in _WORDS if isinstance(row.get(key), str) and row[key] in _WORDS[key]},
+            **{key: row[key] for key in _NUMBERS if type(row.get(key)) in (int, float) and 0 <= row[key] < 1e10},
+            **({"version": row["version"]} if re.fullmatch("[0-9.]{1,20}", str(row.get("version"))) else {})}
+
+
+def waiting(observer):
+    """Whether the observer stays outside until an open Studio leaves the place or can be told apart."""
+    return (observer or {}).get("join_stage") == "waiting_studio" and observer.get("state") in JOINING
+
+
+def join_check(observer):
+    """Why the last join did not start or still waits, from the look at the open Studios in the observer's record:
+    {code, reason, next, studio_check}. None when the record does not tell, as an older observer's never does."""
+    seen = (observer or {}).get("studio_check")
+    if (not isinstance(seen, dict) or seen.get("verdict") not in ("open", "unknown")
+            or type(seen.get("at")) not in (int, float)):
         return None
+    has_place = seen["verdict"] == "open"
+    studios = [_told(row) for row in seen["studios"]] if isinstance(seen.get("studios"), list) else []
+    studios.sort(key=lambda row: row.get("matched") not in (("place", "universe") if has_place else ("unknown",)))
+    plugin, by = _told(seen.get("plugin")), _told(seen).get("by")
+    row = studios[0] if studios else {}
+    pid, age, showing = row.get("pid"), row.get("age_seconds"), row.get("showing")
+    name = f"Studio PID {pid}" if pid else "An open Studio"
+    what = "this place" if row.get("matched") != "universe" else "another place of this experience"
+    if by == "plugin":
+        pid = plugin.get("pid")
+        code, why = "studio_owns_edit", (f"The Studio plugin of this place called in {plugin.get('heartbeat_age_seconds', '?')} s "
+                                         "before the check")
+        step = "Call status: work in that Studio if it still has the place, or call connect once after it left."
+    elif has_place:
+        code, source = "studio_may_have_place", _SOURCES.get(row.get("from"), "the open Studios")
+        step = "Ask the user to close that Studio, then call connect once."
+        if showing in ("no_place", "another_place") and row.get("matched") == "place":
+            why = f"{name} had this place ({source}) and nothing proves that its session ended"
+        else:
+            why = f"{name} {'may have' if row.get('from') == 'possible_log' else 'has'} {what} ({source})"
+    elif by == "timeout":
+        code, why, step = "studio_unverified", "The open Studios could not be read in time", "Call connect once more."
+    elif not pid:
+        code, why = "studio_unverified", "The open Studios could not be listed, or one opened or closed during the check"
+        step = "Call connect once more."
+    elif showing == "no_place" and age is not None and age < 60:
+        code, why = "studio_unverified", f"{name} started {age:g} s before the check and can still be opening a place"
+        step = "Call connect once more in a minute."
+    else:
+        code, why = "studio_unverified", f"Nothing tells which place {name} has"
+        step = "Ask the user to open another place in it or to close it, then call connect once."
+    if pid and bridge._observer_pid_absent(pid):
+        step = "That Studio has closed since. Call connect once, when authorized."
+    if waiting(observer):
+        step = ("Nothing to do: it joins by itself once that Studio closes or shows another place, and Studio becomes the "
+                "editor if its plugin connects. Local files, search, syntax and play_test on a saved copy work meanwhile.")
+    check = {"by": by, "seconds_ago": round(max(0, time.time() - seen["at"])), "plugin": plugin, "studios": studios[:8]}
+    return {"code": code, "reason": why, "next": step, "studio_check": {k: v for k, v in check.items() if v not in (None, {}, [])}}
+
+
+def standing(ws, place, view, observer=None, *, paused=False):
+    """Why this view has no Edit owner, as connect would say it now, or None when nothing is missing."""
+    if view.ready:
+        return {**view.lacks("outbound_paused"), **meanwhile(view)} if paused else None
+    seen = join_check(observer)
+    if seen and len(view.identity) > 3 and (view.identity[3] or 0) > observer["studio_check"]["at"]:
+        seen = None  # a session came after that look
+    if view.vacant:
+        return seen and {**seen, **meanwhile(view)}
     joining = read(ws, place, observer=observer, for_connect=True)
     if joining.vacant:
-        return View(view.state, why="observer_exited").lacks()
-    return (view if joining.ready else joining).lacks()
+        lacks = seen or View(view.state, why="observer_exited").lacks()
+    else:
+        lacks = (view if joining.ready else joining).lacks()
+        if seen and lacks["code"] == "observer_joining":  # it waits for an answer about the open Studios
+            lacks = {**seen, "code": "observer_joining", "next": seen["next"] if waiting(observer) else lacks["next"]}
+    return {**lacks, **meanwhile(view)}
 
 
 def generation(row):
@@ -176,12 +299,19 @@ def _session(ws, place, db, retry=False):
         return _session(ws, place, index, retry)
 
 
+def _record_lacks(ws, place):
+    return "observer_record_damaged" if bridge.observer_record_damaged(ws.state / f"tc-{place}.json") else "observer_record_invalid"
+
+
 def _record(ws, place):
     """The observer's own record, or None when it is not one of this place."""
     try:
-        return bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+        found = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
     except (FileNotFoundError, ValueError) as error:
-        raise ValueError("observer_record_invalid") from error
+        raise ValueError(_record_lacks(ws, place)) from error
+    if found is None and _record_lacks(ws, place) == "observer_record_damaged":  # an empty file is no error there
+        raise ValueError("observer_record_damaged")
+    return found
 
 
 def _stopping(ws, place):
@@ -193,15 +323,16 @@ def _stopping(ws, place):
 # The three checks below answer with the proof that is missing, a key of REASONS, or with "" once all of it is there.
 
 def _doubt_unsettled(ws, place, observer, row):
-    """After exit code 5, an open Studio that could not be identified."""
-    from .bridge_recovery import UNIDENTIFIED, _terminal
+    """After exit code 4 or 5, an open Studio that had the place or could not be identified. The next observer looks at
+    the open Studios again before it joins, so what must be settled here is only the session before it."""
+    from .bridge_recovery import HANDOFFS, UNIDENTIFIED, _terminal
     from .mcp import valid_process_record
 
     item = _record(ws, place)
     if not item or item[2] != observer or not valid_process_record(observer):
         return "observer_record_invalid"
     try:
-        _terminal(observer, (UNIDENTIFIED,))
+        _terminal(observer, (HANDOFFS[0], UNIDENTIFIED))
     except ValueError:
         return "observer_exit_unproven"
     if observer.get("mode") not in ("edit", "read-only"):
@@ -210,7 +341,7 @@ def _doubt_unsettled(ws, place, observer, row):
         return "observer_lock_missing"
     if lacks := _stopping(ws, place):
         return lacks
-    if not bridge._observer_pid_absent(observer["pid"]):
+    if not bridge._observer_gone(observer):
         return "observer_process_running"
     never_joined = observer["session"].endswith("-s0") and observer["epoch"] == 0
     if row is None:
@@ -300,24 +431,29 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
     if not isinstance(getattr(ws, "state", None), Path):
         return View("unverified", why="state_unreadable")
     try:
-        retry = for_connect and observer is not None and observer.get("exit_code") == 5
+        retry = for_connect and observer is not None and observer.get("exit_code") in (4, 5)
         row = _session(ws, place, db, retry)
         with PROBE:
             held = _held(ws.state / f"tc-{place}.observer.lock")
         if retry and not held and (row is None or not row["heartbeat"]):
-            if lacks := _doubt_unsettled(ws, place, observer, row):
-                return View("unverified", why=lacks)
-            if row is not None:
+            lacks = _doubt_unsettled(ws, place, observer, row)
+            if not lacks:
+                if row is None:
+                    return View("idle")
                 source = OBSERVER if row["session"].startswith("tc") else PLUGIN
                 identity = (row["session"], row["epoch"], row["snapshot_id"], row["last_snapshot"],
                             generation(row), row["client_pid"], row["client_started"])
                 return View("stopped", source, identity)
+            # A Studio session that came after that observer needs its own proof, below.
+            if (lacks != "session_mismatch" or row is None or row["session"].startswith("tc")
+                    or not (row["last_snapshot"] or 0) > observer["started"]):
+                return View("unverified", why=lacks)
         if row is None:
             if held or observer and observer.get("state") in ("handed-over-to-studio", "studio-open", "unknown"):
                 state = (observer or {}).get("state")
                 return View("recovering", why=(
                     "observer_joining" if state in JOINING else "observer_lock_held" if held
-                    else "observer_record_invalid" if state == "unknown" else "studio_has_place"))
+                    else _record_lacks(ws, place) if state == "unknown" else "studio_has_place"))
             if observer is None and (ws.state / f"tc-{place}.json").exists():
                 record = _record(ws, place)
                 if not record or record[2]["state"] not in _TERMINAL:
@@ -338,7 +474,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
 
         if not team and observer and observer.get("state") not in (*_TERMINAL, "not-started"):
             state = observer.get("state")
-            return unready("recovering", "observer_record_invalid" if state == "unknown" else "observer_joining"
+            return unready("recovering", _record_lacks(ws, place) if state == "unknown" else "observer_joining"
                            if state in JOINING else "observer_running")
         if not team and not held and bridge.closed_after(ws.state, place, at or heartbeat):
             if bridge.closed_after(ws.state, place, max(heartbeat or 0, at or 0)):
@@ -346,7 +482,10 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
             return unready("refreshing", "inventory_incomplete")
         if row["unloaded"]:
             lacks = "observer_lock_held" if held else _studio_unproven(ws, place, row, _TERMINAL)
-            return unready("recovering", lacks) if lacks else View("closed", source, token)
+            if not lacks:
+                return View("closed", source, token)
+            pid = row["client_pid"] if lacks == "studio_exit_unproven" else None
+            return View("recovering", source, token, why=lacks, detail=f"PID {pid}" if pid else "")
         if team or held or (ws.state / f"tc-{place}.json").exists():
             item = _record(ws, place)
             if not item:

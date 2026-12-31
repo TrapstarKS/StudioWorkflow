@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching Python host and native Play from this revision. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). The [1.8.6 release notes](release-1.8.6.md) cover that release only. Check the loaded host and executable versions if an option is missing, especially before relying on `create_folders`.
+Use a matching Python host and native Play from this revision. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). The [1.8.7 release notes](release-1.8.7.md) cover that release only. Check the loaded host and executable versions if an option is missing, especially before relying on `create_folders`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -164,7 +164,8 @@ Within one authorized run the broker can share a successful grant for matching c
 | `asset_scope` | `limited: true` means that the Play reached `asset_limit` and took `asset_paths` and UI first. `seed_assets` refuses such a scope instead. `runtime`, when present, counts IDs set by scripts, inside the same limit. Compare `asked` with `static`. `batch` prepares the seed selection and `on_demand` covers requests during Play. `outside` counts IDs outside the saved scope. Read `time_limit` and `byte_limit` separately from `network`. `complete` covers only the IDs asked for. |
 | `player` | Inspect the simulated identity separately. With a fresh guest expect `Player1` and ID `-1`. |
 | HTTP 401, 403, 404 or 429 during preparation | Check [individual failures and session verification](recording.md#investigate-missing-content) separately. A single 401 cannot establish that a session expired. Report the specific failure without exposing private details. |
-| `assets_failed`, `asset_note` or incomplete capture counters | Check loading, format support and timing. Missing content alone cannot prove denial. A successful simulation does not establish visual fidelity or live permissions. |
+| `assets_failed` and `asset_failure_count` | Failed tries, and the different assets behind them. A script that asks for one refused image in every frame raises only the first number. [`quality.assets`](#review-frames-side-by-side) tells which failures a picture shows. |
+| `asset_note` or incomplete capture counters | Check loading, format support and timing. Missing content alone cannot prove denial. A successful simulation does not establish visual fidelity or live permissions. |
 
 For restricted content, prefer explicit Studio asset access when authorized. The loader accepts supported multi-segment Roblox CDN paths. Keep signed addresses private and out of logs. Treat `http_429` as a signal to pause. For targeted retries see [failed IDs and negative cache entries](recording.md#retry-a-subset).
 
@@ -303,7 +304,9 @@ One sheet accepts 1–100 static PNGs, up to 4096 pixels per side, 20 MiB each a
 
 Read `quality.status` alongside the execution verdict. `issues` flags gaps such as substituted fonts or pending assets. `unknown` signals limited evidence and `not_captured` indicates a missing capture. Even `no_issues_reported` needs visual review. Check `quality.frames` and the `visible`, `background` and `unknown` samples under `quality.assets`. Look for `frames_omitted` or `assets.truncated` before drawing conclusions.
 
-If a capture ends without a complete report, a recovered result has `ok: false` and `partial: true`. Check `failure_kind`, `last_step`, `journal.steps_recovered` and any `exit_code` or `os_diagnostic`. Recovery keeps only the initial sequence of complete step records and never replays actions. Remaining PNGs alone cannot confirm a successful step.
+A failed asset has one row in `quality.assets`, however many times it was asked for. `visible` rows name the asset, its `reason`, its `tries` and the `steps` whose pictures lack it (at most eight). Failures that no picture shows are counted by reason, with `assets` and `tries`, without IDs. They are in `background` when every picture could list all it lacks, and in `unknown` when one could not or none was taken.
+
+If a capture ends without a complete report, a recovered result has `ok: false` and `partial: true`. Check `failure_kind`, `stop_reason`, `memory_mb`, `last_step`, `journal.steps_recovered` and any `exit_code` or `os_diagnostic`. Recovery keeps only the initial sequence of complete step records and never replays actions. Remaining PNGs alone cannot confirm a successful step.
 
 ### 3D previews
 
@@ -343,6 +346,8 @@ Use one stable crop. First record `{"file":"sample.rbxl","mode":"play","steps":[
 - Missing required work, a `time cap` stop with steps or `log_incomplete` on any device fails the run and blocks a new `perf_id`. Keep the partial measurements. Check the host and binary versions, allow time for the actions to finish or reduce noisy output, then repeat the affected scenario. A run without steps can finish normally at its requested duration.
 - A click that lands is a pass even when the button did nothing. Assert the result: `expect` on the step, `until` for the outcome of the run, `watch` for the values along the way.
 - Read `errors` and `warnings` in the short scripted report or `problems` in plain and full reports. Game errors can coexist with `ok: true` in ordinary Play. [Check mode](#check-a-local-file) fails on reported script errors. Inspect `stopped`, `steps_skipped`, optional failures, `kicked` and any `probe` result. For plain runs compare `played_seconds` with the request.
+- `stop_reason` says what ended a run before its steps or seconds were done, also when `stopped` names the step it ended in: `game_time` (the cap in `seconds`), `real_time` (`real_seconds` or the host's own deadline), `memory`, `engine_stopped`, `lost_output`, `process_died` or `unknown`. `memory` needs evidence: the process ended within a sixteenth of its limit, or Windows refused it more. Without that evidence the reason stays `process_died`, with the exit code.
+- Four verdicts stay apart: `steps_ok` (the actions), `render_incomplete` (the pictures), `errors` (the console) and `engine_gaps` (what the engine lacks). Asset failures alone do not change `steps_ok`.
 - Report applicable `not_covered` items, `engine_gaps` and missing evidence. Preserve the reproduction for checks that need Studio. Use a separate disposable place for authorized parity tests.
 
 ### Strict API diagnostics
@@ -559,14 +564,16 @@ The short report has:
 - `ok`, the scenario's verdict, and a one-line `summary`.
 - Each step with `ok` and, when it failed, `why` and `similar`: the names that come close (the visible buttons, the remotes, the bound actions).
 - `visual.captures[].path`, the pictures.
-- What `watch` saw, and why the run `stopped`.
+- What `watch` saw, and why the run `stopped`, with `stop_reason` when it ended early.
 - `time`: `played` game seconds, `real` seconds and `speed_achieved`, the game seconds per real second the run really reached, loading included.
+- `queue_ms` and `queue_reason` when it waited for a [Play slot](play-control.md#diagnose-a-delayed-launch), and `prepare_ms` when the export, the download and the script check before the game took one second or more.
+- `memory_mb`, the most memory the process held, from 2,048 MB up. `report: "full"` always has it. Near that size `visual.memory_mb` lists the memory before and after each picture. A reused process on Windows ends at 3,072 MB. `worker: "dedicated"` has no such limit.
 - The most frequent `errors` and `warnings` of the game, grouped, with script and line.
 - The `engine_gaps` the game touched and `not_covered`.
 
 Assets that did not load and web calls refused because HTTP is off are counted in `assets_failed` and `http_off` separately. `report: "full"` adds bounded output, problem groups, gaps and run details.
 
-- **Display limits.** `output_dropped`, `problems.more`, `errors_more` and `warnings_more` alone do not fail Play. For a compact visual reply inspect the full report at `log`.
+- **Display limits.** `output_dropped`, `problems.more`, `errors_more` and `warnings_more` alone do not fail Play. `problems.note` says how many different messages were left out and which `limit` lists more. For a compact visual reply inspect the full report at `log`.
 - **Lost evidence.** Look for `log_incomplete` directly on a single run or inside each `runs[]` entry. Inspect `sequence_gap`, `signals_lost`, `kicks_incomplete` and `ungrouped`. Counts cover observed lines only. The marker survives a compact capture reply and disqualifies the run as a reference. Reduce noisy output or shorten the scenario before retrying.
 
 **What MCP leaves out.** A default report over 1,200 characters is shortened, and `omitted` names each shortened or removed field (a zero `asset_retry_count` or `steps_skipped` just goes):
@@ -608,3 +615,17 @@ Short MCP reports can fold repeated `not_covered` topics within the same workspa
 - The layout audit uses the engine's own layout and text measuring, not Roblox's renderer: confirm what it flags in Studio's device emulator. A console's gamepad buttons and GUI selection are not emulated, and clicks use the pointer.
 - In ordinary Play extra players share the first player's camera, screen and device.
 - `engine_gaps` reports known gaps encountered. An empty list cannot establish Roblox parity.
+- A file has no place ID, so `game.PlaceId` is 0. Without `device` the screen is 1280x720. Heartbeat is exactly 60 Hz, and `Stats` has no CPU or GPU times. `not_covered` names these values for each run. They say nothing about hardware, teleports or the real place.
+
+### Differences seen in real projects
+
+These were reported from games on earlier versions, and not each was reproduced on this one. The engine decides them, so a step cannot correct them. When a scenario depends on one, compare it with Studio before changing the game.
+
+| Area | What can differ here |
+| --- | --- |
+| Two inputs in one frame | `os.clock()` and `time()` do not advance inside a frame. A reactive library that orders changes by the clock can keep the first value. Put the second input in its own step, or wait one frame. |
+| Avatar | R6 or other avatar rules of the place can be ignored, a character can return with `CharacterAutoLoads` off, and a second jump in the air can get no impulse. |
+| Animation and sound | `mode: "check"` moves no limbs. An animation or a sound can arrive after the step that needs it. Playing a sound again while it plays can count fewer events. |
+| Mirrored and cropped images | A negative size, or an offset in a sheet that is not 1,024 px wide, can show the wrong part. `ResampleMode.Pixelated` can look blurred. |
+| Thumbnails and clothing | `rbxthumb://` in a Decal or Texture can be missing. R6 clothing can be cropped differently. WrapLayer (layered clothing and hair) can be missing. |
+| Meshes and interface | Corners can be ignored, parts can look stretched, and a HUD layer can appear twice. Warnings of a few pixels in the layout audit can come from a 3D frame or a glow. |

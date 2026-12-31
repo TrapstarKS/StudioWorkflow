@@ -332,9 +332,19 @@ class SaveTest(WorkspaceCase):
         return self.reply
 
     def save(self):
+        if not lifecycle.owned(self.ws, "a"):  # each case without the block of the one before
+            (self.state / "studio-a.state.json").unlink(missing_ok=True)
         result = studio.save_place(self.ws, "a")
         self.assertEqual(self.saves, 1)
         return result
+
+    def test_a_lost_answer_blocks_the_next_save_until_it_is_settled(self):
+        self.status.return_value = self.before
+        self.assertEqual(self.save()["state"], "unconfirmed")
+        again = studio.save_place(self.ws, "a")
+        self.assertEqual((again["state"], again["code"], again["via"]), ("blocked", "previous_save_unconfirmed", "studio-mcp"))
+        self.assertIn("resolve_save", again["action"])
+        self.assertEqual(self.saves, 1)
 
     def test_new_version_after_the_edit_confirms_only_the_timing_in_one_call(self):
         self.status.side_effect = [self.before, self.before, self.after, self.after]

@@ -81,7 +81,7 @@ When several agents work on one place, give each its own files and what is alrea
 | `release --place lobby --path PATH` | Release a hold without sending. Local changes are reconciled/preserved. |
 | `resume --place lobby --path PATH` | Clear an investigated autosync block; normal identity/base checks still apply. |
 | `pause-outbound [--place lobby] [--reason TEXT]` | Block outbound delivery; inbound observations continue. |
-| `unpause-outbound [--place lobby]` | Remove the outbound pause. |
+| `unpause-outbound [--place lobby] [--send]` | Remove the outbound pause. [Files saved meanwhile](#prepare-files-during-a-pause) leave only with `--send`. |
 | `history --place lobby --path PATH` | List archived observed/edited versions for a script. |
 | `export-version HASH --output /new/file.luau` | Export an archived version to a new file; refuses overwrite. |
 | `checkpoint --place lobby` | Save the current observed inventory to a private local Git checkpoint. |
@@ -268,7 +268,15 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 | `modified` | Check the local change, base and any Studio change before delivery. |
 | `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
 
-`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. One that another program holds open waits for the next inventory and stays `unbased` until then. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. A file that has a base is sent exactly as saved, with its line endings.
+`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. One that another program holds open waits for the next inventory and stays `unbased` until then. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. For a file that has a base, line endings alone are no edit: nothing is sent, neither side is rewritten, and the next edit of the code is sent exactly as saved, with its line endings. An explicit `apply` still sends the text of the file.
+
+### Prepare files during a pause
+
+`pause-outbound` (MCP `pause_sync` with `paused: true`) keeps every saved file of a place here, also while the place is offline and after a new session. Preparing files, `changes`, `verify_sync`, `check_syntax`, `search` and reads go on. `changes` and `verify_sync` answer `outbound_paused: true` and compare the files with the place as it is observed now, when `inventory.state` is `current`. `search` says in `search_tree` which copy it read: `Files`, or `Source`, the last text seen in the place, with `observed`. `read` reads `Files`.
+
+Ending the pause sends the saved files, so it is a release. While there are any, `unpause-outbound` and `pause_sync` with `paused: false` name them and leave the pause as it is. With `--send` (MCP `confirm: true`) they leave. [Hold](#resolve-a-conflict) a file first to keep it here: a hold outlives the pause. With `auto_sync` off nothing leaves by itself, and the pause ends at once.
+
+The files leave one by one, each with its own check against the place. A set that must go in or stay out together belongs in one [`change`](#change-scripts), up to 16 files: when another editor touches one of them before the files are written, the refusal names it and no file is changed. If the process dies between two files, all of them stay on hold and nothing is sent. `changes` lists the ones already written: `apply` sends one, and `hold` with `action: "rebase"`, `keep: "studio"` and then `action: "release"` takes the text of the place back.
 
 ### Deliver linked edits
 
@@ -284,7 +292,7 @@ The scan recognizes simple paths and some local names. Dynamic references, entir
 
 Use the receipt's version when known. If it exceeds the reader's limit of 2^53 − 1, retain the exact number and report content as unverified. Never round it or substitute the latest version. If the version is unknown, an authorized `studio-saved --place demo` can identify a candidate. Compare that exact version with the intended bytes. A match proves only the selected scripts in that version. It cannot identify the writer, supply a missing receipt or establish an earlier version's contents. Reuse completed comparisons for the same place, version, paths and hashes. Avoid repeated downloads while the version stays unchanged.
 
-The following CLI example assumes [read access](setup.md#open-cloud-key) to version 42, a configured `demo` alias and a matching `rbx_query`. Replace the version, alias and path with the ones you verified.
+The following CLI example assumes [read access](setup.md#open-cloud-key) to version 42 and a configured `demo` alias. With an Open Cloud key it also takes a matching `rbx_query`. Without a key, the Studio account signed in on this computer reads the version and answers the hash of each script. `targets` always need the key. Replace the version, alias and path with the ones you verified.
 
 ```sh
 studioworkflow --root "WORKSPACE" studio-saved --place demo --version 42 --path ReplicatedStorage/Inventory.luau
@@ -300,7 +308,7 @@ Both read a separate copy of that Open Cloud version and compare complete UTF-8 
 
 The saved file can be up to 512 MiB. The reader allows up to 4,000,000 characters per script and shares a budget of 1,024 queries and 120 seconds across the inspection. For a large selection, compare smaller batches against the same version and keep the expected bytes unchanged.
 
-Require `ok: true`, the intended `version` and `contained: true` for every requested entry in `scripts`. Check `expected_sha` and `saved_sha`. A `false` result means different bytes. A `null` result means unverified. Inspect `reason`. If the reader times out or loses its reply, pending paths can stay null while earlier comparisons remain available. Missing or ambiguous paths, unsupported pages, exceeded limits and failures before a report also leave affected content unverified. Resolve the cause and repeat a read against the **same version**. Never send a write as a diagnostic.
+Require `ok: true`, the intended `version` and `contained: true` for every requested entry in `scripts`. With `newer_version`, a later save is known that this read did not compare. Check `expected_sha` and `saved_sha`. A `false` result means different bytes. A `null` result means unverified. Inspect `reason`. If the reader times out or loses its reply, pending paths can stay null while earlier comparisons remain available. Missing or ambiguous paths, unsupported pages, exceeded limits and failures before a report also leave affected content unverified. Resolve the cause and repeat a read against the **same version**. Never send a write as a diagnostic.
 
 Script hashes cover only the selected bodies. For saved Play, compare `place_source.version` and omit overlays. A cached filename, clipped property, successful Play or autosave timestamp cannot establish persistence.
 
@@ -338,7 +346,7 @@ The 1.6.0 Studio plugin and Team Create observer can identify a duplicate outsid
 
 The observer process and the sync inventory have separate health checks. An observer can still be `live` while the bridge reports `offline`. A prior `studio-open` record can also outlive the window. Neither state proves that a write reached Studio.
 
-Inspect optional `last_error` and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason: the next `status` or `connect` then records `exit_reason` `unrecorded`, once nobody holds the observer lock and that exact process is gone, also while the bridge is stopped. One explicit `connect` starts the bridge and joins again. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations without replaying uncertain writes.
+Inspect optional `last_error`, `last_end` ([why the session ended](mcp.md#session-ends-and-a-settled-copy)) and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason: the next `status` or `connect` then records `exit_reason` `unrecorded`, once nobody holds the observer lock and that exact process is gone, also while the bridge is stopped. One explicit `connect` starts the bridge and joins again. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations without replaying uncertain writes.
 
 Read `reason` alongside `heartbeat_age_seconds`. The bridge distinguishes no session, disconnection and an expired heartbeat. For expiry it can identify the Studio plugin or Team Create observer, last mode and age. If the observer is calling in but the index is busy, let the current write finish. Once contact resumes, `refreshing` still means the bridge needs a fresh inventory. Keep independent file-based recordings separate from recovery.
 

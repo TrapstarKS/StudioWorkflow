@@ -45,6 +45,16 @@ class PlanTests(unittest.TestCase):
                 self.assertFalse(self.order(plan(name, place="beta/main"), write))
         self.assertTrue(self.order(plan("pause_sync", place="alpha"), write), "without a place it covers them all")
 
+    def test_a_connect_holds_back_no_test_of_a_saved_copy(self):
+        connect, saved = plan("connect", place="alpha/main"), plan("play_test", place="alpha/main", source="saved")
+        self.assertFalse(self.order(saved, connect))
+        self.assertFalse(self.order(plan("seed_assets", place="alpha/main", source="saved"), connect))
+        self.assertTrue(self.order(plan("play_test", place="alpha/main"), connect), "a live one needs the editor")
+        self.assertTrue(self.order(plan("play_test", place="alpha/main", source="saved", local_scripts=True), connect))
+        self.assertTrue(self.order(connect, connect), "the second one answers from the first")
+        for name in ("studio", "finish", "change"):
+            self.assertTrue(self.order(saved, plan(name, place="alpha/main", save=True)), "it can make a new version")
+
     def test_one_window_queue_per_game(self):
         read = plan("studio_call", place="alpha/main", tool="get_studio_state")
         edit = plan("studio_call", place="alpha/main", tool="execute_luau")

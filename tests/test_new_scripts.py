@@ -210,6 +210,8 @@ class Creation(NewScriptCase):
         kinds = {request["name"]: (request["class"], request.get("properties")) for request in self.place.creates}
         self.assertEqual(kinds, {"Main": ("Script", {"RunContext": "Server"}), "Game": ("Folder", None),
                                  "Shop": ("ModuleScript", None), "Items": ("ModuleScript", None)})
+        self.assertEqual(self.ws.verify("main")["inventory"]["state"], "updating", "this editor may have more to send")
+        self.post("/heartbeat")
         self.assertIs(self.ws.verify("main")["in_sync"], True)
         self.assertIn("studio action=saved", answer["note"])
         self.assertEqual([event["kind"] for event in self.ws.history("main", SHOP)["events"]], ["added", "create_sent"])
@@ -241,6 +243,7 @@ class Creation(NewScriptCase):
         self.apply(self.save(MAIN, text))
         self.assertEqual(self.place.creates[0]["source"], text)
         self.assertEqual(self.base(MAIN), text)
+        self.post("/heartbeat")
         checked = self.ws.verify("main")
         self.assertEqual((checked["in_sync"], checked["differing"]), (True, []))
 
@@ -330,6 +333,11 @@ class Refusals(NewScriptCase):
         for path in both:
             self.assertIn(", ".join(both), self.reason(answer, path))
         self.assertEqual(self.place.made(), ["ReplicatedStorage.B"])
+
+    def test_a_script_that_is_there_with_other_line_endings_has_the_same_source(self):
+        self.apply(self.save(MAIN, "print(1)\n"))
+        self.save(MAIN, "print(1)\r\n")
+        self.assertEqual(self.apply(MAIN)["files"], [{"path": MAIN, "state": "already_exists", "same_source": True}])
 
     def test_a_sibling_with_the_name_is_never_doubled(self):
         self.place.add(["ReplicatedStorage"], Node("Shop", "Folder"))

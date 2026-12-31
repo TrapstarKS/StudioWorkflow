@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache, wraps
 import gzip
@@ -166,7 +166,7 @@ def _problem(error, phase):
         retryable = True
     elif isinstance(error, _ReceiptUnconfirmed):
         code, message = "save_unconfirmed", str(error)
-        action = "Inspect Studio and studio action=saved with paths. Do not resend the save or close automatically."
+        action = "studio action=resolve_save reads the saved versions and settles it. Do not resend the save or close."
     elif isinstance(error, _NeedsAccessibility):
         code, message = "accessibility_required", str(error)
         action = "Allow it in System Settings, or wait for the plugin to connect, then retry."
@@ -183,7 +183,8 @@ def _problem(error, phase):
     else:
         code, message = "studio_inspection_failed", _INSPECTION_NOTE
         action = "Check the bridge, Studio and local permissions."
-    return dict(code=code, message=message, action=action, retryable=retryable, phase=phase)
+    return dict(code=code, message=message, action=action, retryable=retryable, phase=phase,
+                **({"pending": error.pending} if getattr(error, "pending", None) else {}))
 
 
 def _serialized(action):
@@ -192,8 +193,8 @@ def _serialized(action):
         def run(workspace, place, *args, **kwargs):
             try:
                 with studio_lifecycle.operation(workspace, place, action) as current:
-                    if action == "save" and studio_lifecycle.blocks_studio_save(current.data):
-                        result = observer_save.previous_unconfirmed(place)
+                    if action == "save" and current.data.get("unconfirmed_receipt"):
+                        result = observer_save.previous_unconfirmed(place, current.data.get("receipt_via"))
                     elif action == "close" and studio_lifecycle.blocks_studio_save(current.data):
                         result = {"place": place, "pids": [], "state": "not_saved", "safe_to_close": False,
                                   **_problem(_ReceiptUnconfirmed("Previous save unconfirmed. No save or close sent."),
@@ -609,7 +610,8 @@ _SAVE_NOTES = {
 }
 
 
-def save_status(workspace, place, *, proof=False, timeout=None):
+def _newest_version(workspace, place, timeout):
+    """(version, when it was saved), from Open Cloud."""
     place_id = workspace.config["places"][place]["place_id"]
     key = packages.read_key(workspace)
     request = Request(f"{packages.ASSETS_API}/assets/{place_id}/versions?maxPageSize=1", headers={"x-api-key": key})
@@ -622,7 +624,21 @@ def save_status(workspace, place, *, proof=False, timeout=None):
     if (not isinstance(path, str) or not re.fullmatch(rf"assets/{place_id}/versions/[1-9][0-9]{{0,19}}", path)
             or not isinstance(created, str) or not re.search(r"(?:Z|[+-]\d\d:\d\d)$", created)):
         raise RuntimeError("Cannot verify the Roblox place version or its timestamp")
-    saved_at = parse_time(created)
+    version, saved_at = int(path.rsplit("/", 1)[-1]), parse_time(created)
+    known = observer_save.known_version(workspace, place)
+    if known and known["version"] > version:  # A list can be behind for a moment.
+        return known["version"], known["saved_at"]
+    observer_save.remember_version(workspace, place, version, saved_at)
+    return version, saved_at
+
+
+def save_status(workspace, place, *, proof=False, timeout=None, account=False):
+    """`account` reads with the account of Roblox Studio when the workspace has no Open Cloud key."""
+    if account and not workspace.config.get("package_api_key_file"):
+        newest = observer_save.newest_saved(workspace, place, timeout or observer_save.LIST_SECONDS)
+        version, saved_at = newest.number, newest.earliest
+    else:
+        version, saved_at = _newest_version(workspace, place, timeout)
     with workspace.connect() as connection:
         row = connection.execute(
             "SELECT (SELECT max(completed_at) FROM operations WHERE place=:place AND state='applied') AS at,"
@@ -637,7 +653,7 @@ def save_status(workspace, place, *, proof=False, timeout=None):
         edits = "none"
     else:
         edits = "saved" if safe else "pending"
-    return {"place": place, "latest_version": int(path.rsplit("/", 1)[-1]),
+    return {"place": place, "latest_version": version,
             **({"created_at": saved_at, "last_edit_at": last_edit} if proof else {}),
             "saved_seconds_ago": round(time.time() - saved_at), "last_script_edit_seconds_ago":
             round(time.time() - last_edit) if last_edit else None,
@@ -1253,8 +1269,8 @@ def mcp_save(place, place_id, notes=None, *, progress=None, before_save=None, _a
                     "action": "Inspect Studio and its dialogs.", "phase": "saving", "retryable": False}
         return {**result, "state": "unconfirmed", "message": "Studio did not provide a verified save receipt.",
                 "code": "invalid_save_receipt" if received else "save_unconfirmed", "phase": "saving",
-                "action": "Check studio action=saved before retrying.", "retryable": False,
-                "note": "Studio may have saved. Check the saved version before retrying. No second save was sent."}
+                "action": observer_save.SETTLE, "retryable": False,
+                "note": "Studio may have saved. No second save was sent."}
     result["state"] = MCP_STATES[status]
     if status not in ("Saved", "NotNeeded"):
         result.update(code="save_" + result["state"], action="Check the selected Studio and its dialogs.",
@@ -1303,7 +1319,7 @@ def _lost_save_route(workspace, place):
         observer_save.require_studio_route(workspace, place)
     except (_StudioUnsafe, *_INSPECTION_ERRORS, AttributeError, IndexError, TypeError):
         return {"place": place, "via": "studio-mcp", "state": "unconfirmed", "code": "save_unconfirmed",
-                "receipt_confirmed": False, "safe_to_close": False, "retryable": False,
+                "receipt_confirmed": False, "safe_to_close": False, "retryable": False, "action": observer_save.SETTLE,
                 "note": "Cannot verify the original Edit session. Do not repeat the save or close Studio."}
     return None
 
@@ -1321,7 +1337,7 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
         except (_StudioUnsafe, *_INSPECTION_ERRORS):
             result = {"place": place, "state": "unconfirmed", "via": "studio-mcp", "code": "invalid_save_receipt",
                       "message": "Cannot verify the receipt against the original session and version.",
-                      "phase": "saving", "retryable": False, "action": "Check studio action=saved before retrying."}
+                      "phase": "saving", "retryable": False, "action": observer_save.SETTLE}
         return _lost_save_route(workspace, place) or result
     if (result.get("code") != "save_unconfirmed" or before["script_edits"] != "pending"
             or before["created_at"] > sent or before["last_edit_at"] > sent):
@@ -1475,7 +1491,8 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
                 nonlocal sent
                 if phase == "saving" and hasattr(workspace, "database"):
                     observer_save.require_studio_route(workspace, place)
-                studio_lifecycle.phase(workspace, place, phase)
+                studio_lifecycle.phase(workspace, place, phase, **(
+                    {"scripts": observer_save.asked_scripts(workspace, place)} if phase == "saving" else {}))
                 report.update(phase, **fields)
                 if phase == "saving":
                     sent = time.time()
@@ -1567,6 +1584,7 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
         selection.verify(workspace, place)
         if hasattr(workspace, "database"):
             observer_save.require_studio_route(workspace, place)
+        studio_lifecycle.phase(workspace, place, "saving", scripts=observer_save.asked_scripts(workspace, place))
         attempted = True
         try:
             if _mac_action("save", selection.window) != "clicked":
@@ -1590,7 +1608,7 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
             return {**result, "state": "needs_user_action",
                     "note": str(error) if isinstance(error, _StudioUnsafe) else _INSPECTION_NOTE}
     return {**result, "state": "unconfirmed",
-            "note": "Check Studio dialogs and the saved version before retrying. No second save was sent."}
+            "note": f"Check Studio dialogs. No second save was sent. {observer_save.SETTLE}"}
 
 
 def _script_edits(status):
@@ -1855,7 +1873,7 @@ def studio_pids(place_id, title=None):
         if windows is None:
             raise _NeedsAccessibility(message + "Allow Accessibility for this program in System Settings > Privacy & "
                                       "Security, or close that Studio.")
-        raise _StudioUnsafe(message + "Bring its window to this Space and let it load, or close it.")
+        raise _HiddenPlace(message + "Bring its window to this Space and let it load, or close it.")
     return found
 
 
@@ -2091,6 +2109,10 @@ def mac_studio_windows():
 
 
 class _NeedsAccessibility(_StudioUnsafe):
+    pass
+
+
+class _HiddenPlace(_StudioUnsafe):
     pass
 
 
@@ -2367,6 +2389,7 @@ class _Session:
     operations: tuple
     pending: bool
     client: tuple | None = None  # (pid, creation time) of the Studio that owns the plugin session
+    waiting: tuple = field(default=(), compare=False)  # some of the files that make it pending
 
 
 def _session(workspace, place):
@@ -2381,7 +2404,11 @@ def _session(workspace, place):
                     (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)))
                 OR EXISTS(SELECT 1 FROM autosync WHERE place=s.place AND state NOT IN ('synced','package')) AS pending
             FROM sessions s WHERE place=?""", (place,)).fetchone()
-        stored = bool(Workspace._deferred(connection, place))
+        stored = Workspace._deferred(connection, place)
+        waiting = [("edit_waiting", edit["path"]) for edit in stored]
+        if row and row["pending"]:
+            with suppress(sqlite3.OperationalError):  # The names only explain. An older index can lack a table.
+                waiting = [*observer_save.pending_work(connection, place, packages=False), *waiting]
     if not row:
         return None
     edit = (row["mode"] == "Edit" and row["protocol_version"] >= workspace.config.get("minimum_observer_protocol", 1)
@@ -2390,7 +2417,8 @@ def _session(workspace, place):
     client = ((row["client_pid"], row["client_started"])
               if "client_pid" in row.keys() and row["client_pid"] and row["client_started"] else None)
     return _Session(row["session"], row["epoch"], row["snapshot_id"], edit, bool(row["complete"]),
-                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"]) or stored, client)
+                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"] or stored), client,
+                    tuple(observer_save.shown(waiting[:observer_save.PENDING_SHOWN])))
 
 
 def _require_absence(workspace, place, original):
@@ -2406,7 +2434,9 @@ def _require_session(workspace, place, original, *, exiting=False):
             or not current.edit or (current.session, current.epoch) != (original.session, original.epoch)):
         raise _StudioUnsafe("Studio session changed or is unavailable. Wait for this place in Edit mode.")
     if original.pending or current.pending or current.operations != original.operations:
-        raise _Unsaved("A script edit is pending or changed during the request. Resolve sync and check the save.")
+        error = _Unsaved("A script edit is pending or changed during the request. Resolve sync and check the save.")
+        error.pending = list(current.waiting or original.waiting)
+        raise error
     if exiting and current.heartbeat == 0 and not current.complete:
         return current
     if not current.complete or current.snapshot != original.snapshot:

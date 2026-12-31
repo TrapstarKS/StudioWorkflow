@@ -211,11 +211,13 @@ class LifecycleProgressTest(unittest.TestCase):
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             CREATE TABLE sessions(place,session,epoch,snapshot_id,mode,complete,heartbeat,protocol_version);
-            CREATE TABLE operations(place,state,completed_at,observed);
-            CREATE TABLE autosync(place,state);
+            CREATE TABLE operations(place,state,completed_at,observed,path);
+            CREATE TABLE autosync(place,state,path);
+            CREATE TABLE staging(place); CREATE TABLE chunks(place);
+            CREATE TABLE scripts(place,path); CREATE TABLE file_bases(place,path); CREATE TABLE file_identities(place,path);
             INSERT INTO sessions VALUES ('main','session-a',3,'snapshot-a','Edit',1,99,2);
-            INSERT INTO operations VALUES ('main','applied',90,1);
-            INSERT INTO autosync VALUES ('other','pending');
+            INSERT INTO operations VALUES ('main','applied',90,1,'A.luau');
+            INSERT INTO autosync VALUES ('other','pending','B.luau');
         """)
         self.workspace.connect = lambda: self.db
         self.marker = studio.closed_marker(self.workspace, "main")
@@ -465,7 +467,7 @@ class LifecycleProgressTest(unittest.TestCase):
         self.status.side_effect = [{"safe_to_close": False}, {"safe_to_close": True, "latest_version": 7}]
 
         def edit(*args, **kwargs):
-            self.db.execute("INSERT INTO autosync VALUES ('main','waiting')")
+            self.db.execute("INSERT INTO autosync VALUES ('main','waiting','A.luau')")
             return {"state": "saved", "version": 7}
 
         self.mcp_save.side_effect = edit

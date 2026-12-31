@@ -188,6 +188,8 @@ class Game:
         except FileNotFoundError:
             return {"state": "not-started"}
         except (OSError, ValueError, RecursionError) as error:
+            if edit_owner.bridge.observer_record_damaged(path):
+                raise edit_owner.refusal(kind=ToolError, code="observer_record_damaged") from error
             raise ToolError("Cannot read observer status. Check its state file and permissions before reconnecting.") from error
         if (not isinstance(status, dict) or status.get("state") not in LIVE_STATES + STOPPED_STATES
                 or status.get("alias", place) != place
@@ -208,6 +210,7 @@ class Game:
     pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
     shared = None  # and the Game it was copied from, whose Studio connection it uses
     call = None  # and the id of that call in the undo history of the observer
+    expected = None  # and the route or edit_session that the call named
 
     def live(self, place, operation, **fields):
         if operation == "save_version":
@@ -235,8 +238,12 @@ class Game:
         owner = edit_owner.read(self, place, observer=status)
         if writing and (not owner.ready or owner.source != edit_owner.OBSERVER or owner.read_only):
             raise edit_owner.refusal(owner, ToolError, note=mcp_route.NOT_SENT)
+        if writing:
+            edit_owner.require_expected(owner, mcp_route.OBSERVER, self.expected, ToolError, mcp_route.NOT_SENT)
         if owner.source == edit_owner.PLUGIN:
             raise NotLive("Studio plugin session, no observer instance API")
+        if writing:
+            refuse_unsettled_save(self, place)
         body = json.dumps({"op": operation, **{k: v for k, v in fields.items() if v is not None}}).encode()
         request = urllib.request.Request(f"http://127.0.0.1:{port}/", data=body, method="POST",
                                          headers=observer_save.headers(self.key()))
@@ -620,7 +627,7 @@ def is_number(value):
 
 INSTANCE_WRITES = ("set_properties", "create_instance", "undo")
 # The rest that changes something without a confirm field. An ignored field could be the one that names the place.
-UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint")
+UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "checkpoint")
 
 
 def call_tool(target, name, arguments):
@@ -718,6 +725,16 @@ def guard_place(game, name, arguments):
     return True
 
 
+def edits_place(name, arguments):
+    """Whether a call can change the place or what the bridge sends to it."""
+    if name in ("apply", "hold", "change", "checkpoint", "set_properties", "create_instance", "delete_instance"):
+        return True
+    action = arguments.get("action")
+    return (name == "undo" and action != "history" or name == "live_luau" and arguments.get("read_only") is not True
+            or name == "finish" and bool(arguments.get("save")) or name == "studio" and action in ("save", "close")
+            or name == "studio_call" and arguments.get("tool") not in mcp_lanes.STUDIO_READS)
+
+
 def call_local(game, name, function, arguments):
     started = None
     start = EXPECT_PLACE not in os.environ or guard_place(game, name, arguments)
@@ -731,6 +748,11 @@ def call_local(game, name, function, arguments):
                 mcp_bridge.ensure(game, LOCAL_POLL_SECONDS)
             else:
                 threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+    if isinstance(game, Game) and edits_place(name, arguments) and (differs := mcp_health.mixed(game)):
+        code, reason, step = differs
+        error = ToolError(f"{reason}. {mcp_route.NOT_SENT} Next: {step}")
+        error.details = {"code": code, "action": step}
+        raise error
     value = run_local(game, name, function, arguments)
     return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
 
@@ -1225,7 +1247,7 @@ def require_confirm(arguments, what, **sends):
 
 def summarize_observer(status):
     keys = ("state", "mode", "scripts", "instances", "collaborators", "last_write", "bridge_error", "last_error",
-            "last_warning", "join_stage", "exit_reason")
+            "last_warning", "last_warning_class", "join_stage", "exit_reason", "copy", "unsent", "last_end")
     summary = {key: status[key] for key in keys if status.get(key) not in (None, [], "")}
     if "offline_reads" in status:
         summary["offline_reads"] = status["offline_reads"] is True and observer_port(status) is not None
@@ -1413,6 +1435,8 @@ def tool_status(game, a):
     if result["encoder"].get("found") is False:
         warnings.append("Video encoder unavailable. Configure a trusted local FFmpeg with libx264 via video.ffmpeg "
                         "or STUDIOWORKFLOW_FFMPEG.")
+    if differ := [part for part in mcp_health.parts(game, health, places, result["binaries"]) if part["state"] == "differs"]:
+        versions["differ"] = differ
     if warnings:
         result["warnings"] = warnings
     if not bridge_up:
@@ -1444,8 +1468,8 @@ def tool_status(game, a):
         if observer.get("state") != "live":
             if observer.get("state") == "exited" and not observer.get("exit_reason"):
                 result.setdefault("warnings", []).append(f"{place}: the observer exited without recording a reason.")
-            summary = {k: summary[k] for k in ("state", "last_error", "exit_reason") if summary.get(k)}
-        sync = {k: info.get(k) for k in ("state", "reason", "scripts", "outbound_paused", "pause_reason")
+            summary = {k: summary[k] for k in ("state", "last_error", "exit_reason", "last_end") if summary.get(k)}
+        sync = {k: info.get(k) for k in ("state", "reason", "scripts", "updating", "outbound_paused", "pause_reason")
                 if info.get(k) not in (None, "")}
         if info.get("state") == "offline" and isinstance(heartbeat, (int, float)):
             sync["heartbeat_age_seconds"] = heartbeat  # how long ago anything last called in
@@ -1462,10 +1486,11 @@ def tool_status(game, a):
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 result["places"][place][field] = info[field]
-        refused = edit_owner.standing(game, place, owner, observer)
+        refused = edit_owner.standing(game, place, owner, observer, paused=info.get("outbound_paused") is True)
         if refused:
             result["places"][place]["edit_refusal"] = refused
-            if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
+            if (observer["state"] == "unknown" or "studio_check" in refused
+                    or owner.state in ("recovering", "unverified", "offline", "refreshing")
                     and owner.identity and not summary.get("offline_reads")):
                 advice = refused["next"]
         if advice:
@@ -1539,18 +1564,94 @@ def studio_operation(game, place, action):
 def tool_connect(game, a):
     if flag(a, "take_over"):
         raise ToolError("take_over is not supported. Keep the existing Studio and Play sessions running.")
-    with studio_operation(game, game.place(a.get("place")), "connect") as operation:
-        result = connect_locked(game, a)
-        if result.get("bridge_started") and (note := mcp_health.newer_server(game)):
-            result["versions"] = note
-        operation.finish({"state": "connected" if result.get("connected")
-                          else "joining" if not result.get("rebuilding") else "rebuilding"})
-        return result
+    place = game.place(a.get("place"))
+    try:
+        with studio_operation(game, place, "connect") as operation:
+            result = connect_locked(game, a)
+            if result.get("bridge_started") and (note := mcp_health.newer_server(game)):
+                result["versions"] = note
+            state = "connected" if result.get("connected") else "joining" if not result.get("rebuilding") else "rebuilding"
+            operation.finish({"state": state})
+            if state == "joining" and operation.data["operation"] == "connect":
+                result["job_id"] = "studio-" + operation.data["op_id"]
+            return result
+    except studio_lifecycle.Busy as error:
+        running = error.status
+        if (running.get("operation") not in ("connect", "auto_reconnect") or running.get("active") is not True
+                or running.get("unconfirmed_receipt")):
+            raise
+        timeout = join_timeout(a)
+        CALLS.yield_turn()
+        result = connect_state(game, place, running["op_id"], timeout)
+        return result if result.get("state") == "refused" else {**result, "users": hold_lease(game, place)}
+    except ToolError as error:
+        if (getattr(error, "details", None) or {}).get("code") in edit_owner.REASONS:
+            now = edit_owner.meanwhile(edit_owner.read(game, place))
+            error.args = (f"{error} Works now: {now['works']}. Blocked: {now['blocked']}.",)
+        raise
+
+
+def connect_state(game, place, op, seconds):
+    """What became of a connect that another call started. It never starts one."""
+    deadline = time.monotonic() + seconds
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
+    while True:
+        with edit_owner.PROBE:
+            record = studio_lifecycle.status(game, place)
+        observer = game.observer_status(place)
+        owner = edit_owner.read(game, place, observer=observer)
+        going = record.get("op_id") == op and record.get("active") is True or observer.get("state") in LIVE_STATES
+        if owner.ready or not going or time.monotonic() >= deadline or CALLS.gave_up():
+            break
+        pause(delays, deadline)
+    result = {**owner.public(port=observer_port(observer, game.config.get("port"))), "connected": owner.ready,
+              "observer": summarize_observer(observer)}
+    if owner.ready:
+        return {**result, "already_running": True}
+    if going:
+        return {**result, "state": "joining", "job_id": f"studio-{op}",
+                "note": "Another call is joining this place, and this one started nothing. "
+                        f"Next: studio action=wait place={place} job_id=studio-{op}"}
+    refused = edit_owner.standing(game, place, owner, observer)
+    return {**result, "state": "refused", **({"edit_refusal": refused} if refused else {}),
+            "note": "The other connect ended without a session. Read edit_refusal and status before a new one."}
+
+
+def recorded_job(game, place, job_id, seconds):
+    """A Studio operation that this server has no job for: the record of its place keeps the ID and the end."""
+    deadline = time.monotonic() + seconds
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
+    CALLS.yield_turn()
+    while True:
+        with edit_owner.PROBE:
+            record = studio_lifecycle.status(game, place)
+        if "studio-" + str(record.get("op_id")) != job_id:
+            raise ToolError("Unknown Studio job for this workspace. Check status mode=health before retrying.")
+        joining = record.get("operation") == "connect"
+        if joining or not record["active"] or time.monotonic() >= deadline or CALLS.gave_up():
+            break
+        pause(delays, deadline)
+    job = {"job_id": job_id, "action": record.get("operation"), "place": place, "phase": record.get("phase"), "recorded": True}
+    if joining:
+        result = connect_state(game, place, record["op_id"], max(0, deadline - time.monotonic()))
+        going = result.get("state") == "joining"
+    else:
+        going = record["active"]
+        result = {k: record[k] for k in ("state", "code", "unconfirmed_receipt", "receipt_via") if k in record}
+        result["next"] = "Call status mode=health for the place as it is now. Do not repeat the operation before that."
+    if going:
+        return {**job, "state": "running", "next": f"studio action=wait place={place} job_id={job_id}"}
+    return {**job, "state": "finished", "result": result}
 
 
 def plugin_connection(game, place, started_bridge):
     observer = game.observer_status(place)
     current = edit_owner.read(game, place, observer=observer)
+    if current.source == edit_owner.PLUGIN and current.state in ("play", "refreshing"):
+        waits = edit_owner.standing(game, place, current, observer)
+        return {**current.public(), "connected": True, "already_running": True, "bridge_started": started_bridge,
+                "observer": summarize_observer(observer), "edit_refusal": waits,
+                "note": "Studio has this place, so do not start an observer. Writes wait: {reason}. {next}".format(**waits)}
     if (not current.ready or current.source != edit_owner.PLUGIN or observer["state"] in LIVE_STATES
             or isinstance(game, Game) and read_config(game.root) != game.config):
         raise edit_owner.refusal(current, ToolError, code="workspace_changed" if current.source == edit_owner.PLUGIN
@@ -1581,12 +1682,16 @@ def join_can_settle(lifecycle):
     return not lifecycle.get("unconfirmed_receipt") or lifecycle.get("receipt_via") == "team-create"
 
 
-def connect_locked(game, a):
-    place = game.place(a.get("place"))
+def join_timeout(a):
     timeout = a.get("timeout", CONNECT_SECONDS)
     if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
         raise ToolError("Choose a finite, nonnegative join timeout.")
-    timeout = call_seconds(timeout)
+    return call_seconds(timeout)
+
+
+def connect_locked(game, a):
+    place = game.place(a.get("place"))
+    timeout = join_timeout(a)
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
@@ -1594,7 +1699,9 @@ def connect_locked(game, a):
         stamp = observer_stamp(status_path)
         current = game.observer_status(place)
     owner = edit_owner.read(game, place, observer=current, for_connect=True)
-    if owner.source == edit_owner.PLUGIN and not owner.vacant:
+    # After a goodbye that Studio can be on its start page. The observer looks at it, and waits while it has the place.
+    settled = owner.vacant or owner.why == "studio_exit_unproven"
+    if owner.source == edit_owner.PLUGIN and not settled:
         if current["state"] in LIVE_STATES:
             raise edit_owner.refusal(owner, ToolError)
         started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
@@ -1615,7 +1722,8 @@ def connect_locked(game, a):
                   "observer": summarize_observer(current), "users": hold_lease(game, place),
                   "note": "Shared with every session that connected: do not disconnect it while others work"}
         if not result["connected"]:
-            result["edit_refusal"] = owner.lacks("observer_joining" if owner.vacant else None)
+            result["edit_refusal"] = (edit_owner.standing(game, place, owner, current)
+                                      or owner.lacks("observer_joining" if owner.vacant else None))
             result["note"] = "{reason}. {next}".format(**result["edit_refusal"])
         outdated = observer_outdated(current)
         if outdated:
@@ -1623,7 +1731,7 @@ def connect_locked(game, a):
         return result
     with edit_owner.PROBE:
         lifecycle = studio_lifecycle.status(game, place)
-    if not owner.vacant or not join_can_settle(lifecycle):
+    if not settled or not join_can_settle(lifecycle):
         raise edit_owner.refusal(owner, ToolError, code="receipt_unconfirmed")
     began = time.monotonic()
     rebuild = {}
@@ -1656,20 +1764,11 @@ def connect_locked(game, a):
     if a.get("read_only"):
         command.append("--read-only")
     if isinstance(game, Game):
-        from . import studio
-        place_id = game.place_id(place)
-        # A launch hint can veto a new join. It cannot select a session or replace an observer.
-        try:
-            title = studio._cached_title(game, place_id) if os.name == "nt" or sys.platform == "darwin" else None
-            possible_studio = studio.studio_pids(place_id, title)
-        except studio._StudioUnsafe as error:
-            raise ToolError(str(error)) from error
-        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
-            raise edit_owner.refusal(None, ToolError, code="studio_unverified") from error
+        # The observer looks at every open Studio itself. While one may have this place it waits, and then joins.
         final = edit_owner.read(game, place, observer=current, for_connect=True)
         if final.ready and final.source == edit_owner.PLUGIN:
             return plugin_connection(game, place, started_bridge)
-        changed = ("studio_may_have_place" if possible_studio else "edit_owner_changed" if final != owner
+        changed = ("edit_owner_changed" if final != owner
                    else "cancelled" if CALLS.gave_up() else "observer_changed" if observer_stamp(status_path) != stamp
                    else "workspace_changed" if read_config(game.root) != game.config else None)
         if changed:
@@ -1706,13 +1805,24 @@ def connect_locked(game, a):
                        "running and keep editing Files/; play_test with source=\"saved\" still works. Call connect again "
                        "after that Studio opens a place or closes. Do not retry in a loop.",
                     2: f"Configuration error; see {log_file}"}.get(code, f"See {log_file}")
-            raise ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
-        if CALLS.gave_up():
+            ended = game.observer_status(place)
+            seen = edit_owner.join_check(ended) if code in (4, 5) and ended.get("pid") == process.pid else None
+            if seen:
+                hint = f"{seen['reason']} [{seen['code']}]. Next: {seen['next']}"
+            error = ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
+            if seen:
+                error.details = {"code": seen["code"], "action": seen["next"]}
+            raise error
+        if CALLS.gave_up() or edit_owner.waiting(status) and status.get("pid") == process.pid:
             break
         pause(delays, deadline)
     hold_lease(game, place)  # still joining, but this session uses it
     waited = round(time.monotonic() - started, 1)
-    return {"connected": False, "note": f"Still joining after {waited:g} s (it goes on by itself); call status shortly.",
+    if edit_owner.waiting(status) and (seen := edit_owner.join_check(status)):
+        return {"connected": False, "waiting": seen, "note": "{reason}. {next}".format(**seen),
+                "observer": summarize_observer(status), "waited_seconds": waited, **rebuild}
+    return {"connected": False, "note": f"Still joining after {waited:g} s (it goes on by itself). Ask with studio "
+                                        "action=wait and job_id, or status.",
             "observer": summarize_observer(status), "waited_seconds": waited, **rebuild}
 
 
@@ -1768,7 +1878,10 @@ def tool_studio(game, a):
         if (a.keys() - {"place", "action", "job_id", "wait"}
                 or not isinstance(a.get("job_id"), str) or not a["job_id"].strip()):
             raise ToolError("studio wait requires job_id and accepts only place and wait with it")
-        return mcp_jobs.wait(game.root, place, a.get("job_id"), a.get("wait", 15), CALLS)
+        try:
+            return mcp_jobs.wait(game.root, place, a.get("job_id"), a.get("wait", 15), CALLS)
+        except mcp_jobs.Unknown:
+            return recorded_job(game, place, a["job_id"], a.get("wait", 15))
     if "job_id" in a or "wait" in a:
         raise ToolError("job_id and wait require action=wait")
     if action != "saved" and a.keys() & {"paths", "targets", "version", "sha256"}:
@@ -1844,7 +1957,8 @@ def studio_locked(game, a):
     if action == "saved":
         if "targets" in a or any(a.get(field) is not None for field in ("paths", "version", "sha256")):
             return saved_proof(game, place, a)
-        return unsaved_instance_edits(game, place, game.cli("studio-saved", "--place", place))
+        return unsaved_instance_edits(game, place, game.cli("studio-saved", "--place", place,
+                                                            "--timeout", observer_save.LIST_SECONDS))
     if action == "close":
         reconnect = flag(a, "reconnect")
         closed = close_answer(game, place, game.cli("studio-close", "--place", place))
@@ -1912,7 +2026,7 @@ def saved_proof(game, place, a):
     if "targets" in a:
         targets = result.get("targets")
         if (result.get("place") != place or result.get("read_only") is not True or actual > 2**53 - 1
-                or result.keys() - {"ok", "read_only", "version", "place", "scripts", "targets", "scope"}
+                or result.keys() - {"ok", "read_only", "version", "place", "scripts", "targets", "scope", "newer_version"}
                 or not isinstance(targets, list) or len(targets) != len(a["targets"])
                 or [row.get("path") for row in rows] != paths
                 or any(not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index
@@ -1953,7 +2067,8 @@ def instance_edit(game, place, saved):
 # What a save answer leaves to do. A lost answer never authorizes a second request.
 SAVE_NEXT = {
     "unconfirmed": ("The save was asked once and its answer was lost, so Studio may have saved. Do not ask again: "
-                    "studio action=saved shows the latest saved version, and with paths which files it holds."),
+                    "studio action=resolve_save reads the saved versions and settles it. After it studio action=saved "
+                    "with paths shows which files a version holds."),
     "waiting_for_autosave": ("Nothing was saved by this call. studio action=saved says when a saved version follows "
                              "the last script edit, and with paths it proves by hash that the version holds them."),
     "unverified": ("Nothing was saved by this call and nothing was compared, so do not report the place as saved. "
@@ -1990,7 +2105,9 @@ def save_answer(game, place, result):
     if result.get("proof") == change.CLOUD_VERSION_PROOF or state == "saved" and (
             result.get("via") == "file_menu" or result.get("receipt_confirmed", True) is not True):
         result.update(receipt_confirmed=False, instance_edits_verified=False, safe_to_close=False, retryable=False)
-        result["next"] = ("The save receipt is unconfirmed. Do not ask again. A later cloud version alone "
+        result["next"] = ("The save receipt is unconfirmed. Do not ask again"
+                          + (". " if result.get("via") == "file_menu" else ": studio action=resolve_save settles it. ")
+                          + "A later cloud version alone "
                           "cannot identify the writer or confirm notes, instance edits or script contents. "
                           "Use studio action=saved with paths and version to compare scripts by SHA-256.")
         edited = LIVE_EDITS.get((str(getattr(game, "root", "")), place))
@@ -2122,6 +2239,14 @@ STALE_INVENTORY_NOTE = ("The place is not being observed now, so these entries c
                         "unknown. Nothing here proves a file in sync: status says what is connected.")
 
 
+UPDATING_NOTE = ("The list of scripts of the place is still arriving (updating counts them), so this is only the part received "
+                 "so far and nothing here is complete or proven in sync. Call again in a few seconds.")
+
+
+def inventory_note(inventory):
+    return UPDATING_NOTE if "updating" in inventory else STALE_INVENTORY_NOTE
+
+
 UNDATED_NOTE = ("The answer about this place is incomplete (it does not date its inventory, or does not list the files "
                 "that differ), so it proves no file in sync. Call status and, if it warns about versions, update.")
 
@@ -2150,8 +2275,12 @@ def tool_changes(game, a):
     if not isinstance(inventory, dict):
         return {**listed, "note": UNDATED_NOTE}
     result = {"inventory": inventory, **listed}
+    if endings := reply.get("line_endings_only"):  # no change, and nothing to send
+        result["line_endings_only"] = endings
+    if reply.get("outbound_paused"):
+        result["outbound_paused"] = True
     if inventory.get("state") != "current":
-        result["note"] = STALE_INVENTORY_NOTE
+        result["note"] = inventory_note(inventory)
     return result
 
 
@@ -2258,13 +2387,22 @@ def offline_wait_seconds(a):
     return float(value)
 
 
-def tool_wait_synced(game, a, *, owns_files=False):
+SHOWN_WAITS = 200  # a longer list is answered with counts and the files that need attention
+SHOWN_LATE = 50
+DETAILS_SIZE = 40_000  # characters of rows in one answer
+
+
+def tool_wait_synced(game, a, *, owns_files=False, rows_only=False):
+    """rows_only: every row and nothing about the rest of the place, for another tool of this server."""
     offline_wait_seconds(a)
     asked = 60.0 if a.get("timeout") is None else float(a["timeout"])
-    a = {**a, "timeout": asked if owns_files else call_seconds(asked), "rest": {}}
+    a = {**a, "timeout": asked if owns_files else call_seconds(asked), "rest": {}, "rows_only": rows_only}
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
+    if len(many or ()) > mcp_bridge.MAX_WAIT_PATHS:
+        raise ToolError(f"paths takes up to {mcp_bridge.MAX_WAIT_PATHS} files in one call, and this list has {len(many)}. "
+                        "Nothing was checked. verify_sync compares the whole place.")
     place, paths = mcp_reads.scripts(game, a, ([a["path"]] if a.get("path") else []) + (many or []))
     paths = list(dict.fromkeys(paths))
     if not paths:  # no path given means every file the bridge lists as differing
@@ -2272,7 +2410,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
         listed = differing_files(reply)
         many = paths = sorted(listed or ())
         if not paths:
-            return nothing_listed(game, place, reply, listed is not None)
+            return {**nothing_listed(game, place, reply, listed is not None),
+                    **(mcp_bridge.unknown_rest("not_compared") if isinstance(game, Game) else {})}
     if not owns_files:
         for path in paths:
             if owned_by_change(game, place, path):
@@ -2284,6 +2423,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
             arguments += ["--path", path]
         try:
             syntax = game.cli(*arguments)
+            if flag(a, "details"):
+                broken = {error["path"]: error for error in syntax.get("errors") or ()}
+                a["compiled"] = lambda path: ("error" if path in broken else None if syntax.get("truncated") else "ok")
         except (ToolError, RuntimeError, ValueError, OSError) as error:  # optional, must not block the sync wait
             syntax = {"ok": None, "error": str(error)}
     began = time.monotonic()
@@ -2302,6 +2444,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
         # Every file has to be proven by itself, so no file at all is never all_synced.
         result = {"files": results,
                   "all_synced": bool(results) and all(item["state"] in ("in_sync", "applied") for item in results)}
+        if len(results) > SHOWN_WAITS:
+            result.update(count=len(results), by_state=dict(collections.Counter(item["state"] for item in results)))
         if inventory is not None:
             result["inventory"] = inventory
         for state in ("offline", "busy"):
@@ -2324,6 +2468,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
                 if len(items) > 1:
                     for item in items:
                         del item["note"]
+        if not rows_only:
+            result.update(shown_rows(results, flag(a, "details"), int(a.get("offset") or 0)))
     if waited is not None:
         result["waited_seconds"] = waited
     result.update(a["rest"])
@@ -2341,6 +2487,24 @@ def tool_wait_synced(game, a, *, owns_files=False):
 
 
 REPEATED_NOTES = 8  # files in one answer
+
+
+def shown_rows(rows, details, offset):
+    """With details, the rows from `offset` that fit one answer. Without, a long list keeps only those to look at."""
+    if details:
+        page, size = [], 0
+        for row in rows[max(0, offset):]:
+            size += len(compact_json(row))
+            if page and size > DETAILS_SIZE:
+                return {"files": page, "next_offset": max(0, offset) + len(page)}
+            page.append(row)
+        return {"files": page}
+    if len(rows) <= SHOWN_WAITS:
+        return {}
+    # One that needs a decision must not hide behind those on their way.
+    late = sorted((row for row in rows if row["state"] not in ("in_sync", "applied") or row.get("held")),
+                  key=lambda row: (row["state"] in ("in_sync", "applied"), row["state"] == "pending"))
+    return {"files": late[:SHOWN_LATE], **({"files_omitted": len(late) - SHOWN_LATE} if len(late) > SHOWN_LATE else {})}
 
 
 # What a save alone never sends, by the state the bridge gives the file. Each is final while the place is observed.
@@ -2407,7 +2571,7 @@ def nothing_listed(game, place, reply, whole):
         return {"files": [], "all_synced": False, "note": UNDATED_NOTE}
     if inventory.get("state") != "current":
         # No file differs from the last source seen, which is not the place as it is now.
-        return {"files": [], "all_synced": False, "inventory": inventory, "note": STALE_INVENTORY_NOTE}
+        return {"files": [], "all_synced": False, "inventory": inventory, "note": inventory_note(inventory)}
     return {"files": [], "all_synced": False, "nothing_pending": True, "inventory": inventory,
             "note": NOTHING_LISTED_NOTE}
 
@@ -2460,7 +2624,7 @@ def proven_in_sync(files, path, before, inventory):
     while it was compared, so that the next round compares again."""
     if before is None:
         return {"path": path, "state": "not_found", "note": NOT_FOUND_NOTE}
-    from .bridge import digest, read_text
+    from .bridge import digest, read_text, same_code
     file, copy = place_file(files, path), place_file(files.parent / "Source", path)
     if file is None or copy is None:
         return None
@@ -2468,10 +2632,10 @@ def proven_in_sync(files, path, before, inventory):
         local, observed = read_text(file), read_text(copy)
     except (OSError, UnicodeError):
         return None
-    if local is None or local != observed or file_stamp(file) != before:
+    if local is None or not same_code(local, observed) or file_stamp(file) != before:
         return None
     return {"path": path, "state": "in_sync", "inventory_age_seconds": inventory.get("age_seconds"),
-            "sha256": digest(local)}
+            "sha256": digest(local), **({"line_endings_only": True} if local != observed else {})}
 
 
 def blocked_file(path, issue, operation):
@@ -2528,7 +2692,8 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
     detail = item.get("detail") or None
     if state == "synced":
         if item.get("confirmed") is True:
-            return {"path": path, "state": "in_sync", "sha256": item.get("local_sha256")}
+            return {"path": path, "state": "in_sync", "sha256": item.get("local_sha256"),
+                    **({"line_endings_only": True} if item.get("line_endings_only") else {})}
         return {"path": path, "state": "unverified", "note": UNPROVEN_NOTE}
     if state in UNSENT_FILES:
         return unsent_file(path, state, None, {"state": "current"})
@@ -2555,32 +2720,69 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
     return {**result, "note": f"Not confirmed within {timeout:g} s; call wait_synced again later (status shows why)"}
 
 
+MOVING = "The place kept changing while the parts of this list were compared, so they were never seen in sync together"
+
+
+def file_details(item, compiled):
+    """What the bridge knows of one file beyond its state."""
+    parent = item["path"].rpartition("/")[0]
+    known = {"class": item.get("class"), "parent": parent, "sha256": item.get("local_sha256"),
+             "place_sha256": item.get("studio_sha256") if item.get("studio_sha256") != item.get("local_sha256") else None,
+             "syntax": compiled(item["path"]) if compiled else None}
+    return {key: value for key, value in known.items() if value}
+
+
 def wait_synced(game, a, place, paths):
     """The bridge's own wait when it has one, else polling. Both answer in the same words. a["rest"], when the caller
-    gives one, takes what the bridge says about the rest of the place."""
+    gives one, takes what the bridge says about the place and the time."""
     grace = offline_wait_seconds(a)
     if isinstance(game, Game):
         timeout = float(a.get("timeout", 60))
         if mcp_bridge.just_started(game):
             grace = max(grace, mcp_bridge.JUST_STARTED_SECONDS)
         started = time.monotonic()
-        answered = mcp_bridge.wait(game, place, paths, timeout=timeout, grace=grace, pauses=backoff(1.0), calls=CALLS)
+        details, asks_rest = bool(a.get("details")), "rest" in a and not a.get("rows_only")
+        answered = mcp_bridge.wait(game, place, paths, timeout=timeout, grace=grace, pauses=backoff(1.0), calls=CALLS,
+                                   others=asks_rest, details=details)
         waited = round(time.monotonic() - started, 1)
         if answered is not None:
             answer, trusted = answered
             playing = mcp_bridge.in_play(answer)
             files = answer["files"]
             if not trusted:  # the editor changed hands, so what it confirmed no longer counts
-                files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
+                moved = {"detail": MOVING} if answer.get("moving") else {}
+                files = [{**item, "state": "waiting", "confirmed": False, **moved} if item["state"] == "synced" else item
                          for item in files]
             ready = answer.get("state") == "ready"
-            if trusted and "rest" in a and all(item.get("confirmed") is True for item in files):
-                a["rest"].update(mcp_bridge.rest_of_place(answer.get("others")))
+            if "rest" in a:
+                a["rest"].update(told_with(answer, trusted, waited, details, asks_rest))
             rows = [waited_file(game, place, item, playing, timeout, ready=ready) for item in files]
             name_settling_calls(game, place, rows)
+            if details:
+                for row, item in zip(rows, files):
+                    row.update(file_details(item, a.get("compiled")))
             return rows, waited or None, None
         a = {**a, "timeout": max(0.0, timeout - waited)}
+        if asks_rest:
+            a["rest"].update(mcp_bridge.unknown_rest("not_told" if edit_owner.read(game, place).ready else "not_observed"))
     return poll_synced(game, a, place, paths, grace)
+
+
+def told_with(answer, trusted, waited, details, asks_rest):
+    """What a wait says besides its files."""
+    inventory, said = answer.get("inventory") or {}, {}
+    if asks_rest:
+        said.update(mcp_bridge.rest_of_place(answer, trusted))
+        if said["place_in_sync"] and "list_changed_seconds_ago" in inventory:
+            said["list_changed_seconds_ago"] = inventory["list_changed_seconds_ago"]
+    if "updating" in inventory:
+        said["updating"] = inventory["updating"]
+    if (details or "updating" in inventory) and "revision" in inventory:
+        said["revision"] = inventory["revision"]
+    spent = {phase: passed for phase, passed in (answer.get("spent_ms") or {}).items() if passed}
+    if waited and spent:
+        said["spent_ms"] = spent
+    return said
 
 
 def poll_synced(game, a, place, paths, grace):
@@ -2904,8 +3106,10 @@ def run_arguments(a, action, absolute):
     if action != "run":
         return []
     arguments = [f"--code={a['code']}"] if a.get("code") else [f"--run={absolute(a['script'])}"]
-    if a.get("timeout") is not None:
-        arguments += ["--timeout", a["timeout"]]
+    for key in ("timeout", "memory"):
+        if a.get(key) is not None:
+            arguments += [f"--{key}", a[key]]
+    arguments += [f"--with={absolute(path)}" for path in a.get("files") or ()]
     return arguments + [f"--arg={text}" for text in a.get("args") or ()]
 
 
@@ -2979,6 +3183,8 @@ def tool_pause_sync(game, a):
     command = "pause-outbound" if a.get("paused", True) else "unpause-outbound"
     # Only a call without place means every place. A blank one is a place that got lost on the way.
     arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") is not None else [])
+    if command == "unpause-outbound" and flag(a, "confirm"):
+        arguments.append("--send")
     return game.cli(*arguments, *(["--reason", a["reason"]] if a.get("reason") else []))
 
 
@@ -3020,8 +3226,20 @@ def read_instances(game, a, operation, **fields):
         return mcp_route.read(sys.modules[__name__], game, place, operation, path_fields(fields))
 
 
+def expecting(game, a):
+    """The game for a call that names its editor. The check runs where the edit leaves."""
+    if (wanted := a.get("expect")) is None:
+        return game
+    if not isinstance(wanted, str) or not re.fullmatch("(observer|studio)(-[0-9a-f]{12})?", wanted):
+        raise ToolError(f'expect takes "observer", "studio" or the edit_session of status. {mcp_route.NOT_SENT}')
+    own = mcp_route.one_session(sys.modules[__name__], game)
+    own.expected = wanted
+    return own
+
+
 def edit_instances(game, a, operation, **fields):
     from . import mcp_batch
+    game = expecting(game, a)
     place = game.place(a.get("place"))
     # Both editors take no path for the place itself.
     needed = {"set": "path", "delete": "path", "create": "parent"}.get(operation)
@@ -3075,6 +3293,8 @@ DELIVERY_NOTES = {
     "partial": ("Part of this edit did not reach the place: warnings, not_replicated and scripts say what. Read the "
                 "instance back before any retry, since repeating the call would apply the rest twice."),
     "failed": "This call changed nothing in the place: error or warnings say why.",
+    "unconfirmed": ("Made in the observer's copy, but not all of it had left this computer yet (queued, left). Do not repeat "
+                    "it: it goes on. status says when observer.copy.outgoing is 0. Then read it back."),
     "session_ended": ("The Team Create session ended during this edit, so what the place kept is unknown. Call status "
                       "and read the instance back once the observer is live again. Do not repeat the call before "
                       "that."),
@@ -3116,8 +3336,10 @@ def live_write(game, place, operation, **fields):
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
     if status not in ("not_needed", "failed") and not scratch:
         LIVE_EDITS[key] = time.time()
-    if status == "unconfirmed":  # the observer's word for an edit that left whole
-        status = "sent" if result.get("local_ok") is True and not result.get("not_replicated") else "partial"
+    if status == "unconfirmed":  # the observer's word for an edit without errors
+        from . import mcp_batch
+        whole = result.get("local_ok") is True and not result.get("not_replicated")
+        status = "partial" if not whole else status if mcp_batch.still_leaving(delivery) else "sent"
     if status not in DELIVERY_NOTES:
         return result
     batches = delivery.get("batches")
@@ -3166,6 +3388,7 @@ def edit_several(game, a, operation):
     host = sys.modules[__name__]
     edits = mcp_batch.deletions(host, a) if operation == "delete" else mcp_batch.edits_of(host, a, operation)
     place = game.place(a.get("place"))
+    game = expecting(game, a)
     return going_on(game, place, f"{operation}_instances", lambda own: mcp_batch.write(host, own, place, operation, edits))
 
 
@@ -3348,6 +3571,10 @@ def unconfirmed_copy(game, key, copies, captures, hold, error):
         captures.inspect(saved=True, assets=False)
     ages = {copy["version"]: copy["saved_at"] for _, copy in mcp_route.kept_copies(game.state / "play", key)
             if copy["source"] == mcp_route.SAVED}
+    known = observer_save.known_version(game, key)
+    if known and copies[0][0] < known["version"]:
+        raise ToolError(f"Roblox did not answer ({error}), and the newest saved copy on this computer, v{copies[0][0]}, is "
+                        f"older than version {known['version']}, which exists. Nothing was played.") from error
     for version, file in copies:
         shared = not captures or file.parent != captures.saved
         origin = {"from": "saved", "version": version, "saved_seconds_ago": None}
@@ -3382,8 +3609,8 @@ def saved_place(game, key, *, captures=None, hold=None, unconfirmed=False):
     caches = (captures.saved, plays) if captures else (plays,)
     copies = saved_copies(caches, key) if unconfirmed else []
     try:
-        status = game.cli("studio-saved", "--place", key, *(("--timeout", SAVED_QUERY_SECONDS) if copies else ()))
         api_key = packages.read_key(SimpleWorkspace(game))
+        status = game.cli("studio-saved", "--place", key, *(("--timeout", SAVED_QUERY_SECONDS) if copies else ()))
     except (ValueError, RuntimeError, OSError, KeyError) as error:
         if copies and isinstance(error, packages.CloudError) and unanswered(error):
             return unconfirmed_copy(game, key, copies, captures, hold, error)
@@ -3852,8 +4079,8 @@ TEXT_HINT = ("The picture has no interface text: no font for it was found. missi
              "with the fonts of the Roblox Studio installed on this computer.")
 PREVIEW_FIELDS = ("summary", "asset_summary", "worker_retired", "assets_failed_no_id", "assets_failed_no_id_omitted",
                   "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
-                  "failure_kind", "elapsed_ms", "timeout_ms", "os_diagnostic",
-                  "queue_ms", "worker_mode", "worker_peak_bytes", "report_id",
+                  "failure_kind", "stop_reason", "memory_mb", "elapsed_ms", "timeout_ms", "os_diagnostic",
+                  "queue_ms", "queue_reason", "prepare_ms", "worker_mode", "worker_peak_bytes", "report_id",
                   "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "captures_removed", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
@@ -5098,6 +5325,13 @@ def refuse_while_closing(game, place):
         raise error
 
 
+def refuse_unsettled_save(game, place):
+    if studio_lifecycle.holds_edits(game, place):
+        error = ToolError(f"{observer_save.EDITS_WAIT} {mcp_route.NOT_SENT} {observer_save.SETTLE}")
+        error.details = {"code": "save_unconfirmed", "action": observer_save.SETTLE}
+        raise error
+
+
 def remember_studio_places(game, a, args, result):
     # Keep only the IDs from the last explicit page on this connection.
     templates = str(args.get("source", "")).lower() in ("template", "templates")
@@ -5303,7 +5537,10 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patien
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
             if name in studio_session.EDITS and not local and not reads:
-                refuse_while_closing(game, studio_alias(game, studio_place_id(row["placeId"])))
+                target = studio_alias(game, studio_place_id(row["placeId"]))
+                refuse_while_closing(game, target)
+                if not {arguments.get(field) for field in studio_session.MODEL_FIELDS} & {"Server", "Client"}:
+                    refuse_unsettled_save(game, target)
             studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
                              edit_only=edit_only)
             checked = True
@@ -5357,7 +5594,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
             if name == "close_place":
                 return send_studio(game, proxy, name, arguments, operation=operation)
             try:
-                result = send_studio(game, proxy, name, arguments, operation=operation)
+                result = send_studio(game, proxy, name, arguments, operation=operation,
+                                     scripts=None if local else observer_save.asked_scripts(game, place))
                 require_studio(proxy, game)
                 state = MCP_STATES[result["status"]]
                 if state not in ("saved", "nothing_new"):
@@ -5371,8 +5609,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
                 operation.finish({"via": "studio-mcp", "state": state})
                 return result
             except Exception:
-                error = ToolError("Studio save unconfirmed. Inspect Studio and the saved version. "
-                                  "Do not repeat the save, close Studio or reconnect.")
+                error = ToolError("Studio save unconfirmed. Do not repeat the save, close Studio or reconnect. "
+                                  + ("Inspect Studio and the file." if local else observer_save.SETTLE))
                 error.details = {"code": "save_unconfirmed", "action": str(error)}
                 raise error from None
         finally:
@@ -5429,11 +5667,11 @@ def direct_save_receipt(reply, text):
     return value
 
 
-def send_studio(game, proxy, name, arguments, *, operation=None):
+def send_studio(game, proxy, name, arguments, *, operation=None, scripts=None):
     if name in ("save_place", "close_place") and operation is None:
         raise ToolError("Saving or closing requires a verified target and a lifecycle operation.")
     if name == "save_place":
-        operation.update("saving")
+        operation.update("saving", scripts=scripts)
     try:
         return send_verified_studio(game, proxy, name, arguments)
     except (ToolError, RuntimeError, ValueError) as error:
@@ -5680,6 +5918,7 @@ def tool_help(game, a):
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
 PLACE = {"place": S}  # status says what it is, and a wrong one is answered with the configured names
 CONFIRM = {"confirm": {**B, "description": "only when the user asked for it"}}
+EXPECT = {"expect": {**S, "description": "send only to this editor: observer, studio or the edit_session of status"}}
 PATH = {"path": {**S, "description": "dotted path, e.g. Workspace.Map.Door (~2 picks a duplicate name). A read also takes a script file path"}}
 FILE = {"path": {**S, "description": "script file, relative to studio/<place>/Files"}}
 EDITS = {**A, "items": O, "maxItems": 100}
@@ -5776,11 +6015,13 @@ TOOLS = {
                             "mode=health is a small diagnostic.",
                 {**PLACE, "mode": {**S, "enum": ["health", "full"]}}),
     "connect": (tool_connect, "Join the place with the Team Create observer, without Studio, or reuse the editor "
-                              "that already has it (the Studio plugin syncs scripts, without an instance API). "
+                              "that already has it (the Studio plugin has no instance API). "
                               "Restores a stopped bridge without replacing a live observer. Uses the account signed "
                               "in to Studio. Never use take_over. Leave active Play running. Separate work needs no "
                               'connect: play_test source="saved", or rbxl_query on a file. The join goes on by '
-                              "itself after timeout s (status tells). rebuilding=true: call again in about a minute.",
+                              "itself after timeout s: ask studio action=wait with its job_id, or status. waiting: "
+                              "a Studio may have the place, and the join follows by itself. A connect during another "
+                              "one joins it. rebuilding=true: call again in about a minute.",
                 {**PLACE, "read_only": B,
                  "take_over": {**B, "description": "Only false is accepted."},
                  "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
@@ -5797,7 +6038,7 @@ TOOLS = {
                             "stops an observer. save asks once for one version, through the live observer "
                             "(via=team-create) or Studio's save tool (via=studio-mcp), and never publishes. "
                             "receipt_confirmed=true with state=saved names the version. An unconfirmed answer may "
-                            "have saved: do not ask again, check with saved. resolve_save settles a Team Create save "
+                            "have saved: do not ask again, check with saved. resolve_save settles a save "
                             "whose receipt was lost by reading the saved versions, and saves nothing. saved only "
                             "reads. With paths or targets "
                             "it proves by SHA-256 that a saved version holds those files or values (contained). "
@@ -5859,7 +6100,7 @@ TOOLS = {
                           "(read it back, never repeat).",
               {**PLACE, **FILE, "paths": {**A, "items": S, "minItems": 1, "maxItems": 100,
                                           "description": "with create=true: the new script files"},
-               "create": {**B, "description": "create scripts that exist only as files"},
+               "create": B,
                "wait": N, "force": B, **CONFIRM}),
     "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase "
                         "merges place changes into the local file (keep=local|studio settles a conflict with one "
@@ -5868,38 +6109,39 @@ TOOLS = {
              {**PLACE, **FILE, "action": {**S, "enum": ["checkout", "release", "rebase", "resume"]},
               "keep": {**S, "enum": ["local", "studio"]}}),
     "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are in the live place or "
-                                      "rejected for a conflict. Pass every saved file in paths, in one call. Without "
-                                      "paths it takes what changes lists (nothing_pending=true: no file was "
-                                      "compared). Only in_sync and applied mean the place has the file. all_synced "
-                                      "is false with any other state: pending, offline, busy (call again after "
-                                      "retry_after), blocked (next settles it), unverified, not_found, unknown, and "
-                                      "what a save never sends: local_only (a new file: apply create=true), unbased, "
-                                      "deleted_in_studio, place_ahead. A saved version is another question: studio "
-                                      "action=saved. During Play it returns at once with blocked_by=play: edits go "
-                                      "after Play. check_syntax=true also compiles the files. offline_wait waits for "
-                                      "a sync that dropped for a moment. It never reconnects or takes over anything.",
-                    {**PLACE, **FILE, "paths": {"type": "array", "items": S,
-                                                "description": "every saved file"},
-                     "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
+                                      "rejected for a conflict. Pass every saved file in paths, in one call, however "
+                                      "many (none: what changes lists, or nothing_pending=true). Only in_sync and "
+                                      "applied mean the place has the file. all_synced is false with any other "
+                                      "state: pending, offline, busy (call again after retry_after), blocked (next "
+                                      "settles it), unverified, not_found, unknown, and what a save never sends: "
+                                      "local_only (a new file: apply create=true), unbased, deleted_in_studio, "
+                                      "place_ahead. place_in_sync counts every other file too, null when not known. "
+                                      "A saved version is another question: studio action=saved. During Play it "
+                                      "returns at once: edits go after Play. check_syntax=true also compiles. "
+                                      "offline_wait waits for a sync that dropped for a moment. It never reconnects "
+                                      "or takes over anything.",
+                    {**PLACE, **FILE, "paths": {"type": "array", "items": S},
+                     "timeout": {**N, "description": f"seconds (default and most: {CALL_SECONDS})"},
                      "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0},
-                     "check_syntax": B}),
-    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced, verify_sync and "
-                            "studio saved one by one: compiles the saved files, waits for them and proves that the "
-                            "place holds the same text. Give every changed file in paths (none: the whole place). "
+                     "check_syntax": B, "details": {**B, "description": "class and hashes of each file"},
+                     "offset": {**N, "minimum": 0}}),
+    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced and verify_sync "
+                            "one by one: compiles the saved files, waits for them and proves that the place holds "
+                            "the same text. Give every changed file in paths (none: the whole place). "
                             "verdict is in_place, syntax_error, pending, offline or not_in_place, ok is true only "
                             "with that proof, and next is what to do. save=true needs the user's request and "
                             "confirm=true: after in_place it saves once, never repeats it, and compares the saved "
                             f"version by hash. Past {CALL_SECONDS} s it answers a job_id for studio action=wait.",
-               {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
-                "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
+               {**PLACE, **FILE, "paths": {**A, "items": S},
+                "timeout": {**N, "minimum": 0, "description": f"seconds (default and most: {CALL_SECONDS})"},
                 "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},
-                "save": {**B, "description": "also save the place to Roblox, once"},
+                "save": B,
                 "notes": {**S, "description": "save=true: version note, where the save takes one"}, **CONFIRM}),
     "verify_sync": (tool_verify_sync, "Read-only check that the local files match the last observed place source. "
                                       "in_sync, then the differing files with their sync state, local-only files, "
                                       "scripts without a local file and ambiguous scripts (siblings with the same "
-                                      "name, which never sync). Use it instead of comparing by hand. full=true lists "
-                                      "every ambiguous group and explains each list.",
+                                      "name, which never sync). full=true lists every ambiguous group and explains "
+                                      "each list.",
                     {**PLACE, "limit": {**N, "description": "paths per list (default 20)"}, "full": B}),
     "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the "
                               "Play client. Each call returns only lines new since your previous call (since=0: "
@@ -5924,7 +6166,7 @@ TOOLS = {
                    "place:Query{class=, name=, tag=, under=} lists instances without a loop and one:Read(name) is "
                    "nil, not an error, for a property the class does not have. output has what was printed "
                    "and returned what the script returned, as JSON; truncated and next_offset page the output. It cannot "
-                   "change the file or read another one. "
+                   "change the file or open a second place. "
                    "Paths are dotted names from "
                    "the file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
                    "Enums come by name (Enum.Material.Neon); a property the file keeps under another name is found "
@@ -5956,15 +6198,16 @@ TOOLS = {
                     "code": {**S, "description": "run: Luau text, such as return #place:Query{class=\"MeshPart\"}"},
                     "script": {**S, "description": "run: a .luau file in place of code"},
                     "args": {"type": "array", "items": S, "description": "run: process.args from the second one on"},
+                    "files": {"type": "array", "items": S, "description": "run: files it may require or read"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 50,
-                                "description": "run: seconds the script may take (default 20, up to 50)"},
+                                "description": "run: seconds (default 20)"},
+                    "memory": {"type": "integer", "minimum": 256, "maximum": 1024, "description": "run: MB (default 256)"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
                     "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
                     "class": {**S, "description": "find: exact ClassName; scan: IsA"},
                     "under": {**S, "description": "find, scan: only below this path"},
                     "depth": {**N, "description": "tree: levels (default 2)"},
-                    "limit": {**N, "description": "tree: max nodes (200); find: max matches (100); scan: max rows "
-                                                  "(50, up to 1000)"},
+                    "limit": {**N, "description": "tree: nodes (200); find: matches (100); scan: rows (50, up to 1000)"},
                     "properties": {"type": "array", "items": S,
                                    "description": "get, scan: only these properties. Source comes only when "
                                                   "listed here"},
@@ -5973,26 +6216,25 @@ TOOLS = {
                     "group_by": {**S, "enum": ["value", "match", "class", "property", "parent"],
                                  "description": "scan: counts in place of instances. match counts the first capture "
                                                 "group, or the whole match; parent is the child of under it is in, by name"},
-                    "context": {**N, "description": "scan: characters around each match in Source or a long text "
-                                                    "(default 60, up to 500)"},
+                    "context": {**N, "description": "scan: characters around each match (default 60, up to 500)"},
                     # No default key: a client that fills defaults in would send these with another action.
                     "offset": {"type": "integer", "minimum": PAGE_LIMITS["offset"][0],
                                "maximum": PAGE_LIMITS["offset"][1],
-                               "description": "get, run: Unicode characters of each text value, or of the output, to "
-                                              "skip (default 0). "
-                                              "Pass the answer's next_offset unchanged for the following page"},
+                               "description": "get, run: Unicode characters to skip in each text value or the output "
+                                              "(default 0). Pass next_offset unchanged for the next page"},
                     "max_chars": {"type": "integer", "minimum": PAGE_LIMITS["max_chars"][0],
                                   "maximum": PAGE_LIMITS["max_chars"][1],
-                                  "description": "get, run: Unicode characters of each text value in one page "
-                                                 f"(default {PAGE_CHARS}), or of the output (default 16000)"},
+                                  "description": "get, run: characters in one page of each text value "
+                                                 f"(default {PAGE_CHARS}) or the output (default 16000)"},
                     "decode_attributes": {**B, "description": "get only: true returns typed attributes ({type, value}) "
-                                                              "and attribute_status (default false: attributes come "
-                                                              "undecoded, and only when properties lists them)"},
+                                                              "and attribute_status (default false: undecoded, "
+                                                              "and only when properties lists them)"},
                     "out": {**S, "description": "export: .rbxm file to write, inside the game folder"},
                     "overwrite": {**B, "description": "export: replace an existing out file"},
                     **PLACE}),
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
-    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync.", {**PLACE, "paused": B, "reason": S}),
+    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync. Only confirm=true sends the "
+                   "files saved meanwhile.", {**PLACE, "paused": B, "reason": S, **CONFIRM}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
     "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Works "
                                 "with the place in the observer, open in Studio or closed: source says who answered "
@@ -6020,25 +6262,25 @@ TOOLS = {
                                             "status: sent (applied_in_studio in Studio), partial, refused (the "
                                             "others still go), unknown or not_sent (nothing leaves after an "
                                             "unknown one).",
-                       {**PLACE, **PATH, "properties": O, "edits": EDITS}),
+                       {**PLACE, **PATH, "properties": O, "edits": EDITS, **EXPECT}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
                         "files; for script files already saved use apply create=true). Same editors and answer as "
                         "set_properties. Several: edits [{parent, class, name, properties, source}], up to 100, parents "
                         "first. parent, class and properties beside edits are the defaults.",
-                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS}),
+                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS, **EXPECT}),
     "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has "
                                               "the place (undo restores it while the observer is connected, Ctrl+Z "
                                               "in Studio). confirm is needed every time, also for an instance this "
                                               "session created. Several: paths (up to 100), as they are before "
                                               "the call, with one confirm and the results of set_properties.",
-                        {**PLACE, **PATH, "paths": {**A, "items": S}, **CONFIRM}),
+                        {**PLACE, **PATH, "paths": {**A, "items": S}, **EXPECT, **CONFIRM}),
     "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in "
                                   "the observer or, when Studio has the place, there (no undo here): output, error "
                                   "with line and the return value. Changes replicate to collaborators, so they need "
                                   "confirm, answer like set_properties and must not be repeated before reading the "
                                   "place back. read_only=true runs on the observer's scratch copy "
                                   "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
-                  {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
+                  {**PLACE, "code": S, "read_only": B, "timeout": N, **EXPECT, **CONFIRM}),
     "play_test": (tool_play_test, 'Headless Play from file, source="saved", "last" (last export) or live '
                                   '(default, needs connect). Local DataStores, HTTP off unless allow_http, never '
                                   'saves or publishes. validate_only checks inputs offline. A plain run ends when '
@@ -6301,6 +6543,9 @@ def handle(game, message):
                 detail["action"] = details["action"]
             if name == "update" and detail["code"] == "confirmation_required" and isinstance(details, dict):
                 detail["binaries"] = details.get("binaries", {})
+            if isinstance(details, dict) and isinstance(details.get("stopped"), dict) and "phase" in details["stopped"]:
+                text += "\nstopped: " + compact_json(details["stopped"])
+                text += f"\nmissing: {', '.join(details['missing'])}" if details.get("missing") else ""
             if isinstance(details, dict) and details.get("output") and "output_chars" in details:
                 text += f"\nPrinted before the error ({details['output_chars']} characters):\n{details['output']}"
             if busy:

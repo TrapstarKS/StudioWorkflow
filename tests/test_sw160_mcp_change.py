@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -196,6 +197,65 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(bridge.read_text(self.file), self.before)
         self.assertEqual(bridge.read_text(self.ws.work_file("main", other)), self.before)
         self.wait.assert_not_called()
+
+    def ten(self):
+        """Ten scripts of the place with an edit of each, in the order of the call."""
+        paths = [f"ReplicatedStorage/Part{number}.luau" for number in range(10)]
+        self.post("/changes", scripts=[{**self.record(self.before), "path": path, "metadata": {"instance_id": path},
+                                       "instance_path": path[:-5].replace("/", ".")} for path in paths])
+        self.post("/heartbeat")
+        self.compiler.return_value = {"checked": 10, "ok": True}
+        return [{**self.entry, "path": path, "sha256": bridge.digest(self.before)} for path in paths]
+
+    def files(self, edits):
+        return {edit["path"]: bridge.read_text(self.ws.work_file("main", edit["path"])) for edit in edits}
+
+    def test_an_edit_of_another_editor_in_a_batch_is_named_and_nothing_is_swapped(self):
+        edits, outside = self.ten(), "return 'another editor'\n"
+        seventh = edits[6]["path"]
+
+        def another_editor(*args, **kwargs):
+            self.post("/changes", scripts=[{**self.record(outside), "path": seventh, "metadata": {"instance_id": seventh},
+                                           "instance_path": "ReplicatedStorage.Part6"}])
+            return mock.DEFAULT
+        self.compiler.side_effect = another_editor
+        during = self.invoke(edits=edits)
+        self.compiler.side_effect = None
+        with self.assertRaises((ValueError, mcp.ToolError)) as before:
+            self.invoke(edits=edits)
+        for told in (during["message"], str(before.exception)):
+            self.assertIn(seventh, told)
+        self.assertEqual(self.files(edits), {edit["path"]: outside if edit["path"] == seventh else self.before for edit in edits})
+        self.wait.assert_not_called()
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], 0)
+
+    def test_a_process_that_dies_in_the_middle_of_a_batch_leaves_nothing_to_send(self):
+        edits, original, written = self.ten(), bridge.atomic_write, []
+
+        def write(path, *args, **kwargs):
+            if len(written) == 3:
+                raise SystemExit  # no handler of the command puts the files back
+            written.append(path)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(bridge, "atomic_write", side_effect=write), self.assertRaises(SystemExit):
+            self.invoke(edits=edits)
+        self.assertEqual(list(self.files(edits).values()).count(self.after), 3)
+        for later in (0, 60):
+            self.ws.auto_sync(time.time() + later)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual({row["state"] for row in db.execute("SELECT state FROM autosync WHERE path LIKE '%Part%'")}, {"held"})
+
+    def test_a_file_with_other_line_endings_is_the_same_script(self):
+        self.file.write_bytes(self.before.replace("\n", "\r\n").encode())
+        report = self.invoke(edits=[{"path": self.path, "old": "{\r\n  Delay = 10", "new": "{\r\n  Delay = 12"}])
+        self.assertEqual(report["rollback"], {self.path: "restored"})
+        self.assertEqual(self.file.read_bytes(), self.before.replace("\n", "\r\n").encode())
+        self.wait.side_effect = self.observe
+        self.assertTrue(self.invoke()["ok"])
+        self.assertEqual(bridge.read_text(self.file), self.after, "the place keeps its own line endings")
 
     def test_file_lock_excludes_other_commands(self):
         lock = change.lock_path(self.game, "main", self.path)

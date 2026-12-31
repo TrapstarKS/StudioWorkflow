@@ -45,10 +45,12 @@ def _compact(report):
             result[k] = report[k]
     result.update(_counts(report, ("failed_step", "last_step", "error_count", "frames",
                                    "assets_failed", "asset_failure_count", "asset_retry_count",
-                                   "queue_ms", "elapsed_ms", "timeout_ms", "worker_peak_bytes")))
+                                   "queue_ms", "prepare_ms", "elapsed_ms", "timeout_ms", "worker_peak_bytes", "memory_mb")))
     for key, allowed in (
         ("mode", ("edit", "check", "play")),
         ("worker_mode", ("pooled", "dedicated")),
+        ("stop_reason", ("game_time", "real_time", "memory", "engine_stopped", "lost_output", "process_died",
+                         "asset_authorization", "unknown")),
         ("failure_kind", ("missing_report", "abnormal_exit", "asset_authorization", "timeout")),
         ("os_diagnostic", (*signal.Signals.__members__, *WINDOWS_STATUS.values())),
     ):

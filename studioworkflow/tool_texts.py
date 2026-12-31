@@ -20,7 +20,8 @@ TEXTS = {
         "editing, last write, sync issues. connection requires a matching Edit inventory. observer reports the "
         "process, which can be live while the sync is offline: next then says which of the two it is and what to "
         "call, and sync.heartbeat_age_seconds how long ago anything called in. next also says why a connected sync "
-        "sends nothing (Play, inventory still arriving, paused, blocked files); sync_issues end with the call that "
+        "sends nothing (Play, inventory still arriving, paused, blocked files); edit_refusal says why no edit goes, "
+        "what works and what is blocked meanwhile, and which open Studio stopped the last join; sync_issues end with the call that "
         "settles each file; held lists the files that a hold keeps, and any of them refuses a Team Create save; version is "
         "this server's. With bridge_error, observer.offline_reads=true permits local "
         "reads only. Check connection and edit_state before editing. A process or missing heartbeat alone does not "
@@ -33,9 +34,11 @@ TEXTS = {
         "observer works without Studio. Restores a stopped bridge without replacing a live observer "
         "(bridge_started). Uses the account signed in to Studio. Never use take_over. Leave active Play running. For "
         'separate work without connect use play_test source="saved" or rbxl_query on a file. Waits up to timeout s '
-        "for the join, which goes on by itself afterwards (status tells). An observer binary older than its source "
-        "is rebuilt first, in the background: rebuilding=true in the answer means call connect again in about a "
-        "minute."),
+        "for the join, which goes on by itself afterwards: studio action=wait with the job_id of the answer, or status, "
+        "tells how it ended. A connect while another one runs, also one of another session, waits for that one and "
+        "answers with its state. waiting names the Studio (PID) that may have the place: the observer joins by itself once "
+        "it leaves, so do not repeat the call. An observer binary older than its source is rebuilt first, in the background: "
+        "rebuilding=true in the answer means call connect again in about a minute."),
     "studio": (
         "Keep Play running during edits and checks. Use studio_call with an explicit target. Get separate user "
         "approval for each action. Open reuses a verified plugin and never stops an observer. The save action never "
@@ -66,7 +69,8 @@ TEXTS = {
         "prove script files. close saves the same way first when it has to. Without a save tool it does not close a "
         "place with no script edit on record, and on Windows it can wait up to 300 s for the autosave of a pending "
         "one. An open, resolve_save or close, and on macOS a save, that takes more than 50 s goes on and answers state=running with a job_id; "
-        "background=true answers so at once. Poll action=wait with that job_id and the same place. wait is 0 to 50 "
+        "background=true answers so at once. Poll action=wait with that job_id and the same place. After a restart of "
+        "this server the record of the place still answers for its last operation (recorded=true). wait is 0 to 50 "
         "seconds."),
     "change": (
         "Replace unique text in clean Edit-mode scripts after staged syntax checks. sync must match auto_sync. save "
@@ -98,8 +102,10 @@ TEXTS = {
         "offline)."),
     "wait_synced": (
         "After saving script files: wait until the edits are applied to the live place or rejected for a conflict. "
-        "Saved several files? Pass them all in paths (one call waits for every file at once; do not call it once per "
-        "file or in parallel); with neither path nor paths it takes every file that changes lists, and when that "
+        "Saved several files? Pass them all in paths, up to 20,000 (one call waits for every file at once; do not call "
+        "it once per file or in parallel). Past 200 the answer has count, by_state and only the files that need "
+        "attention. details=true gives class, parent path, hashes, syntax and inventory revision of each file, by pages "
+        "(next_offset as offset); with neither path nor paths it takes every file that changes lists, and when that "
         "lists none it answers nothing_pending=true with all_synced=false, since no file was compared. During Play "
         "it returns at once with blocked_by=play (edits are sent after Play). check_syntax=true also compiles the "
         "files like loadstring and reports syntax errors (use it after larger edits). While the sync is offline it "
@@ -114,8 +120,11 @@ TEXTS = {
         "says so. not_found, unverified (the place is not observed now, or the path was not seen in it), blocked "
         "(with the call that settles it in next; also an equal text whose script was replaced in the place), busy "
         "(the local index was locked and nothing was read: call again after retry_after), pending and offline do not "
-        "mean the place has the file either, and all_synced is false with any of them. inventory (state, "
-        "age_seconds) comes with every dated answer."),
+        "mean the place has the file either, and all_synced is false with any of them. place_in_sync tells about the "
+        "whole place: true, false, or null with the reason in place_unknown. inventory "
+        "(state, age_seconds) comes with every dated answer. In state updating the list of scripts is still arriving: "
+        "updating counts what came, of how many when that is known, and since when, and nothing is complete until it "
+        "ends."),
     "verify_sync": (
         "Check that the local files match the place: compares every file in studio/<place>/Files with the last "
         "observed place source and lists differing files (with their sync state), local-only files, scripts without "
