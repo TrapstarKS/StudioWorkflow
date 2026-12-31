@@ -166,7 +166,7 @@ def _problem(error, phase):
         retryable = True
     elif isinstance(error, _ReceiptUnconfirmed):
         code, message = "save_unconfirmed", str(error)
-        action = "Inspect Studio and studio action=saved with paths. Do not resend the save or close automatically."
+        action = "studio action=resolve_save reads the saved versions and settles it. Do not resend the save or close."
     elif isinstance(error, _NeedsAccessibility):
         code, message = "accessibility_required", str(error)
         action = "Allow it in System Settings, or wait for the plugin to connect, then retry."
@@ -192,8 +192,8 @@ def _serialized(action):
         def run(workspace, place, *args, **kwargs):
             try:
                 with studio_lifecycle.operation(workspace, place, action) as current:
-                    if action == "save" and studio_lifecycle.blocks_studio_save(current.data):
-                        result = observer_save.previous_unconfirmed(place)
+                    if action == "save" and current.data.get("unconfirmed_receipt"):
+                        result = observer_save.previous_unconfirmed(place, current.data.get("receipt_via"))
                     elif action == "close" and studio_lifecycle.blocks_studio_save(current.data):
                         result = {"place": place, "pids": [], "state": "not_saved", "safe_to_close": False,
                                   **_problem(_ReceiptUnconfirmed("Previous save unconfirmed. No save or close sent."),
@@ -1253,8 +1253,8 @@ def mcp_save(place, place_id, notes=None, *, progress=None, before_save=None, _a
                     "action": "Inspect Studio and its dialogs.", "phase": "saving", "retryable": False}
         return {**result, "state": "unconfirmed", "message": "Studio did not provide a verified save receipt.",
                 "code": "invalid_save_receipt" if received else "save_unconfirmed", "phase": "saving",
-                "action": "Check studio action=saved before retrying.", "retryable": False,
-                "note": "Studio may have saved. Check the saved version before retrying. No second save was sent."}
+                "action": observer_save.SETTLE, "retryable": False,
+                "note": "Studio may have saved. No second save was sent."}
     result["state"] = MCP_STATES[status]
     if status not in ("Saved", "NotNeeded"):
         result.update(code="save_" + result["state"], action="Check the selected Studio and its dialogs.",
@@ -1303,7 +1303,7 @@ def _lost_save_route(workspace, place):
         observer_save.require_studio_route(workspace, place)
     except (_StudioUnsafe, *_INSPECTION_ERRORS, AttributeError, IndexError, TypeError):
         return {"place": place, "via": "studio-mcp", "state": "unconfirmed", "code": "save_unconfirmed",
-                "receipt_confirmed": False, "safe_to_close": False, "retryable": False,
+                "receipt_confirmed": False, "safe_to_close": False, "retryable": False, "action": observer_save.SETTLE,
                 "note": "Cannot verify the original Edit session. Do not repeat the save or close Studio."}
     return None
 
@@ -1321,7 +1321,7 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
         except (_StudioUnsafe, *_INSPECTION_ERRORS):
             result = {"place": place, "state": "unconfirmed", "via": "studio-mcp", "code": "invalid_save_receipt",
                       "message": "Cannot verify the receipt against the original session and version.",
-                      "phase": "saving", "retryable": False, "action": "Check studio action=saved before retrying."}
+                      "phase": "saving", "retryable": False, "action": observer_save.SETTLE}
         return _lost_save_route(workspace, place) or result
     if (result.get("code") != "save_unconfirmed" or before["script_edits"] != "pending"
             or before["created_at"] > sent or before["last_edit_at"] > sent):
@@ -1475,7 +1475,8 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
                 nonlocal sent
                 if phase == "saving" and hasattr(workspace, "database"):
                     observer_save.require_studio_route(workspace, place)
-                studio_lifecycle.phase(workspace, place, phase)
+                studio_lifecycle.phase(workspace, place, phase, **(
+                    {"scripts": observer_save.asked_scripts(workspace, place)} if phase == "saving" else {}))
                 report.update(phase, **fields)
                 if phase == "saving":
                     sent = time.time()
@@ -1567,6 +1568,7 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
         selection.verify(workspace, place)
         if hasattr(workspace, "database"):
             observer_save.require_studio_route(workspace, place)
+        studio_lifecycle.phase(workspace, place, "saving", scripts=observer_save.asked_scripts(workspace, place))
         attempted = True
         try:
             if _mac_action("save", selection.window) != "clicked":
@@ -1590,7 +1592,7 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
             return {**result, "state": "needs_user_action",
                     "note": str(error) if isinstance(error, _StudioUnsafe) else _INSPECTION_NOTE}
     return {**result, "state": "unconfirmed",
-            "note": "Check Studio dialogs and the saved version before retrying. No second save was sent."}
+            "note": f"Check Studio dialogs. No second save was sent. {observer_save.SETTLE}"}
 
 
 def _script_edits(status):

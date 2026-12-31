@@ -539,7 +539,7 @@ class RealBridgeTests(live.LiveCase):
     def test_a_save_held_back_by_another_one_names_what_tells_its_outcome(self):
         self.local("return 1\n")
         record = self.ws.state / "studio-main.state.json"
-        for via, settles in (("team-create", True), ("studio-mcp", False)):
+        for via in ("team-create", "studio-mcp"):
             asked, ended = threading.Event(), threading.Event()
 
             def other():
@@ -561,7 +561,7 @@ class RealBridgeTests(live.LiveCase):
                 self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "save_unknown", "not_asked"), result)
                 self.assertTrue(result["next"].startswith("Do not save again."))
             self.assertNotIn("resolve_save", during["next"])
-            self.assertEqual("resolve_save" in after["next"], settles, via)
+            self.assertIn("resolve_save", after["next"], via)
 
     def test_an_edit_is_finished_when_the_editor_confirms_it(self):
         self.local("return 2\n")

@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import test_mcp_studio_session as sessions
 import test_observer_save as observer
-from studioworkflow import edit_owner, mcp, studio, studio_lifecycle
+from studioworkflow import edit_owner, mcp, observer_save, studio, studio_lifecycle
 
 
 class PendingClose(observer.ObserverCase):
@@ -111,3 +111,55 @@ class PendingClose(observer.ObserverCase):
         self.sent.assert_called_once_with("save_place", {"studio_id": "first"})
         self.transport.request.assert_not_called()
         self.terminate.assert_not_called()
+
+    def lose_studio_reply(self):
+        self.handoff_to_plugin()
+        self.sent.side_effect = TimeoutError
+        with self.assertRaisesRegex(mcp.ToolError, "resolve_save"):
+            self.direct("save_place", "first")
+        self.assert_pending("studio-mcp")
+        with self.ws.connect() as db:
+            self.scripts = observer_save._scripts(db, "main")
+        self.assertTrue(self.scripts)
+        self.native._studio = self.proxy  # a lost answer closes the connection
+        asked = studio_lifecycle.status(self.ws, "main")["save_requested_at"]
+        self.versions = {17: (asked - 600, self.scripts)}
+        self.enterContext(patch.object(observer_save, "_LANDED_SECONDS", 0))
+        self.enterContext(patch.object(observer_save, "_saved_versions", side_effect=lambda *_: [
+            observer_save._Version(number, at, at) for number, (at, _) in sorted(self.versions.items(), reverse=True)]))
+        self.enterContext(patch.object(observer_save, "_scripts_of", side_effect=lambda ws, place, n: self.versions[n][1]))
+        return asked
+
+    def resolve(self):
+        return mcp.call_tool(self.native, "studio", {"action": "resolve_save", "place": "main"})
+
+    def test_a_studio_save_whose_answer_was_lost_after_it_is_found_by_its_content(self):
+        asked = self.lose_studio_reply()
+        with self.assertRaisesRegex(mcp.ToolError, "nothing was sent"):
+            self.direct("save_place", "first")
+        self.versions[18] = (asked + 3, self.scripts)
+        result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["receipt_confirmed"]), ("saved", 18, False))
+        self.assertEqual(self.resolve()["state"], "nothing_to_resolve")
+        self.sent.assert_called_once_with("save_place", {"studio_id": "first"})
+        self.transport.request.assert_not_called()
+
+    def test_a_studio_save_that_never_landed_allows_one_more(self):
+        self.lose_studio_reply()
+        result = self.resolve()
+        self.assertEqual((result["state"], result["reason"]), ("not_saved", "no_version_since_the_request"))
+        self.assertIn("dialog in Studio", result["next"])
+        self.sent.assert_called_once()
+        self.sent.side_effect = None
+        self.assertEqual(self.direct("save_place", "first")["status"], "Saved")
+
+    def test_a_newer_version_with_other_scripts_does_not_settle_a_studio_save(self):
+        asked = self.lose_studio_reply()
+        self.versions[18] = (asked + 3, {path: "0" * 64 for path in self.scripts})
+        result = self.resolve()
+        self.assertEqual((result["code"], result["newest_version"]), ("saved_scripts_differ", 18))
+        self.assert_pending("studio-mcp")
+        for tool in ("save_place", "close_place"):
+            with self.assertRaisesRegex(mcp.ToolError, "resolve_save"):
+                self.direct(tool, "first")
+        self.sent.assert_called_once()

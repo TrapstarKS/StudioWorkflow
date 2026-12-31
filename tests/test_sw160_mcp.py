@@ -299,15 +299,22 @@ class WorkspaceCase(unittest.TestCase):
         replies += [{"structuredContent": {"status": "Saved"}},
                     {"structuredContent": valid, "content": [{"type": "text", "text": '{"status":"Failed"}'}]},
                     {"content": [{"type": "text", "text": '{"status":"Busy","status":"Saved","version":8}'}]}]
+        record = self.game.state / "studio-main.state.json"
         for reply in replies:
             with self.subTest(reply=reply):
+                record.unlink(missing_ok=True)
                 proxy.request.reset_mock()
                 proxy.request.return_value = reply
                 self.assertTrue(self.native()["isError"])
                 self.assertTrue(mcp.studio_lifecycle.status(self.game, "main")["unconfirmed_receipt"])
                 self.assertTrue(self.native("close_place")["isError"])
                 proxy.request.assert_called_once()
+        proxy.request.reset_mock()
         proxy.request.return_value = {"content": [{"type": "text", "text": '{"status":"NotNeeded"}'}]}
+        refused = self.native()  # A second save would hide what became of the first.
+        self.assertIn("resolve_save", refused["content"][0]["text"])
+        proxy.request.assert_not_called()
+        record.unlink()
         self.assertNotIn("isError", self.native())
         self.assertNotIn("unconfirmed_receipt", mcp.studio_lifecycle.status(self.game, "main"))
 
@@ -363,6 +370,7 @@ class WorkspaceCase(unittest.TestCase):
             for answer in (failed, {"structuredContent": failed}, dict(failed, isError="true"),
                            studio.StudioMCPError(marker)):
                 with self.subTest(tool=tool, answer=type(answer).__name__):
+                    (self.game.state / "studio-main.state.json").unlink(missing_ok=True)
                     proxy.request.reset_mock()
                     proxy.request.side_effect = [answer]
                     report = self.native(tool)

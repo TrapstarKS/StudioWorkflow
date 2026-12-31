@@ -237,6 +237,8 @@ class Game:
             raise edit_owner.refusal(owner, ToolError, note=mcp_route.NOT_SENT)
         if owner.source == edit_owner.PLUGIN:
             raise NotLive("Studio plugin session, no observer instance API")
+        if writing:
+            refuse_unsettled_save(self, place)
         body = json.dumps({"op": operation, **{k: v for k, v in fields.items() if v is not None}}).encode()
         request = urllib.request.Request(f"http://127.0.0.1:{port}/", data=body, method="POST",
                                          headers=observer_save.headers(self.key()))
@@ -1953,7 +1955,8 @@ def instance_edit(game, place, saved):
 # What a save answer leaves to do. A lost answer never authorizes a second request.
 SAVE_NEXT = {
     "unconfirmed": ("The save was asked once and its answer was lost, so Studio may have saved. Do not ask again: "
-                    "studio action=saved shows the latest saved version, and with paths which files it holds."),
+                    "studio action=resolve_save reads the saved versions and settles it. After it studio action=saved "
+                    "with paths shows which files a version holds."),
     "waiting_for_autosave": ("Nothing was saved by this call. studio action=saved says when a saved version follows "
                              "the last script edit, and with paths it proves by hash that the version holds them."),
     "unverified": ("Nothing was saved by this call and nothing was compared, so do not report the place as saved. "
@@ -1990,7 +1993,9 @@ def save_answer(game, place, result):
     if result.get("proof") == change.CLOUD_VERSION_PROOF or state == "saved" and (
             result.get("via") == "file_menu" or result.get("receipt_confirmed", True) is not True):
         result.update(receipt_confirmed=False, instance_edits_verified=False, safe_to_close=False, retryable=False)
-        result["next"] = ("The save receipt is unconfirmed. Do not ask again. A later cloud version alone "
+        result["next"] = ("The save receipt is unconfirmed. Do not ask again"
+                          + (". " if result.get("via") == "file_menu" else ": studio action=resolve_save settles it. ")
+                          + "A later cloud version alone "
                           "cannot identify the writer or confirm notes, instance edits or script contents. "
                           "Use studio action=saved with paths and version to compare scripts by SHA-256.")
         edited = LIVE_EDITS.get((str(getattr(game, "root", "")), place))
@@ -5098,6 +5103,13 @@ def refuse_while_closing(game, place):
         raise error
 
 
+def refuse_unsettled_save(game, place):
+    if studio_lifecycle.holds_edits(game, place):
+        error = ToolError(f"{observer_save.EDITS_WAIT} {mcp_route.NOT_SENT} {observer_save.SETTLE}")
+        error.details = {"code": "save_unconfirmed", "action": observer_save.SETTLE}
+        raise error
+
+
 def remember_studio_places(game, a, args, result):
     # Keep only the IDs from the last explicit page on this connection.
     templates = str(args.get("source", "")).lower() in ("template", "templates")
@@ -5303,7 +5315,10 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patien
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
             if name in studio_session.EDITS and not local and not reads:
-                refuse_while_closing(game, studio_alias(game, studio_place_id(row["placeId"])))
+                target = studio_alias(game, studio_place_id(row["placeId"]))
+                refuse_while_closing(game, target)
+                if not {arguments.get(field) for field in studio_session.MODEL_FIELDS} & {"Server", "Client"}:
+                    refuse_unsettled_save(game, target)
             studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
                              edit_only=edit_only)
             checked = True
@@ -5357,7 +5372,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
             if name == "close_place":
                 return send_studio(game, proxy, name, arguments, operation=operation)
             try:
-                result = send_studio(game, proxy, name, arguments, operation=operation)
+                result = send_studio(game, proxy, name, arguments, operation=operation,
+                                     scripts=None if local else observer_save.asked_scripts(game, place))
                 require_studio(proxy, game)
                 state = MCP_STATES[result["status"]]
                 if state not in ("saved", "nothing_new"):
@@ -5371,8 +5387,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
                 operation.finish({"via": "studio-mcp", "state": state})
                 return result
             except Exception:
-                error = ToolError("Studio save unconfirmed. Inspect Studio and the saved version. "
-                                  "Do not repeat the save, close Studio or reconnect.")
+                error = ToolError("Studio save unconfirmed. Do not repeat the save, close Studio or reconnect. "
+                                  + ("Inspect Studio and the file." if local else observer_save.SETTLE))
                 error.details = {"code": "save_unconfirmed", "action": str(error)}
                 raise error from None
         finally:
@@ -5429,11 +5445,11 @@ def direct_save_receipt(reply, text):
     return value
 
 
-def send_studio(game, proxy, name, arguments, *, operation=None):
+def send_studio(game, proxy, name, arguments, *, operation=None, scripts=None):
     if name in ("save_place", "close_place") and operation is None:
         raise ToolError("Saving or closing requires a verified target and a lifecycle operation.")
     if name == "save_place":
-        operation.update("saving")
+        operation.update("saving", scripts=scripts)
     try:
         return send_verified_studio(game, proxy, name, arguments)
     except (ToolError, RuntimeError, ValueError) as error:

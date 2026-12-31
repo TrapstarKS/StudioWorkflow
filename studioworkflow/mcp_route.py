@@ -602,6 +602,7 @@ def write_studio(host, game, place, operation, fields, absent):
                              "unlike a script file. connect joins without Studio, and studio action=open opens it. "
                              "Ask before either.") from absent
     host.refuse_while_closing(game, place)
+    host.refuse_unsettled_save(game, place)
     other = None
     try:
         if operation == "run":

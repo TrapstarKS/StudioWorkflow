@@ -5,11 +5,12 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, mcp, observer_save, studio, studio_lifecycle
+from studioworkflow import bridge, change, mcp, new_scripts, observer_save, studio, studio_lifecycle
 
 try:
     from tests import test_observer_save as base
@@ -247,12 +248,91 @@ class ResolveTests(base.ObserverCase):
         self.assertEqual(studio_lifecycle.status(self.ws, "main")["save_requested_at"], self.asked)
         self.assertEqual(self.resolve()["state"], "saved")
 
-    def test_a_studio_receipt_keeps_its_own_rules(self):
+    def test_a_save_that_studio_was_asked_for_tells_no_observer(self):
         self.rewrite(receipt_via="studio-mcp")
         result = self.resolve()
-        self.assertEqual((result["state"], result["code"]), ("blocked", "studio_receipt"))
+        self.assertEqual((result["state"], result["version"]), ("saved", 18))
+        self.assertNotIn("observer", result)
+        self.assertFalse(self.waiting() or self.told)
+
+    def test_a_version_with_other_scripts_is_named_and_never_accepted(self):
+        for via in ("team-create", "studio-mcp"):
+            with self.subTest(via=via):
+                self.rewrite(receipt_via=via)
+                self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+                result = self.resolve()
+                self.assertEqual((result["code"], result["newest_version"]), ("saved_scripts_differ", 18))
+                self.assertNotIn("version", result)
+                self.assertTrue(self.waiting())
+
+    def test_a_version_between_the_request_and_the_newest_is_not_called_the_newest(self):
+        self.versions[19] = (self.asked + 60, {self.path: "0" * 64})
+        result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["newest_version"]), ("saved", 18, 19))
+        self.assertIn("Version 19 is newer", result["next"])
+
+    def local_edit(self):
+        file = self.ws.work_file("main", self.path)
+        file.write_text(self.after, encoding="utf-8")
+        return bridge.digest(self.after)
+
+    def queued(self):
+        with self.ws.connect() as db:
+            return db.execute("SELECT count(*) FROM operations").fetchone()[0]
+
+    def test_an_edit_waits_for_the_lost_answer_and_goes_once_it_is_settled(self):
+        wanted = self.local_edit()
+        with self.assertRaises(bridge.ApplyConflict) as refused:
+            self.ws.queue_apply("main", self.path)
+        self.assertEqual(refused.exception.details["code"], "save_unconfirmed")
+        self.assertIn("resolve_save", str(refused.exception))
+        self.ws.config["auto_sync"] = True
+        self.assertEqual(self.ws.queue_apply("main", self.path, automatic=True, expected_hash=wanted), {"state": "waiting"})
+        file, = self.ws._wait_answer("main", [self.path])["files"]
+        self.assertEqual((file["state"], "resolve_save" in file["detail"]), ("blocked", True))
+        def changed():
+            with self.ws.connect() as db:
+                change.source(self.ws, db, "main", self.path)
+        for refuse in (changed, lambda: mcp.refuse_unsettled_save(self.game, "main"),
+                       lambda: new_scripts.plan(self.ws, "main", ["ReplicatedStorage/New.luau"])):
+            with self.assertRaisesRegex((ValueError, mcp.ToolError), "resolve_save"):
+                refuse()
+        self.assertEqual(self.queued(), 0)
+        self.assertEqual(self.resolve()["state"], "saved")
+        self.assertEqual(self.ws.queue_apply("main", self.path, automatic=True, expected_hash=wanted)["state"], "queued")
+
+    def test_edits_go_again_where_only_a_newer_version_can_settle_the_save(self):
+        self.local_edit()
+        self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+        self.assert_still_blocked("saved_scripts_differ")
+        self.assertEqual(self.ws.queue_apply("main", self.path)["state"], "queued")
+        self.assertEqual(self.save()["code"], "previous_save_unconfirmed")
         self.assertTrue(self.waiting())
-        self.reader.assert_not_called()
+
+    def test_a_save_that_a_call_still_waits_for_holds_only_the_automatic_edits(self):
+        self.resolve()
+        asked, ended = threading.Event(), threading.Event()
+
+        def other():
+            with studio_lifecycle.operation(self.ws, "main", "save") as operation:
+                operation.update("saving", via="team-create")
+                asked.set()
+                ended.wait(10)
+                operation.finish({"via": "team-create", "state": "saved", "receipt_confirmed": True})
+        saving = threading.Thread(target=other)
+        saving.start()
+        self.assertTrue(asked.wait(10))
+        seen = [studio_lifecycle.holds_edits(self.ws, "main", going=going) for going in (True, False)]
+        ended.set()
+        saving.join(10)
+        self.assertEqual(seen, [True, False])
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main", going=True))
+
+    def test_a_damaged_record_holds_no_edit_that_nothing_could_release(self):
+        (self.ws.state / "studio-main.state.json").write_bytes(b"\0" * 64)
+        self.assertFalse(studio_lifecycle.holds_edits(self.ws, "main"))
+        with self.assertRaises(studio_lifecycle.InvalidState):
+            studio.save_place(self.ws, "main")
 
     def test_the_cli_reports_a_block_as_a_failure(self):
         self.reader.side_effect = observer_save._Blocked("studio_account_unavailable")

@@ -293,7 +293,7 @@ def save(core, game, a, place, paths, report, edited):
     if stand_in:
         report.update(next="This call saved nothing. This version holds the files. No instance edit is proven."
                       if report["ok"] else STAND_IN, verdict="content_saved" if report["ok"] else "not_saved")
-    elif not confirmed and receipt.get("via") == observer_save.VIA:  # its block stays until the versions settle it
+    elif not confirmed and receipt.get("via") in (observer_save.VIA, observer_save.STUDIO):  # blocked until it is settled
         report["next"] = f"{SETTLE} {report['next'].removeprefix(NEVER_AGAIN)}"
     return report
 
@@ -302,7 +302,7 @@ def held_back(core, status):
     """What tells the outcome of the save that holds this one back."""
     if status.get("active") and status.get("phase") in ("saving", "confirming_saved_version"):
         return f"{NEVER_AGAIN}Another call is saving this place now. After it, {COMPARE.removeprefix(NEVER_AGAIN)}"
-    return SETTLE if core.studio_lifecycle.blocks_studio_save(status) else COMPARE  # only Team Create saves are settled
+    return SETTLE
 
 
 def reads(paths):

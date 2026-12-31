@@ -419,9 +419,8 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
             team = lifecycle.get("receipt_via") == "team-create"
             row["next"] = (f"Save receipt unconfirmed for {place}. Do not repeat save{',' if not team else ' or'} close "
                            f"Studio{' or reconnect' if not team else ''}. "
-                           "After any pending operation, inspect Studio and use studio action=saved with paths "
-                           "to verify script hashes only. Check instance edits separately. A save asked through Team "
-                           "Create is settled by studio action=resolve_save, which saves nothing.")
+                           "After any pending operation studio action=resolve_save settles it and saves nothing. "
+                           "studio action=saved with paths verifies script hashes only. Check instance edits separately.")
             receipt_advice = receipt_advice or row["next"]
         owner = edit_owner.read(game, place, observer=observer)
         row.update(owner.public(

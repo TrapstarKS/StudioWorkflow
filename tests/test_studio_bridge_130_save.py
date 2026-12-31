@@ -242,6 +242,8 @@ class AutosaveFallbackTest(AutosaveCase):
             for options in ({}, {"autosave_wait": 300}, {"wait": 600}):
                 with self.subTest(reply=reply, options=options):
                     self.events.clear()
+                    # A lost answer blocks the next save, and each case is the first one.
+                    (self.workspace.state / "studio-main.state.json").unlink(missing_ok=True)
                     self.open_studio([OPEN], tools=replies.TOOLS, saved=reply)
                     result = self.save(**options)
                     self.assertEqual((result["state"], result["via"]), (expected, "studio-mcp"))

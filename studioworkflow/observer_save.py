@@ -20,11 +20,14 @@ from .config import MAX_PLACE_ID, read_config
 
 
 VIA = "team-create"
+STUDIO = "studio-mcp"
 _TERMINAL = ("studio-open", "stopped", "handed-over-to-studio", "exited")
 _UPDATE = "Update StudioWorkflow and its studioworkflow-tc binary together. Coordinate a restart with the session owner."
 _INSPECT = "Inspect status, sync and history. No automatic retry, disconnect or switch to Studio."
 _UNKNOWN = ("A save may have occurred. Do not resend or close. studio action=resolve_save reads the saved versions "
             "and settles it.")
+SETTLE = "Do not save again or close. studio action=resolve_save reads the saved versions and settles it."
+EDITS_WAIT = "A save of this place has no receipt, so edits wait: they would hide which version it made."
 _TELL = ("The observer still holds an earlier save, so nothing was sent. studio action=resolve_save tells it how that one "
          "ended and saves nothing.")
 RESUME = ("With the user's permission pause_sync paused=false resumes it: with place a pause of this place, without place "
@@ -67,7 +70,8 @@ _SYNC = {
     "mirror_changed": "The mirror changed during save checks. Inspect changes and verify_sync.",
 }
 _RETRYABLE = ("too_soon", "sync_pending", "observer_busy")
-_LATER = "Ask again after Team Create saved the place once more by itself, which follows an edit."
+_LATER = ("Ask again after Team Create saved the place once more by itself, which follows an edit, or after the user saved "
+          "it in Studio. Edits are sent again until then.")
 _UNRESOLVED = {
     "too_soon": "It can still land. Ask again three minutes after the request.",
     "sync_pending": "The scripts that the place has now were not compared, and only they can prove more: connect, wait "
@@ -78,6 +82,9 @@ _UNRESOLVED = {
                               + _LATER,
     "saved_scripts_differ": "There are versions after the request, but none holds the scripts of the request or of the "
                             "place now, so nothing proves what became of it. " + _LATER,
+    "observer_update_required": "The reader of saved versions is missing or older: update binaries_only=true replaces it.",
+    "studio_account_unavailable": "Reading saved versions takes the account of a Roblox Studio signed in on this computer, "
+                                  "and no Open Cloud key. Sign in to Studio, then ask again.",
 }
 HELD_SHOWN = 20
 _MAX_REPLY = 8192
@@ -181,8 +188,8 @@ def _listed(held):
     return held if good else ()
 
 
-def previous_unconfirmed(place):
-    return _answer(place, "blocked", "previous_save_unconfirmed")
+def previous_unconfirmed(place, via=None):
+    return {**_answer(place, "blocked", "previous_save_unconfirmed"), "via": via or VIA}
 
 
 def confirmed(result, place):
@@ -248,9 +255,10 @@ def _receipt(place, response, expected, *, sync_details=False):
 
 
 class _Blocked(ValueError):
-    def __init__(self, code, held=(), *, reason=None):
+    def __init__(self, code, held=(), *, reason=None, **fields):
         super().__init__(code)
         self.held = held
+        self.fields = fields
         self.sync = {"reason": reason, "dispatch": "not_sent"} if reason else None
 
 
@@ -448,16 +456,14 @@ def try_save(ws, place, notes, progress, process_started, calls):
     attempted = False
     try:
         with studio_lifecycle.operation(ws, place, "save") as operation:
-            if studio_lifecycle.blocks_studio_save(operation.data):
-                return previous_unconfirmed(place)
+            if operation.data.get("unconfirmed_receipt"):
+                return previous_unconfirmed(place, operation.data.get("receipt_via"))
             if getattr(operation.owner, "config", ws.config) != ws.config:
                 raise _Blocked("workspace_changed")
             record = _owner(ws, place, operation)
             if record is None:
                 _bind_studio(ws, place, operation)
                 return None
-            if operation.data.get("unconfirmed_receipt"):
-                return previous_unconfirmed(place)
             if notes not in (None, ""):
                 raise _Blocked("unsupported_notes")
             if calls and calls.gave_up():
@@ -612,19 +618,34 @@ def _digest(scripts):
 def _inventory(ws, place):
     """The scripts of the place now, or None when no complete and settled inventory tells."""
     with ws.connect() as db:
-        db.execute("BEGIN")
-        session = db.execute("SELECT complete,heartbeat FROM sessions WHERE place=?", (place,)).fetchone()
-        # An observer that was killed leaves a complete inventory of the past.
-        if (not session or session["complete"] != 1
-                or time.time() - session["heartbeat"] >= ws.config["heartbeat_timeout_seconds"]) or db.execute(
-                "SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain') LIMIT 1",
-                (place,)).fetchone():
-            return None
-        return _scripts(db, place)
+        return _place_scripts(db, ws.config, place)
+
+
+def _place_scripts(db, config, place):
+    db.execute("BEGIN")
+    session = db.execute("SELECT complete,heartbeat FROM sessions WHERE place=?", (place,)).fetchone()
+    # An observer that was killed leaves a complete inventory of the past.
+    if (not session or session["complete"] != 1
+            or time.time() - session["heartbeat"] >= config["heartbeat_timeout_seconds"]) or db.execute(
+            "SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain') LIMIT 1",
+            (place,)).fetchone():
+        return None
+    return _scripts(db, place)
 
 
 def _scripts(db, place):
     return dict(db.execute("SELECT path,hash FROM scripts WHERE place=?", (place,)).fetchall())
+
+
+def asked_scripts(ws, place):
+    """The digest of the scripts that Studio is asked to save, or None: then only the place can settle a lost answer."""
+    try:
+        with closing(sqlite3.connect((ws.state / "index.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            db.row_factory = sqlite3.Row
+            scripts = _place_scripts(db, ws.config, place)
+    except (AttributeError, KeyError, OSError, ValueError, sqlite3.Error):
+        return None
+    return None if scripts is None else _digest(scripts)
 
 
 def _settle_observer(ws, place, process_started):
@@ -674,7 +695,7 @@ def _tell_settled(ws, record, port, process_started):
 
 
 def resolve(ws, place, progress, process_started):
-    """Settles a Team Create save without a receipt by reading the newest saved version. Never asks for a save."""
+    """Settles a save without a receipt, of Team Create or of Studio, by reading the saved versions. Never asks for a save."""
     with studio_lifecycle.operation(ws, place, "resolve_save") as operation:
         if not operation.data.get("unconfirmed_receipt"):
             result = dict(place=place, state="nothing_to_resolve", ok=True, next="No save of this place waits for a receipt.")
@@ -686,7 +707,7 @@ def resolve(ws, place, progress, process_started):
             try:
                 result = _resolve(ws, place, operation, progress, process_started)
             except _Blocked as error:
-                result = _unresolved(place, str(error))
+                result = {**_unresolved(place, str(error)), **error.fields}
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error,
                     subprocess.SubprocessError):
                 result = _unresolved(place, "saved_version_unreadable")
@@ -718,21 +739,21 @@ def _asked(record):
 
 
 def _resolve(ws, place, operation, progress, process_started):
-    if not studio_lifecycle.blocks_studio_save(operation.data):
-        raise _Blocked("studio_receipt")  # Studio reports its own saves. Its window and dialogs tell the outcome.
     first, last = _asked(operation.data)
     progress.update("reading_saved_versions")
     versions = _saved_versions(ws, place, last if first is None else first)
     if first is not None and versions[0].latest < first:
         if time.time() - last < _LANDED_SECONDS:
             raise _Blocked("too_soon")
-        return _settled(ws, place, operation, process_started, versions[0], dict(
+        dialog = "Look for an open dialog in Studio first. " if operation.data.get("receipt_via") == STUDIO else ""
+        return _close_receipt(ws, place, operation, process_started, versions[0], dict(
             state="not_saved", reason="no_version_since_the_request",
-            next=f"Version {versions[0].number}, the newest, is from before the request. "
+            next=f"Version {versions[0].number}, the newest, is from before the request. {dialog}"
                  "The place may be saved again, once, with studio action=save."))
     later = [version for version in versions if version.earliest >= last]
     if not later:
-        raise _Blocked("request_time_unknown" if first is None else "version_time_uncertain")
+        raise _Blocked("request_time_unknown" if first is None else "version_time_uncertain",
+                       newest_version=versions[0].number)
     asked, now = operation.data.get("save_scripts"), _inventory(ws, place)
     if asked is None and now is None:
         raise _Blocked("sync_pending")
@@ -744,23 +765,28 @@ def _resolve(ws, place, operation, progress, process_started):
             break
     else:
         # Without the place, only the scripts of the request were looked for. A later version can hold those of now.
-        raise _Blocked("sync_pending" if now is None else "saved_scripts_differ")
+        raise _Blocked("sync_pending" if now is None else "saved_scripts_differ", newest_version=versions[0].number)
     changed = [] if now is None else sorted(path for path in now.keys() | saved.keys() if now.get(path) != saved.get(path))
     result = dict(state="saved", scripts=len(saved), different=len(changed), paths=changed[:20])
     result["next"] = (f"Version {version.number} was made after the request and holds every script "
                       + ("that the place had then" if saved != now else "of the place") + ". "
                       + (f"{len(changed)} scripts changed since and are not in it. " if changed else "")
                       + "Instance edits were not compared: one made after that version is not in it.")
-    return _settled(ws, place, operation, process_started, version, result)
+    if versions[0].number != version.number:
+        result["newest_version"] = versions[0].number
+        result["next"] += f" Version {versions[0].number} is newer, and nothing here compared it with the place."
+    return _close_receipt(ws, place, operation, process_started, version, result)
 
 
-def _settled(ws, place, operation, process_started, version, result):
-    observer = _settle_observer(ws, place, process_started)
+def _close_receipt(ws, place, operation, process_started, version, result):
+    # No observer sent a save that Studio was asked for.
+    observer = None if operation.data.get("receipt_via") == STUDIO else _settle_observer(ws, place, process_started)
     if observer in ("busy", "reconnecting"):
         raise _Blocked("observer_busy")
     operation.settle()
     result = dict(place=place, ok=True, version=version.number, receipt_confirmed=False, instance_edits_verified=False,
-                  saved_seconds_ago=max(0, round(time.time() - version.latest)), observer=observer, **result)
+                  saved_seconds_ago=max(0, round(time.time() - version.latest)),
+                  **({"observer": observer} if observer else {}), **result)
     if observer == "restart_required":
         result["next"] += _RESTART
     return result
