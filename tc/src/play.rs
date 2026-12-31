@@ -3863,20 +3863,19 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
         out.push(format!("web: {refused} calls were refused because HTTP is off (http_off); allow_http: true lets the public ones out"));
     }
     if runs.iter().any(|r| r.gaps["total"].as_u64().unwrap_or(0) > 0) {
-        out.push("engine gaps: the APIs in engine_gaps are not implemented here; code using them may act differently in Studio".to_string());
+        out.push("engine gaps: code using these APIs may act differently in Studio".to_string());
     }
     for run in runs {
         let [w, h] = run.screen;
-        let place = if run.place_id == 0 { "game.PlaceId 0 (a file does not have it)".to_string() } else { format!("game.PlaceId {}", run.place_id) };
-        let screen = if run.device.is_none() { format!(", a {w}x{h} screen that no device asked for") } else { String::new() };
-        let line = format!("simulated values: {place}{screen}, a Heartbeat of exactly 60 Hz and no CPU or GPU times in Stats. They say nothing about hardware or the real place");
+        let screen = if run.device.is_none() { format!(", {w}x{h} screen") } else { String::new() };
+        let line = format!("simulated values: PlaceId {}{screen}, Stats", run.place_id);
         if !out.contains(&line) {
             out.push(line);
         }
     }
     if plan.speed != Some(1.0) {
         let http = if stage.allow_http { "; HTTP still answers in real time (use speed 1 for flows that wait on it)" } else { "" };
-        out.push(format!("timing: simulated in fixed 60 Hz frames, not real time{http}"));
+        out.push(format!("timing: fixed 60 Hz frames, not real time{http}"));
     }
     let stepped = |field: &str| runs.iter().any(|r| r.steps.iter().any(|s| s.get(field).is_some()));
     if stepped("prompt") {
@@ -4658,7 +4657,7 @@ mod log_tests {
         // the step it ended in does not hide what ended it
         assert_eq!((&report["stopped"], &report["stop_reason"]), (&json!("step 1 failed"), &json!("real_time")));
         let told = not_covered(&plan, std::slice::from_ref(&played), &stage);
-        assert!(told.iter().any(|line| line.starts_with("simulated values: game.PlaceId 0") && line.contains("1280x720")), "{told:?}");
+        assert!(told.iter().any(|line| line.starts_with("simulated values: PlaceId 0") && line.contains("1280x720")), "{told:?}");
         assert!(report["summary"].as_str().unwrap().contains("2 errors"));
         for key in ["log_incomplete", "problems", "output", "perf", "visual", FAULT] {
             assert!(report.get(key).is_none());
