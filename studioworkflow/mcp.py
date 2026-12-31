@@ -725,6 +725,16 @@ def guard_place(game, name, arguments):
     return True
 
 
+def edits_place(name, arguments):
+    """Whether a call can change the place or what the bridge sends to it."""
+    if name in ("apply", "hold", "change", "checkpoint", "set_properties", "create_instance", "delete_instance"):
+        return True
+    action = arguments.get("action")
+    return (name == "undo" and action != "history" or name == "live_luau" and arguments.get("read_only") is not True
+            or name == "finish" and bool(arguments.get("save")) or name == "studio" and action in ("save", "close")
+            or name == "studio_call" and arguments.get("tool") not in mcp_lanes.STUDIO_READS)
+
+
 def call_local(game, name, function, arguments):
     started = None
     start = EXPECT_PLACE not in os.environ or guard_place(game, name, arguments)
@@ -738,6 +748,11 @@ def call_local(game, name, function, arguments):
                 mcp_bridge.ensure(game, LOCAL_POLL_SECONDS)
             else:
                 threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+    if isinstance(game, Game) and edits_place(name, arguments) and (differs := mcp_health.mixed(game)):
+        code, reason, step = differs
+        error = ToolError(f"{reason}. {mcp_route.NOT_SENT} Next: {step}")
+        error.details = {"code": code, "action": step}
+        raise error
     value = run_local(game, name, function, arguments)
     return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
 
@@ -1420,6 +1435,8 @@ def tool_status(game, a):
     if result["encoder"].get("found") is False:
         warnings.append("Video encoder unavailable. Configure a trusted local FFmpeg with libx264 via video.ffmpeg "
                         "or STUDIOWORKFLOW_FFMPEG.")
+    if differ := [part for part in mcp_health.parts(game, health, places, result["binaries"]) if part["state"] == "differs"]:
+        versions["differ"] = differ
     if warnings:
         result["warnings"] = warnings
     if not bridge_up:
@@ -6021,7 +6038,7 @@ TOOLS = {
                             "stops an observer. save asks once for one version, through the live observer "
                             "(via=team-create) or Studio's save tool (via=studio-mcp), and never publishes. "
                             "receipt_confirmed=true with state=saved names the version. An unconfirmed answer may "
-                            "have saved: do not ask again, check with saved. resolve_save settles a Team Create save "
+                            "have saved: do not ask again, check with saved. resolve_save settles a save "
                             "whose receipt was lost by reading the saved versions, and saves nothing. saved only "
                             "reads. With paths or targets "
                             "it proves by SHA-256 that a saved version holds those files or values (contained). "

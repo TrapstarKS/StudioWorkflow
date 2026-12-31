@@ -366,7 +366,7 @@ def parser():
     for name in ("serve", "run", "stop", "doctor", "uninstall"):
         commands.add_parser(name)
     recover = commands.add_parser("recover-observer", allow_abbrev=False,
-                                  help="check a stopped legacy Team Create observer before archiving its record")
+                                  help="check a stopped Team Create observer before replacing its old or damaged record")
     recover.add_argument("--place", required=True, help="configured place alias")
     recover.add_argument("--confirm", action="store_true", help="archive the verified record and retire its session")
     update = commands.add_parser("update", allow_abbrev=False, help="refresh the plugin and skill or just native binaries")
@@ -551,7 +551,7 @@ def parser():
     progress_option(studio_save)
     readiness_option(studio_save)
     studio_resolve = commands.add_parser(
-        "studio-resolve-save", help="settle a Team Create save whose receipt was lost, by reading the saved version",
+        "studio-resolve-save", help="settle a save whose receipt was lost, by reading the saved versions",
         description=("Read the saved versions with the Studio account that joins the place. The save is settled as saved "
                      "when a version made after the request holds every script of the place, as it was then or as it is "
                      "now, and as not saved when the newest version is from before the request, which allows one new "
@@ -563,7 +563,8 @@ def parser():
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
                      "Use --path to verify selected script contents by hash and --targets for stored properties "
                      "and attributes in the same version. Use --all-scripts separately to compare the entire "
-                     "Files script inventory. Reads only. No save request or proof of authorship."))
+                     "Files script inventory. Reads only. Without an Open Cloud key, all but --targets "
+                     "reads with the Studio account of this computer. No save request or proof of authorship."))
     studio_saved.add_argument("--place", help=PLACE_HELP)
     studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
     studio_saved.add_argument("--targets", action="append", metavar="JSON",

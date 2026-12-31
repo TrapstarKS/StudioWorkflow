@@ -2407,7 +2407,8 @@ def _session(workspace, place):
         stored = Workspace._deferred(connection, place)
         waiting = [("edit_waiting", edit["path"]) for edit in stored]
         if row and row["pending"]:
-            waiting = [*observer_save.pending_work(connection, place, packages=False), *waiting]
+            with suppress(sqlite3.OperationalError):  # The names only explain. An older index can lack a table.
+                waiting = [*observer_save.pending_work(connection, place, packages=False), *waiting]
     if not row:
         return None
     edit = (row["mode"] == "Edit" and row["protocol_version"] >= workspace.config.get("minimum_observer_protocol", 1)

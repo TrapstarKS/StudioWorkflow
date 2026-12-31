@@ -292,7 +292,7 @@ The scan recognizes simple paths and some local names. Dynamic references, entir
 
 Use the receipt's version when known. If it exceeds the reader's limit of 2^53 − 1, retain the exact number and report content as unverified. Never round it or substitute the latest version. If the version is unknown, an authorized `studio-saved --place demo` can identify a candidate. Compare that exact version with the intended bytes. A match proves only the selected scripts in that version. It cannot identify the writer, supply a missing receipt or establish an earlier version's contents. Reuse completed comparisons for the same place, version, paths and hashes. Avoid repeated downloads while the version stays unchanged.
 
-The following CLI example assumes [read access](setup.md#open-cloud-key) to version 42, a configured `demo` alias and a matching `rbx_query`. Replace the version, alias and path with the ones you verified.
+The following CLI example assumes [read access](setup.md#open-cloud-key) to version 42 and a configured `demo` alias. With an Open Cloud key it also takes a matching `rbx_query`. Without a key, the Studio account signed in on this computer reads the version and answers the hash of each script. `targets` always need the key. Replace the version, alias and path with the ones you verified.
 
 ```sh
 studioworkflow --root "WORKSPACE" studio-saved --place demo --version 42 --path ReplicatedStorage/Inventory.luau
@@ -308,7 +308,7 @@ Both read a separate copy of that Open Cloud version and compare complete UTF-8 
 
 The saved file can be up to 512 MiB. The reader allows up to 4,000,000 characters per script and shares a budget of 1,024 queries and 120 seconds across the inspection. For a large selection, compare smaller batches against the same version and keep the expected bytes unchanged.
 
-Require `ok: true`, the intended `version` and `contained: true` for every requested entry in `scripts`. Check `expected_sha` and `saved_sha`. A `false` result means different bytes. A `null` result means unverified. Inspect `reason`. If the reader times out or loses its reply, pending paths can stay null while earlier comparisons remain available. Missing or ambiguous paths, unsupported pages, exceeded limits and failures before a report also leave affected content unverified. Resolve the cause and repeat a read against the **same version**. Never send a write as a diagnostic.
+Require `ok: true`, the intended `version` and `contained: true` for every requested entry in `scripts`. With `newer_version`, a later save is known that this read did not compare. Check `expected_sha` and `saved_sha`. A `false` result means different bytes. A `null` result means unverified. Inspect `reason`. If the reader times out or loses its reply, pending paths can stay null while earlier comparisons remain available. Missing or ambiguous paths, unsupported pages, exceeded limits and failures before a report also leave affected content unverified. Resolve the cause and repeat a read against the **same version**. Never send a write as a diagnostic.
 
 Script hashes cover only the selected bodies. For saved Play, compare `place_source.version` and omit overlays. A cached filename, clipped property, successful Play or autosave timestamp cannot establish persistence.
 
