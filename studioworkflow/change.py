@@ -24,7 +24,8 @@ _LITERAL = re.compile(r'(?:-?[0-9]{1,18}(?:\.[0-9]{1,18})?|true|false|"[^"\\\r\n
 @dataclass
 class Edit:
     path: str
-    before: str
+    before: str  # in the place
+    local: str  # the same code in the file, which can have other line endings
     after: str
     identity: tuple = field(repr=False)
     mode: int
@@ -135,8 +136,12 @@ def prepare(ws, place, entries):
             if not ws._spelled(place, path) or not mode & stat.S_IWUSR:
                 raise ValueError(f"Check the exact spelling and write permission of {path}")
             before, identity = source(ws, db, place, path)
-            if before != bridge.read_text(target) or "sha256" in entry and entry["sha256"] != bridge.digest(before):
+            local = bridge.read_text(target)
+            if (local is None or not bridge.same_code(before, local)
+                    or "sha256" in entry and entry["sha256"] not in (bridge.digest(before), bridge.digest(local))):
                 raise ValueError(f"Local file or expected hash changed for {path}. Read it again.")
+            if before != local:  # the place's own line endings go back to it
+                old, new = (bridge.with_endings_of(text, before) for text in (old, new))
             if before.find(old) < 0 or before.find(old) != before.rfind(old):
                 raise ValueError(f"old must match exactly once in {path}")
             after = before.replace(old, new, 1)
@@ -145,7 +150,7 @@ def prepare(ws, place, entries):
                 raise ValueError("Updated scripts together exceed 1 MiB")
             literal = bool(path.endswith("Config.luau") and _LITERAL.fullmatch(old) and _LITERAL.fullmatch(new)
                            and re.search(r"(?m)^\s*[A-Za-z_]\w*\s*=\s*" + re.escape(old) + r"\s*[,;]?\s*$", before))
-            edits.append(Edit(path, before, after, identity, mode, literal))
+            edits.append(Edit(path, before, local, after, identity, mode, literal))
     return edits
 
 
@@ -164,9 +169,9 @@ def verify(ws, db, place, edits, *, changed):
         raise ValueError("Workspace configuration changed during change")
     for edit in edits:
         file = ws.work_file(place, edit.path)
-        expected = edit.after if changed else edit.before
-        if (plain(ws.root, file) != edit.mode or bridge.read_text(file) != expected
-                or source(ws, db, place, edit.path) != (expected, edit.identity)):
+        in_file, in_place = (edit.after, edit.after) if changed else (edit.local, edit.before)
+        if (plain(ws.root, file) != edit.mode or bridge.read_text(file) != in_file
+                or source(ws, db, place, edit.path) != (in_place, edit.identity)):
             raise ValueError(f"File, source or session changed for {edit.path}. Inspect history.")
 
 
@@ -177,8 +182,8 @@ def restore(ws, place, written):
             file = ws.work_file(place, edit.path)
             if plain(ws.root, file) != edit.mode:
                 raise ValueError("File permissions changed")
-            if bridge.read_text(file) != edit.before:
-                bridge.atomic_write(file, edit.before, edit.mode, previous=edit.after)
+            if bridge.read_text(file) != edit.local:
+                bridge.atomic_write(file, edit.local, edit.mode, previous=edit.after)
             result[edit.path] = "restored"
         except (ValueError, OSError):
             result[edit.path] = "preserved_conflict"
@@ -193,22 +198,51 @@ def writer(ws):
         yield db
 
 
+@contextlib.contextmanager
+def held(ws, db, place, edits):
+    """Holds every file of a batch in a transaction of its own and frees them with the last file, so a process that
+    dies between two files leaves a batch that the bridge does not send."""
+    if len(edits) < 2:
+        yield
+        return
+    holds = []
+
+    def free():
+        db.executemany("DELETE FROM leases WHERE place=? AND path=? AND created=?", holds)
+
+    verify(ws, db, place, edits, changed=False)
+    for edit in edits:
+        ws._hold(db, place, edit.path)
+        holds.append((place, edit.path, ws._held_since(db, place, edit.path)))
+    db.commit()
+    try:
+        ws._begin(db)
+        free()
+        yield
+    except Exception:  # the files are back as they were
+        db.rollback()
+        ws._begin(db)
+        free()
+        db.commit()
+        raise
+
+
 def commit(ws, place, edits, report, cancelled):
     # The bridge takes the same SQLite writer lock before enqueueing any automatic delivery.
     written = []
-    with writer(ws) as db:
+    with writer(ws) as db, held(ws, db, place, edits):
         verify(ws, db, place, edits, changed=False)
         try:
             for edit in edits:
                 if cancelled():
                     raise ValueError("Change cancelled")
-                ws.archive(db, edit.before)
+                ws.archive(db, edit.local)
                 ws.archive(db, edit.after)
                 ws.event(db, place, edit.path, "local_saved", {"hash": bridge.digest(edit.after)})
                 target = ws.work_file(place, edit.path)
                 plain(ws.root, target)
                 try:
-                    bridge.atomic_write(target, edit.after, edit.mode, previous=edit.before)
+                    bridge.atomic_write(target, edit.after, edit.mode, previous=edit.local)
                 except OSError:
                     report["write_unconfirmed"] = edit.path
                     report["delivery"] = "unknown"
@@ -238,7 +272,7 @@ def rollback_unsent(ws, place, edits):
         result = restore(ws, place, edits)
         for edit in edits:
             if result[edit.path] == "restored":
-                ws.event(db, place, edit.path, "local_saved", {"hash": bridge.digest(edit.before)})
+                ws.event(db, place, edit.path, "local_saved", {"hash": bridge.digest(edit.local)})
         db.commit()
         return result
 

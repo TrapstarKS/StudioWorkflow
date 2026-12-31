@@ -334,6 +334,11 @@ class Refusals(NewScriptCase):
             self.assertIn(", ".join(both), self.reason(answer, path))
         self.assertEqual(self.place.made(), ["ReplicatedStorage.B"])
 
+    def test_a_script_that_is_there_with_other_line_endings_has_the_same_source(self):
+        self.apply(self.save(MAIN, "print(1)\n"))
+        self.save(MAIN, "print(1)\r\n")
+        self.assertEqual(self.apply(MAIN)["files"], [{"path": MAIN, "state": "already_exists", "same_source": True}])
+
     def test_a_sibling_with_the_name_is_never_doubled(self):
         self.place.add(["ReplicatedStorage"], Node("Shop", "Folder"))
         shop, items = self.save("ReplicatedStorage/Shop.luau"), self.save("ReplicatedStorage/Shop/Items.luau")

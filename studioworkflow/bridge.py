@@ -576,6 +576,11 @@ def same_code(one, other):
     return one == other or same_but_line_endings(one, other)
 
 
+def with_endings_of(text, other):
+    lines = text.replace("\r\n", "\n")
+    return lines.replace("\n", "\r\n") if "\r\n" in other else lines
+
+
 def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
     if local == remote:
         return {"action": "equal", "content": local}
@@ -587,7 +592,7 @@ def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
     if None in (base, local, remote):
         return {"action": "conflict", "reason": "Concurrent creation, deletion or edit"}
     if len({"\r\n" in text for text in (base, local, remote)}) > 1:  # else every line would differ
-        base, local, remote = (text.replace("\r\n", "\n") for text in (base, local, remote))
+        base, local, remote = (with_endings_of(text, remote) for text in (base, local, remote))
     with tempfile.TemporaryDirectory(prefix="studioworkflow-merge-") as directory:
         paths = [Path(directory) / name for name in ("local", "base", "studio")]
         for path, content in zip(paths, (local, base, remote)):
@@ -1656,10 +1661,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                current=(base, identity))
             write(work_file, record["source"], 0o644, previous=local,
                   refused=functools.partial(self._unbind, connection, place, record["path"]))
-        elif not replaced_identity and base and base["source"] == record["source"] and session:
+        elif not replaced_identity and base and same_code(base["source"], record["source"]) and session:
             # Instance IDs are local to an observer session. On an unchanged full reconnect the
             # preserved source base can be bound to the new identity.
-            self.set_file_base(connection, place, record["path"], base["source"],
+            self.set_file_base(connection, place, record["path"], record["source"],
                                session["session"], record["metadata"].get("instance_id"), current=(base, identity))
         source_file = self.source_file(place, record["path"])
         if not old or old["hash"] != source_hash or (read_mirror(source_file) if mirrored is UNREAD else mirrored) != record["source"]:
@@ -3153,7 +3158,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             if not automatic and expected_hash is not None and digest(local) != expected_hash:
                 raise ApplyConflict("Source file changed while waiting for Studio; review it and retry",
                                     code="local_source_changed", place=place, path=path)
-            if source is not None and local not in (base["source"], source):
+            if source is not None and not (same_code(local, base["source"]) or same_code(local, source)):
                 raise ApplyConflict("Target has a different local edit; preserve it and rebase before applying shared source",
                                     code="local_source_conflict", place=place, path=path,
                                     **source_diagnostic(base["source"], local, record["source"]),
