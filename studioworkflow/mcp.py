@@ -5998,12 +5998,13 @@ TOOLS = {
                             "mode=health is a small diagnostic.",
                 {**PLACE, "mode": {**S, "enum": ["health", "full"]}}),
     "connect": (tool_connect, "Join the place with the Team Create observer, without Studio, or reuse the editor "
-                              "that already has it (the Studio plugin syncs scripts, without an instance API). "
+                              "that already has it (the Studio plugin has no instance API). "
                               "Restores a stopped bridge without replacing a live observer. Uses the account signed "
                               "in to Studio. Never use take_over. Leave active Play running. Separate work needs no "
                               'connect: play_test source="saved", or rbxl_query on a file. The join goes on by '
-                              "itself after timeout s: ask studio action=wait with its job_id, or status. A connect "
-                              "during another one joins it. rebuilding=true: call again in about a minute.",
+                              "itself after timeout s: ask studio action=wait with its job_id, or status. waiting: "
+                              "a Studio may have the place, and the join follows by itself. A connect during another "
+                              "one joins it. rebuilding=true: call again in about a minute.",
                 {**PLACE, "read_only": B,
                  "take_over": {**B, "description": "Only false is accepted."},
                  "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
@@ -6101,8 +6102,7 @@ TOOLS = {
                                       "action=saved. During Play it returns at once with blocked_by=play: edits go "
                                       "after Play. check_syntax=true also compiles the files. offline_wait waits for "
                                       "a sync that dropped for a moment. It never reconnects or takes over anything.",
-                    {**PLACE, **FILE, "paths": {"type": "array", "items": S,
-                                                "description": "every saved file"},
+                    {**PLACE, **FILE, "paths": {"type": "array", "items": S},
                      "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
                      "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0},
                      "check_syntax": B}),
@@ -6179,17 +6179,16 @@ TOOLS = {
                     "code": {**S, "description": "run: Luau text, such as return #place:Query{class=\"MeshPart\"}"},
                     "script": {**S, "description": "run: a .luau file in place of code"},
                     "args": {"type": "array", "items": S, "description": "run: process.args from the second one on"},
-                    "files": {"type": "array", "items": S, "description": "run: modules and text files it may require or read"},
+                    "files": {"type": "array", "items": S, "description": "run: files it may require or read"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 50,
-                                "description": "run: seconds the script may take (default 20, up to 50)"},
+                                "description": "run: seconds (default 20)"},
                     "memory": {"type": "integer", "minimum": 256, "maximum": 1024, "description": "run: MB (default 256)"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
                     "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
                     "class": {**S, "description": "find: exact ClassName; scan: IsA"},
                     "under": {**S, "description": "find, scan: only below this path"},
                     "depth": {**N, "description": "tree: levels (default 2)"},
-                    "limit": {**N, "description": "tree: max nodes (200); find: max matches (100); scan: max rows "
-                                                  "(50, up to 1000)"},
+                    "limit": {**N, "description": "tree: nodes (200); find: matches (100); scan: rows (50, up to 1000)"},
                     "properties": {"type": "array", "items": S,
                                    "description": "get, scan: only these properties. Source comes only when "
                                                   "listed here"},
@@ -6198,21 +6197,19 @@ TOOLS = {
                     "group_by": {**S, "enum": ["value", "match", "class", "property", "parent"],
                                  "description": "scan: counts in place of instances. match counts the first capture "
                                                 "group, or the whole match; parent is the child of under it is in, by name"},
-                    "context": {**N, "description": "scan: characters around each match in Source or a long text "
-                                                    "(default 60, up to 500)"},
+                    "context": {**N, "description": "scan: characters around each match (default 60, up to 500)"},
                     # No default key: a client that fills defaults in would send these with another action.
                     "offset": {"type": "integer", "minimum": PAGE_LIMITS["offset"][0],
                                "maximum": PAGE_LIMITS["offset"][1],
-                               "description": "get, run: Unicode characters of each text value, or of the output, to "
-                                              "skip (default 0). "
-                                              "Pass the answer's next_offset unchanged for the following page"},
+                               "description": "get, run: Unicode characters to skip in each text value or the output "
+                                              "(default 0). Pass next_offset unchanged for the next page"},
                     "max_chars": {"type": "integer", "minimum": PAGE_LIMITS["max_chars"][0],
                                   "maximum": PAGE_LIMITS["max_chars"][1],
-                                  "description": "get, run: Unicode characters of each text value in one page "
-                                                 f"(default {PAGE_CHARS}), or of the output (default 16000)"},
+                                  "description": "get, run: characters in one page of each text value "
+                                                 f"(default {PAGE_CHARS}) or the output (default 16000)"},
                     "decode_attributes": {**B, "description": "get only: true returns typed attributes ({type, value}) "
-                                                              "and attribute_status (default false: attributes come "
-                                                              "undecoded, and only when properties lists them)"},
+                                                              "and attribute_status (default false: undecoded, "
+                                                              "and only when properties lists them)"},
                     "out": {**S, "description": "export: .rbxm file to write, inside the game folder"},
                     "overwrite": {**B, "description": "export: replace an existing out file"},
                     **PLACE}),

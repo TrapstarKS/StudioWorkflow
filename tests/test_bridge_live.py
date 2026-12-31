@@ -467,6 +467,8 @@ class Wait(LiveCase):
         other = "ReplicatedStorage/Other.luau"
         self.open(self.record(), self.record("return 5\n", other))
         self.enterContext(patch.object(bridge_files, "RACY_NS", -10 ** 9))  # the clock of Windows is coarser than its file times
+        # Without its folder watch Windows opens every file again.
+        self.enterContext(patch.object(type(self.ws.local_files), "watching", True))
         self.ws.archive_local_changes({})
         self.ws.inherited.extend([("main", self.path), ("main", other)])
         self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
