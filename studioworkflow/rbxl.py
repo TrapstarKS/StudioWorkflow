@@ -201,8 +201,9 @@ def rbxl_query(request: dict, *, keep_open=None) -> dict:
     binary, result = _persistent_query(request) if keep_open else (query_binary(), None)
     if result is None:
         result = _one_off(binary, request)
-    elif (result.get("stopped") or result).get("peak_mb", 0) > RUN_MEMORY and "memory" in request:
+    elif "memory" in request and (result.get("stopped") or result).get("peak_mb", request["memory"] / 2) > RUN_MEMORY:
         # The allocator keeps what a script freed: only the end of the process gives a raised limit back.
+        # An answer without peak_mb used up to half of the limit.
         close_server()
     if "error" in result:
         if action == "scan" and str(result["error"]).startswith("unknown action"):

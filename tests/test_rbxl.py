@@ -110,6 +110,14 @@ class RbxlQueryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "too old to run a script. Update the binary"):
             answer({"error": 'unknown action "run": use tree, find, scan, get or export'})
 
+    def test_a_raised_limit_that_may_have_been_used_ends_the_process(self):
+        for fields, ends in (({}, False), ({"memory": 512}, False), ({"memory": 1024}, True)):
+            with self.subTest(fields), mock.patch.object(rbxl, "_free_memory", return_value=None), \
+                    mock.patch.object(rbxl, "_persistent_query", return_value=(Path("rbx_query"), {"returned": 1})), \
+                    mock.patch.object(rbxl, "close_server") as close:
+                rbxl.rbxl_query({"file": "map.rbxl", "action": "run", "code": "x", **fields}, keep_open=True)
+                self.assertEqual(close.called, ends)
+
     def test_a_raised_memory_limit_needs_free_memory_and_a_binary_that_knows_it(self):
         request = {"file": "map.rbxl", "action": "run", "code": "x", "memory": 1024}
         old = completed({"error": "the script needs more than 256 MB", "output": "", "output_chars": 0}, 1)
