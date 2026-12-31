@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import __version__, bridge, mcp, tool_texts
+from studioworkflow import __version__, bridge, mcp, observer_save, tool_texts
 
 from test_mcp_130 import StatusGame, call
 
@@ -717,7 +717,7 @@ class SavedProofTests(unittest.TestCase):
             return self.saved()
 
         self.assertEqual(read(), status)
-        self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby")
+        self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby", "--timeout", observer_save.LIST_SECONDS)
         self.assertEqual(read(10, place="other"), status)
         for seconds in (10, 50):  # edited after the version, and less than the margin before it
             with self.subTest(edited_seconds_ago=seconds):

@@ -167,10 +167,10 @@ class LiveWriteTests(LiveCase):
                         self.assertNotEqual(self.unconfirmed(tool, arguments), "sent")
                     except ValueError as error:
                         self.assertIn("Nothing was sent", str(error))
-        # save and live code have a line of their own, and update a page.
+        # save and live code have a line of their own, update a page, and pause_sync says it in its description.
         gated = {tool for tool, spec in mcp.TOOLS.items() if "confirm" in spec[2]}
         tried = {tool for calls in ASKED.values() for tool, _ in calls} | {"game_passes", "developer_products", "cloud_luau"}
-        self.assertEqual(gated - tried, {"change", "finish", "live_luau", "update"})
+        self.assertEqual(gated - tried, {"change", "finish", "live_luau", "pause_sync", "update"})
 
 
 class SharedObserverTests(test_mcp_batch.ObserverCase):

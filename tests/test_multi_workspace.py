@@ -183,7 +183,8 @@ else:
         self.snapshot(server, workspace, "return 'fixture'\n")
         with patch("studioworkflow.bridge.json.loads", wraps=json.loads) as decode:
             status = workspace.status(compact=True)
-            decode.assert_not_called()
+            # Only the short record of how the list of scripts moved, never the metadata of a script.
+            self.assertEqual([call for call in decode.call_args_list if len(call.args[0]) > 200], [])
         self.assertEqual(status, {"main": {"state": "ready"}})
         self.assertEqual(workspace.status("main", compact=True), status)
         self.assertEqual(workspace.status()["main"]["scripts"], 1)

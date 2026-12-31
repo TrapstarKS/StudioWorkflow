@@ -22,7 +22,6 @@ import atexit
 import collections
 import contextlib
 import copy
-import dataclasses
 import functools
 import http.client
 import importlib
@@ -1756,9 +1755,6 @@ def connect_locked(game, a):
                    else "cancelled" if CALLS.gave_up() else "observer_changed" if observer_stamp(status_path) != stamp
                    else "workspace_changed" if read_config(game.root) != game.config else None)
         if changed:
-            if changed == "studio_may_have_place":
-                pids = ", ".join(map(str, possible_studio))
-                final = dataclasses.replace(final, detail=f"PID {pids}, by its window title or launch argument")
             raise edit_owner.refusal(final, ToolError, code=changed)
         ensure_observer_start(game, place, current)
     with (game.state / f"tc-{place}.log").open("ab") as log:
