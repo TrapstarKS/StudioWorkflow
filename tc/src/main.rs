@@ -299,7 +299,8 @@ impl Status {
         self.written = Instant::now();
         let temporary = self.file.with_extension(format!("{}-{}.tmp", std::process::id(), self.value["updated"]));
         if let Ok(mut file) = File::create_new(&temporary) {
-            let wrote = serde_json::to_vec_pretty(&self.value).is_ok_and(|bytes| file.write_all(&bytes).is_ok());
+            // Without the flush a power cut can leave the renamed file full of zeros.
+            let wrote = serde_json::to_vec_pretty(&self.value).is_ok_and(|bytes| file.write_all(&bytes).is_ok()) && file.sync_all().is_ok();
             drop(file);
             if wrote && fs::rename(&temporary, &self.file).is_ok() {
                 return true;
