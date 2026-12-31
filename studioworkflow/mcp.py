@@ -6307,6 +6307,7 @@ def handle(game, message):
                 detail["binaries"] = details.get("binaries", {})
             if isinstance(details, dict) and isinstance(details.get("stopped"), dict) and "phase" in details["stopped"]:
                 text += "\nstopped: " + compact_json(details["stopped"])
+                text += f"\nmissing: {', '.join(details['missing'])}" if details.get("missing") else ""
             if isinstance(details, dict) and details.get("output") and "output_chars" in details:
                 text += f"\nPrinted before the error ({details['output_chars']} characters):\n{details['output']}"
             if busy:

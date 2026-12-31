@@ -236,6 +236,7 @@ studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren()
 | `seconds`, `instances` | Time in the script, without opening the file, and the size of the file |
 | `peak_mb` | The most memory that the script held, only when it passed half of its limit |
 | `stopped` | Only with an error. `reason` is `memory`, `time`, `output` (too large as JSON) or `error` (in the script or a file). `phase` is `open` (the place), `load` (the script and its modules), `run` or `write` (the returned value). `seconds` has the time in each phase, and `peak_mb` stands beside `limit_mb` |
+| `missing` | Files that the script asked for and `files` does not have, when the script caught that error itself |
 
 - A script stops after `timeout` seconds (20, up to 50) or when it holds more than `memory` MB (256, up to 1024). What it no longer uses does not count. A higher limit is refused when the computer does not have that much free. A returned value stops at 256 MB as JSON whatever the limit. An error names its line, `script:3: …`, and is followed by what was printed before it.
 - `files` takes up to 64 text files. All that cannot be opened are named together, before the script runs. A `require` or `readFile` of a file that is not there names everything else that the script and its modules ask for by a literal name and do not have, so one more call is enough.

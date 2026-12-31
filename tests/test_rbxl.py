@@ -317,6 +317,8 @@ class RbxlQueryTest(unittest.TestCase):
         self.assertTrue(failed)
         self.assertIn("All that is missing: ./names, wanted.json", text)
         self.assertRegex(text, r'stopped: \{.*"phase":"run".*"reason":"error"')
+        failed, text = run(code='pcall(function() require("./names") end) error("other")')
+        self.assertTrue(failed and "other" in text and "\nmissing: ./names" in text, text)
         failed, text = run(code="return 1", files=["absent.luau", "gone.json"])
         self.assertTrue(failed and "absent.luau" in text and "gone.json" in text, text)
         (self.root / "map.rbxmx").write_text("<nothing/>", encoding="utf-8")

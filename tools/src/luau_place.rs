@@ -1089,6 +1089,7 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str, opened: Duration) -> 
     };
     let output = RefCell::new(Output { text: String::new(), total: 0, from: options.offset, to: options.offset.saturating_add(options.max_chars) });
     let exited = Cell::new(None);
+    let missed = RefCell::new(None);
     let lua = Lua::new();
     let (limit, memory) = (options.limit, options.memory);
     let peak = Rc::new(Cell::new(0));
@@ -1117,7 +1118,7 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str, opened: Duration) -> 
                 interrupt.arm();
             }
         });
-        let returned = execute(&lua, &script, options, file, &output, &exited, &clock);
+        let returned = execute(&lua, &script, options, file, &output, &exited, &missed, &clock);
         drop(finished);
         returned
     });
@@ -1179,11 +1180,16 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str, opened: Duration) -> 
             }
         },
     }
+    // The script may have caught the error of a file that is not there, and then failed or gone on without it.
+    if let Some(asked) = missed.into_inner().filter(|asked| !result["error"].as_str().is_some_and(|said| said.contains(asked.as_str()))) {
+        result["missing"] = json!(options.absent(&asked));
+    }
     result
 }
 
 fn execute(
-    lua: &Lua, script: &Script, options: &Options, file: &str, output: &RefCell<Output>, exited: &Cell<Option<f64>>, clock: &Clock,
+    lua: &Lua, script: &Script, options: &Options, file: &str, output: &RefCell<Output>, exited: &Cell<Option<f64>>,
+    missed: &RefCell<Option<String>>, clock: &Clock,
 ) -> mlua::Result<Option<serde_json::Value>> {
     lua.scope(|scope| {
         let native = lua.create_table()?;
@@ -1335,6 +1341,7 @@ fn execute(
             options.given(&asked, options.source_of(chunk.as_deref()), module)
         });
         native!("missing", |_, (asked, module): (String, bool)| -> mlua::Result<()> {
+            missed.borrow_mut().get_or_insert_with(|| asked.clone());
             Err(Error::runtime(options.missing(&asked, module, file)))
         });
         native!("text", |lua, index: usize| lua.create_string(&options.files[index].text));
@@ -1740,6 +1747,10 @@ mod tests {
         let code = "-- require('./comment')\nlocal a = require('./a') local b = require(\"pkg/b\") require('@lune/fs').readFile('c.json')";
         let answer = ask("map.rbxl", json!({"code": code, "files": files}));
         assert_eq!(answer["error"], "script:2: no module ./a: name the file in files. All that is missing: ./a, pkg/b, c.json");
+        let answer = ask("map.rbxl", json!({"code": "pcall(require, './a') pcall(require, './b') require('./b') while true do end", "timeout": 1}));
+        assert!(answer["error"].as_str().unwrap().contains("no module ./b"), "{answer}");
+        let answer = ask("map.rbxl", json!({"code": "pcall(function() return require('./a'), require('./b') end) while true do end", "timeout": 1}));
+        assert_eq!((&answer["stopped"]["reason"], &answer["missing"]), (&json!("time"), &json!(["./a", "./b"])), "{answer}");
         // a file that is not there, and a place in files, are refused together before the run
         let refused = Options::parse(&json!({"code": "return 1", "files": ["absent1.luau", "absent2.json", "b.rbxl"]})).err().unwrap();
         assert!(["absent1.luau", "absent2.json", "b.rbxl is a place"].iter().all(|said| refused.contains(said)), "{refused}");
