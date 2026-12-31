@@ -4,7 +4,7 @@ Start with the answer that you have: its reason, code and `next` usually are the
 
 ## What an answer means
 
-Run `doctor` under the failing Python to check every place and the selected `rbx_query`. Preview native repair with `update --binaries`. For `observer_record_invalid` preview `recover-observer --place ALIAS` on an old stopped observer. Both need approval before `--confirm`. Keep the files intact.
+Run `doctor` under the failing Python to check every place and the selected `rbx_query`. Preview native repair with `update --binaries`. For `observer_record_invalid` or `observer_record_damaged` preview `recover-observer --place ALIAS` on a stopped observer. Both need approval before `--confirm`. Keep the files intact.
 
 | Answer | Do |
 |---|---|
@@ -18,6 +18,7 @@ Run `doctor` under the failing Python to check every place and the selected `rbx
 | `already active` | The place has an owner: keep it |
 | `Observer session ended` | That session never comes back. Go on with a new one and its complete inventory. `superseded` there means equal text, not an earlier delivery |
 | `not_delivered`, `epoch_fenced` | Look in `history` for the operation that followed by itself |
+| `bridge_differs`, `server_outdated` | Two versions run, so no write left. Follow `Next` |
 | `rust_fallback` | Python took over the shared bridge here. Keep the index and check pending operations |
 | `observer.bridge_error` | With `offline_reads: true` only reads work: `explorer`, `get_instance`, `find_instances`, `live_luau` with `read_only: true` |
 

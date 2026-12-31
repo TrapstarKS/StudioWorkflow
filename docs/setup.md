@@ -296,6 +296,14 @@ For `observer_record_invalid`, leave the state file intact. Preview with `studio
 
 After approval for that place, add `--confirm` to recheck under lock and archive the record beside the original. An indexed session is retired with a matching stopped record. History and the indexed epoch stay in place. After success, connect once. If recovery refuses, keep the files and review the reported reason.
 
+`observer_record_damaged` is another case: a crash or a power cut left the state file of any version empty, cut or full of NUL bytes. It no longer tells which process wrote it, so the same command looks for the proof elsewhere. It needs all of these:
+
+- The observer named by the index or the log has ended. Its PID is free or belongs to a process with another start time, or this computer started again after the last sign of the observer. The answer gives this as `proof`.
+- Its lifetime lock exists and is free, and nobody asked it to stop or to hand the place over.
+- No save without a receipt, no open Studio operation and no write that this session sent without an answer. Settle a save first with [`studio-resolve-save`](studio.md#save-through-team-create), which also works with a damaged record.
+
+The first proof that is missing is named by `code`, and nothing changes. With `--confirm` the original bytes stay beside the record as `tc-ALIAS.damaged-*.bak`, the session is retired in the index, and a stopped record takes the place of the damaged one. An interrupted recovery is finished by running the same command again. Then connect once.
+
 ## Update
 
 Preview the selected Play and observer executables with `studioworkflow update --binaries`. A successful preview returns `state: "dry_run"` and `confirm_required: true`. It performs no download, build or installation. This preview applies only to the binaries-only CLI command.
@@ -330,9 +338,12 @@ A computer can hold several copies of StudioWorkflow: the one that set a game up
 | --- | --- |
 | The bridge or the Studio plugin is older than the MCP server | The warning gives `update` and its command line, with this server's Python. Run it when authorized and outside Play. |
 | The game was set up by an older copy and its bridge is stopped | The server starts the bridge, with its own version unless a login supervisor of that copy still runs. The answer carries `versions` with the same `update` step. |
+| The bridge runs other code than the MCP server, or the files of the server's copy were replaced while it runs | Reading goes on. Edits, instance writes and saves through that server are refused before anything is sent: `bridge_differs` gives the `update` command, `server_outdated` asks to restart the MCP connector. |
 | The game was set up by a newer copy, or its bridge is newer | An older server never starts that bridge: the call fails with `server_older`. Do not call `update` from there, it would take the game back. Run `claude-plugin --install` with the newer copy's Python, or make that Python the connector's command, and restart the session. |
 
 The copy that set a game up is the `module_directory` of `.studio-workflow/installation.json`. A copy that is no longer on the disk is not compared.
+
+`doctor` lists in `parts` everything that runs or is selected for this workspace: this package, the bridge, the plugin, the observer of each place, and the native readers. Each one has its `version`, `source`, the start of its hash (`sha`) and `state`: `same`, `differs`, `unknown`, `missing` or `not_running`. `unknown` means that the part does not tell, never that it is right. `stops` names the writes that a difference holds back. `status` with `mode: "full"` shows the parts that differ in `versions.differ`.
 
 ### Login and bridge recovery
 

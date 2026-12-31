@@ -5837,7 +5837,7 @@ TOOLS = {
                             "stops an observer. save asks once for one version, through the live observer "
                             "(via=team-create) or Studio's save tool (via=studio-mcp), and never publishes. "
                             "receipt_confirmed=true with state=saved names the version. An unconfirmed answer may "
-                            "have saved: do not ask again, check with saved. resolve_save settles a Team Create save "
+                            "have saved: do not ask again, check with saved. resolve_save settles a save "
                             "whose receipt was lost by reading the saved versions, and saves nothing. saved only "
                             "reads. With paths or targets "
                             "it proves by SHA-256 that a saved version holds those files or values (contained). "

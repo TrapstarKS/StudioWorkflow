@@ -158,7 +158,7 @@ In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-sav
 **Save once in the current Edit session.** Check the route below and any pending request first. After validation and delivery, use `studioworkflow studio-save --place lobby` or MCP `studio(action="save", place="lobby")` if authorized. Skip this call if a final `change` already requested the save. Honor standing save permission within its scope. Publishing always requires its own approval.
 
 - **Team Create observer owns Edit (1.6.1 or later, live behavior unverified).** The [observer route](docs/studio.md#save-through-team-create) requests a version on the same Team Create connection. It requires an updated host and observer, one active writable Edit owner and completed sync. No new session, Studio launch or local upload is needed. Stop on missing support, blocked sync or unclear ownership. Inspect the direct receipt or [batch receipt](docs/workflow.md#change-scripts). Preserve the session after an uncertain result.
-- **Studio already owns Edit.** With Play stopped, keep the existing [Studio save path](docs/studio.md#save-once-in-edit). Inspect the receipt. Never repeat an uncertain request or try a second save method.
+- **Studio already owns Edit.** With Play stopped, keep the existing [Studio save path](docs/studio.md#save-once-in-edit). Inspect the receipt. Never repeat an uncertain request or try a second save method. On both routes `studio-resolve-save` settles a lost answer by reading the saved versions, and edits wait until then.
 - **Saved content.** Plain `studio-saved` checks timing only. With read access, [compare exact bytes](docs/workflow.md#verify-a-saved-script) using `studio-saved --place lobby --version N --path ReplicatedStorage/Inventory.luau` or MCP `studio` action `saved` with `paths` and the receipt's `version`. Where advertised, add [typed `targets`](docs/workflow.md#verify-saved-properties-and-attributes) for selected properties or attributes. Report unsupported or missing evidence separately. A receipt alone cannot verify content.
 
 Run commands in the game folder or pass `--root GAME_FOLDER`. Output is JSON. `studioworkflow` is on PATH inside the checkout's `.venv`; outside it, call `PYTHON -m studioworkflow`. [Commands and recovery](docs/workflow.md) lists every command.
@@ -270,7 +270,7 @@ Logs are in `GAME_FOLDER/.studio-workflow/` (`serve.log`, `supervisor.log`, `lau
 
 ### Team Create observer errors
 
-`doctor` checks each place for broken observer records and identifies the saved-place reader selected by this Python. For a stopped observer from an older installation, preview [legacy recovery](docs/setup.md#recover-a-stopped-legacy-observer) with `studioworkflow recover-observer --place ALIAS`. Keep the original status file in place.
+`doctor` checks each place for broken observer records and identifies the saved-place reader selected by this Python. It also lists the version of every part that runs here. For a stopped observer from an older installation, or a record that a crash left damaged, preview [its recovery](docs/setup.md#recover-a-stopped-legacy-observer) with `studioworkflow recover-observer --place ALIAS`. Keep the original status file in place.
 
 The observer connects directly to the local bridge on `127.0.0.1`, bypassing proxy settings.
 
