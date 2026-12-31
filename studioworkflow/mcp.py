@@ -6083,7 +6083,7 @@ TOOLS = {
                           "(read it back, never repeat).",
               {**PLACE, **FILE, "paths": {**A, "items": S, "minItems": 1, "maxItems": 100,
                                           "description": "with create=true: the new script files"},
-               "create": {**B, "description": "create scripts that exist only as files"},
+               "create": B,
                "wait": N, "force": B, **CONFIRM}),
     "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase "
                         "merges place changes into the local file (keep=local|studio settles a conflict with one "
@@ -6092,37 +6092,39 @@ TOOLS = {
              {**PLACE, **FILE, "action": {**S, "enum": ["checkout", "release", "rebase", "resume"]},
               "keep": {**S, "enum": ["local", "studio"]}}),
     "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are in the live place or "
-                                      "rejected for a conflict. Pass every saved file in paths, in one call. Without "
-                                      "paths it takes what changes lists (nothing_pending=true: no file was "
-                                      "compared). Only in_sync and applied mean the place has the file. all_synced "
-                                      "is false with any other state: pending, offline, busy (call again after "
-                                      "retry_after), blocked (next settles it), unverified, not_found, unknown, and "
-                                      "what a save never sends: local_only (a new file: apply create=true), unbased, "
-                                      "deleted_in_studio, place_ahead. A saved version is another question: studio "
-                                      "action=saved. During Play it returns at once with blocked_by=play: edits go "
-                                      "after Play. check_syntax=true also compiles the files. offline_wait waits for "
-                                      "a sync that dropped for a moment. It never reconnects or takes over anything.",
+                                      "rejected for a conflict. Pass every saved file in paths, in one call, however "
+                                      "many (none: what changes lists, or nothing_pending=true). Only in_sync and "
+                                      "applied mean the place has the file. all_synced is false with any other "
+                                      "state: pending, offline, busy (call again after retry_after), blocked (next "
+                                      "settles it), unverified, not_found, unknown, and what a save never sends: "
+                                      "local_only (a new file: apply create=true), unbased, deleted_in_studio, "
+                                      "place_ahead. place_in_sync counts every other file too, null when not known. "
+                                      "A saved version is another question: studio action=saved. During Play it "
+                                      "returns at once: edits go after Play. check_syntax=true also compiles. "
+                                      "offline_wait waits for a sync that dropped for a moment. It never reconnects "
+                                      "or takes over anything.",
                     {**PLACE, **FILE, "paths": {"type": "array", "items": S},
-                     "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
+                     "timeout": {**N, "description": f"seconds (default and most: {CALL_SECONDS})"},
                      "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0},
-                     "check_syntax": B}),
-    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced, verify_sync and "
-                            "studio saved one by one: compiles the saved files, waits for them and proves that the "
-                            "place holds the same text. Give every changed file in paths (none: the whole place). "
+                     "check_syntax": B, "details": {**B, "description": "class and hashes of each file"},
+                     "offset": {**N, "minimum": 0}}),
+    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced and verify_sync "
+                            "one by one: compiles the saved files, waits for them and proves that the place holds "
+                            "the same text. Give every changed file in paths (none: the whole place). "
                             "verdict is in_place, syntax_error, pending, offline or not_in_place, ok is true only "
                             "with that proof, and next is what to do. save=true needs the user's request and "
                             "confirm=true: after in_place it saves once, never repeats it, and compares the saved "
                             f"version by hash. Past {CALL_SECONDS} s it answers a job_id for studio action=wait.",
-               {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
-                "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
+               {**PLACE, **FILE, "paths": {**A, "items": S},
+                "timeout": {**N, "minimum": 0, "description": f"seconds (default and most: {CALL_SECONDS})"},
                 "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},
-                "save": {**B, "description": "also save the place to Roblox, once"},
+                "save": B,
                 "notes": {**S, "description": "save=true: version note, where the save takes one"}, **CONFIRM}),
     "verify_sync": (tool_verify_sync, "Read-only check that the local files match the last observed place source. "
                                       "in_sync, then the differing files with their sync state, local-only files, "
                                       "scripts without a local file and ambiguous scripts (siblings with the same "
-                                      "name, which never sync). Use it instead of comparing by hand. full=true lists "
-                                      "every ambiguous group and explains each list.",
+                                      "name, which never sync). full=true lists every ambiguous group and explains "
+                                      "each list.",
                     {**PLACE, "limit": {**N, "description": "paths per list (default 20)"}, "full": B}),
     "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the "
                               "Play client. Each call returns only lines new since your previous call (since=0: "
@@ -6214,8 +6216,8 @@ TOOLS = {
                     "overwrite": {**B, "description": "export: replace an existing out file"},
                     **PLACE}),
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
-    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync. Files saved meanwhile leave with "
-                   "confirm=true only.", {**PLACE, "paused": B, "reason": S, **CONFIRM}),
+    "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync. Only confirm=true sends the "
+                   "files saved meanwhile.", {**PLACE, "paused": B, "reason": S, **CONFIRM}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
     "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Works "
                                 "with the place in the observer, open in Studio or closed: source says who answered "

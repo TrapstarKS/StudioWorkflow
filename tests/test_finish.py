@@ -555,6 +555,27 @@ class RealBridgeTests(live.LiveCase):
         self.assertIs(call("pause_sync", paused=False, confirm=True)["outbound_paused"], False)
         self.assertEqual(sent(), ["return 5\n"])
 
+    def test_a_list_of_several_requests_is_proven_by_the_real_bridge(self):
+        records = [{**self.record("return 1\n"), "path": f"ReplicatedStorage/Many/Part{number}.luau",
+                    "metadata": {"instance_id": f"many-{number}", "class": "ModuleScript"},
+                    "instance_path": f"ReplicatedStorage.Many.Part{number}"} for number in range(450)]
+        self.open(*records)
+        paths = [record["path"] for record in records]
+
+        def wait(**arguments):
+            return mcp.call_tool(self.game, "wait_synced", {"place": "main", "paths": paths + paths[:3], "timeout": 0, **arguments})
+
+        self.ws.auto_sync()
+        whole = wait()
+        self.assertEqual((whole["count"], whole["by_state"], whole["files"], whole["all_synced"], whole["place_in_sync"]),
+                         (450, {"in_sync": 450}, [], True, True), whole)
+        rows = wait(details=True)["files"]
+        self.assertEqual((rows[0]["path"], rows[0]["class"], rows[0]["parent"]), (paths[0], "ModuleScript", "ReplicatedStorage/Many"))
+        file = self.root / "studio/main/Files" / paths[320]
+        file.write_text("return 2\n", encoding="utf-8", newline="")
+        late = wait()
+        self.assertEqual(([row["path"] for row in late["files"]], late["all_synced"], late["place_in_sync"]), ([paths[320]], False, False))
+
     def test_a_script_that_the_place_lost_is_made_again_not_rebased(self):
         self.local("return 1\n")
         self.ws.checkout("main", self.path)
