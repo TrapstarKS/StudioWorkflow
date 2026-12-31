@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 
+from . import mcp_jobs
 from .bridge import atomic_write, is_link
 
 
@@ -205,7 +206,7 @@ class _Operation:
         self._persisted = record
         self._observer_dispatch = False
         self.data = dict(operation=action, state="starting", phase="starting", active=True,
-                         owner_pid=os.getpid(), op_id=uuid.uuid4().hex, started_at=time.time())
+                         owner_pid=os.getpid(), op_id=mcp_jobs.op_id() or uuid.uuid4().hex, started_at=time.time())
         if previous.get("unconfirmed_receipt"):
             self.data["unconfirmed_receipt"] = True
             for key in _REQUEST:

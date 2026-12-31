@@ -1,8 +1,8 @@
 """Bounded process-local handles for authorized Studio transitions and Open Cloud writes."""
 
-import os
 import threading
 import time
+import uuid
 
 
 _LOCK = threading.Lock()
@@ -12,13 +12,22 @@ _LOCAL = threading.local()
 LIMITS = {"Studio": 4, "Open Cloud": 16}
 
 
+class Unknown(ValueError):
+    pass
+
+
 def callback():
     return getattr(_LOCAL, "progress", None)
 
 
+def op_id():
+    """The ID that studio_lifecycle records for what runs in this job, so its end can be asked after a restart."""
+    return getattr(_LOCAL, "op_id", None)
+
+
 class Job:
     def __init__(self, root, place, action, kind="Studio"):
-        self.id = "studio-" + os.urandom(12).hex()
+        self.id = "studio-" + uuid.uuid4().hex
         self.root, self.place, self.action, self.kind = root, place, action, kind
         self.began = time.monotonic()
         self.finished = None
@@ -34,7 +43,7 @@ class Job:
     def run(self, task):
         from .mcp_health import issue
         try:
-            _LOCAL.progress = self.update
+            _LOCAL.progress, _LOCAL.op_id = self.update, self.id.removeprefix("studio-")
             self.result = task()
         except Exception as error:
             self.error = error
@@ -45,7 +54,7 @@ class Job:
             if details.get("action"):
                 self.result["action"] = details["action"]
         finally:
-            _LOCAL.progress = None
+            _LOCAL.progress = _LOCAL.op_id = None
             with _LOCK:
                 self.finished = time.monotonic()
                 self.done.set()
@@ -129,7 +138,7 @@ def wait(root, place, job_id, seconds, calls):
     with _LOCK:
         job = _JOBS.get(job_id) if isinstance(job_id, str) else None
         if not job or job.root != root or job.place != place:
-            raise ValueError("Unknown Studio job for this workspace. Check status mode=health before retrying.")
+            raise Unknown("Unknown Studio job for this workspace. Check status mode=health before retrying.")
     deadline = time.monotonic() + seconds
     if seconds and calls.yield_turn():
         while not job.done.is_set() and not calls.gave_up():
