@@ -339,6 +339,20 @@ A saved copy misses every later edit, and `note` says so when this server sent o
 - `expect` takes `observer`, `studio`, or the `edit_session` that `status` shows, which also pins the session. With another editor or session the call is refused with code `editor_differs` before anything is sent, and it never goes to the other route. If the editor changes while the call waits, the code is `edit_owner_changed`.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
 - `delivery.status` is the result of an edit through the observer. `sent`: the whole edit left. `partial`: a part did not, and `warnings`, `not_replicated` or `unverified_properties` name it. `failed`: nothing changed. `session_ended`: the session ended during the edit, so what the place kept is unknown. `ok` stays false and `server_confirmed` false after any change, also with `sent`, because Team Create acknowledges no instance change. Read the instance back before relying on it.
+- `unconfirmed` there means that the edit is in the observer's copy and was still leaving this computer when the call was answered. It goes on by itself: do not repeat it. An older observer does not tell this apart from `sent`.
+- `delivery.batches[0]` tells the stages of an observer's edit apart:
+
+| Field | Meaning |
+|---|---|
+| `queued`, `left` | Changes that entered the outgoing queue, and how many of them left it. `left` is not a receipt |
+| `removed` | Deletions among them. One deletion takes the whole tree under it |
+| `omitted`, `first_error` | How many changes never went, and the first one: `target`, `property` and `reason` |
+| `not_left` | Up to 8 changes that were still here, for example the attributes that a cut left behind |
+| `sources_confirmed`, `sources_unattempted` | Scripts whose text the server sent back, and those that were not tried |
+| `run_ms`, `send_ms` | Time in the observer's copy, and time until the queue took it |
+
+- `server_confirmed` and `save_confirmed` stay false: only another session shows what the server kept, and only a receipt shows a save. `delivery.end_reason` says [why the session ended](#session-ends-and-a-settled-copy) during the edit.
+- The observer checks every attribute of an edit first and then sends each one that changed alone, removals included. An older observer sent the whole set in one message, and Team Create did not keep all of it on an instance that already existed. A session that ends between two attributes leaves the first ones made: read `not_left`.
 - New script files need no `create_instance`: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) reads them itself.
 - With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
@@ -694,6 +708,31 @@ How it behaves:
 - Status, collaborators and last write are recorded in `.studio-workflow/tc-ALIAS.json`. Release only your own lease with `disconnect` when authorized. Never write `.studio-workflow/tc-ALIAS.stop` directly. It can stop the observer for everyone.
 - Team Create is a private Roblox protocol. A Studio update can break the observer until the engine catches up, and an unofficial client carries account risk. Prefer a dedicated collaborator account.
 
+### Session ends and a settled copy
+
+`status` shows these under `observer`, and `.studio-workflow/tc-ALIAS.json` holds them. A missing field was not told by an older observer: it is never good news.
+
+- `copy` says how settled the observer's copy is. `session` is the Team Create session it belongs to, `outgoing` how many changes still wait to leave, `idle_s` for how long none has waited, and `still_s` for how long the server has added, moved or removed no instance here. The times are from a monotonic clock, as of the last status (every 2 s).
+- To read the place after joining, wait until `state` is `live` and `still_s` passes a few seconds with the same `session`, not for a fixed time. Before leaving, wait for `outgoing` 0.
+- **An empty queue is no proof that the server kept a change.** It says that nothing waits on this computer. Only a read in a new session shows what the server has, and Roblox does not say when a removal has settled there. An instance that comes back in a new session came from the server.
+- `disconnect` lets the observer send what still waits and hear that the server's network side has it before it closes, for up to 5 seconds. `last_end.reason` is then `stop_requested`, or `stop_cut_short` when that time was not enough.
+- `last_end` says how the last session ended: `reason`, `stage` (`live`, or the step of the join), `at`, `after_s`, `server_code` (the number the server gave, a value of `Enum.ConnectionError`), `warning` (the last kind of warning), `not_left` (changes that were still here) and `last_batch` (the last write of which something had left: `op`, `edits`, `left`, `age_s`). The log has the same line.
+- `unsent` names the first changes that this session could not send. They hold a save (`sync_pending`) until the session is renewed, because the server does not have them.
+
+| `reason` | What ended the session |
+|---|---|
+| `timeout`, `server_timeout` | Nothing arrived for too long, here or at the server |
+| `reset_by_server`, `closed_by_server`, `server_shutdown`, `maintenance`, `idle` | The server ended it. `server_code` says more when there is one |
+| `edit_unreadable` | The server could not read something that this observer sent |
+| `joined_elsewhere`, `kicked` | The account joined from another program, or was removed from the session |
+| `join_refused`, `version_refused`, `ticket_refused`, `join_timeout`, `unreachable` | The join did not get in |
+| `studio_open`, `studio_unidentified` | Studio had the place open, or could not be checked, so the join stopped |
+| `transfer_interrupted`, `transport_error`, `server_send_error`, `write_failed` | The connection broke during a transfer |
+| `protocol` | This observer could not read what the server sent |
+| `unknown` | None of these. Nothing is guessed |
+
+An edit that cannot be written for the server ends no session: it is in `first_error` and `unsent`.
+
 `connect` and `disconnect`:
 
 - The observer is shared. Every session that calls `connect` is counted in `users`, and `disconnect` stops it only once no other running session uses it. `force` stops it for everyone, and so does `studio action=open`.
@@ -706,7 +745,7 @@ How it behaves:
 
 The `studio` action `open` interrupts the shared observer. Coordinate first. The separate `studio_call` tool `open_place` refuses to open a configured place with an active observer. After an authorized `studio` close with `reconnect: true`, check both the [close result](studio.md#open-save-and-close) and `reconnected`. An uncertain close blocks the requested rejoin.
 
-`live_luau` runs Luau on the observer's local document. Mutations can replicate to collaborators. Rereading that copy cannot prove delivery or persistence. It requires `confirm: true` unless `read_only: true` requests a scratch copy. If `scratch_confirmed: false`, stop and investigate possible live effects. For live mutations `local_ok` describes the observer's copy. Check `delivery.status`, `server_confirmed` and `save_confirmed` separately. If `delivery.retry_safe` is false, inspect each effect independently and [preserve uncertain outcomes](workflow.md#what-the-evidence-proves) without resending. Keep `confirm: true` mandatory for `delete_instance` even for an instance created in the current session.
+`live_luau` runs Luau on the observer's local document. Mutations can replicate to collaborators. Rereading that copy cannot prove delivery or persistence. It requires `confirm: true` unless `read_only: true` requests a scratch copy. If `scratch_confirmed: false`, stop and investigate possible live effects. For live mutations `local_ok` describes the observer's copy. Check `delivery.status`, `server_confirmed` and `save_confirmed` [separately](#instances-in-any-state). If `delivery.retry_safe` is false, inspect each effect independently and [preserve uncertain outcomes](workflow.md#what-the-evidence-proves) without resending. Keep `confirm: true` mandatory for `delete_instance` even for an instance created in the current session.
 
 ## Binaries
 

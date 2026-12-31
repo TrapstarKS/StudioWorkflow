@@ -270,6 +270,8 @@ Logs are in `GAME_FOLDER/.studio-workflow/` (`serve.log`, `supervisor.log`, `lau
 
 ### Team Create observer errors
 
+`status` shows `observer.last_end`: [why the last Team Create session ended](docs/mcp.md#session-ends-and-a-settled-copy) and how much of the last write had left.
+
 `doctor` checks each place for broken observer records and identifies the saved-place reader selected by this Python. For a stopped observer from an older installation, preview [legacy recovery](docs/setup.md#recover-a-stopped-legacy-observer) with `studioworkflow recover-observer --place ALIAS`. Keep the original status file in place.
 
 The observer connects directly to the local bridge on `127.0.0.1`, bypassing proxy settings.

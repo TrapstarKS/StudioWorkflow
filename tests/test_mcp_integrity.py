@@ -788,9 +788,11 @@ class LiveWriteTests(unittest.TestCase):
 
     def test_sent_is_only_an_edit_that_left_whole(self):
         batch = {"batch": 1, "events": 3, "status": "unconfirmed"}
-        for fields, status in (({}, "sent"), ({"local_ok": False}, "partial"),
-                               ({"not_replicated": ["SurfaceAppearance.ColorMap"]}, "partial")):
-            with self.subTest(fields=fields):
+        gone, waiting = dict(batch, queued=70, left=70), dict(batch, queued=70, left=64)
+        for fields, status, batch in (({}, "sent", batch), ({"local_ok": False}, "partial", batch),
+                                      ({"not_replicated": ["SurfaceAppearance.ColorMap"]}, "partial", batch),
+                                      ({}, "sent", gone), ({}, "unconfirmed", waiting), ({"local_ok": False}, "partial", waiting)):
+            with self.subTest(fields=fields, batch=batch):
                 answer = delivery("unconfirmed", **fields)
                 answer["delivery"]["batches"] = [dict(batch)]
                 self.game.live.return_value = answer
@@ -799,6 +801,15 @@ class LiveWriteTests(unittest.TestCase):
                 self.assertEqual(result["delivery"]["batches"], [{**batch, "status": status}])
                 self.assertIs(result["delivery"]["retry_safe"], False)
                 self.assertEqual(result["note"], mcp.DELIVERY_NOTES[status])
+
+    def test_the_status_says_how_settled_the_copy_is_and_why_the_last_session_ended(self):
+        copy = {"session": "tc1a-s2", "outgoing": 0, "still_s": 41.5, "idle_s": 12.0}
+        end = {"reason": "timeout", "stage": "live", "at": 5, "after_s": 9.5, "not_left": 2}
+        unsent = {"count": 1, "first": ["Workspace.Door.Name: not replicated"]}
+        shown = mcp.summarize_observer({"state": "live", "copy": copy, "last_end": end, "unsent": unsent})
+        self.assertEqual((shown["copy"], shown["last_end"], shown["unsent"]), (copy, end, unsent))
+        # An older observer says nothing of them, and nothing is what a client reads.
+        self.assertEqual(mcp.summarize_observer({"state": "live", "copy": None}), {"state": "live"})
 
     def test_a_call_that_got_no_reply_may_have_edited_the_place(self):
         silent = mcp.ToolError("observer API unreachable: timed out")

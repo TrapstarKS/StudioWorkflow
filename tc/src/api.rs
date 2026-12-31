@@ -765,6 +765,8 @@ pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadl
         return local_read(session, body);
     }
     let warnings_before = session.client.messages.len();
+    session.client.held.clear();
+    let ((from, _), removals, started) = (session.client.outgoing(), session.client.removals, Instant::now());
     let mut result = match op {
         "set" => set(session, body),
         "create" => create(session, body),
@@ -785,7 +787,12 @@ pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadl
         session.doc.commit(&label);
     }
     if writes {
+        let (ran, sending) = (started.elapsed(), Instant::now());
         let mut delivery = send_edits(session, matches!(op, "run" | "undo" | "redo"), deadline);
+        delivery.time("run_ms", ran);
+        delivery.time("send_ms", sending.elapsed());
+        delivery.queue(&session.client, from, removals);
+        session.batch(OPS.into_iter().find(|name| *name == op).unwrap_or("edit"), from);
         for (level, message) in session.client.messages.iter().skip(warnings_before) {
             delivery.message(message, !matches!(level, kiu_net::client::Level::Info));
         }
@@ -986,6 +993,11 @@ fn apply_properties(session: &mut Session, r: Ref, properties: &Map<String, Valu
                     if item.is_null() {
                         attributes.remove(key.as_str());
                     } else {
+                        // Studio's own rule for SetAttribute
+                        if !(1..=100).contains(&key.len()) || key.starts_with("RBX")
+                            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+                            return Err(format!("{key:?} cannot be an attribute name: up to 100 letters, digits, _ - and ., not starting with RBX"));
+                        }
                         attributes.insert(key.clone(), attribute_value(item)?);
                     }
                 }
@@ -1120,6 +1132,10 @@ fn edited_scripts(session: &Session) -> (Vec<Ref>, Vec<Ref>) {
     (sources, added)
 }
 
+const OPS: [&str; 6] = ["set", "create", "delete", "undo", "redo", "run"];
+// an edit leaves within a tick of 20 ms; a large one takes a tick for each 64 instances or 1 MB
+const SEND_WAIT: Duration = Duration::from_secs(2);
+
 // a changed Source goes out as a confirmed LiveScripting commit like file writes; new scripts
 // get a ScriptGuid first
 fn send_edits(session: &mut Session, scripts: bool, deadline: Instant) -> delivery::Delivery {
@@ -1141,16 +1157,32 @@ fn send_edits(session: &mut Session, scripts: bool, deadline: Instant) -> delive
     }
     session.doc.record_history = recording;
     let mut delivery = delivery::Delivery::new(session.doc.bridge_events.len(), sources.len());
-    delivery.ended = session.pump(Duration::from_millis(60)).is_some();
+    let (before, _) = session.client.outgoing();
+    let until = deadline.min(Instant::now() + SEND_WAIT);
+    let mut ended = session.pump(Duration::from_millis(60)).is_some();
+    // The network side reports an edit that it could not write before it counts that edit as done.
+    while !ended && session.client.outgoing().0 > before {
+        let (queued, left) = session.client.outgoing();
+        ended = session.pump(Duration::from_millis(20)).is_some();
+        if left >= queued || Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if ended {
+        delivery.ended = session.end().or(Some("unknown"));
+    }
     for r in sources {
-        if delivery.ended || Instant::now() + Duration::from_secs(15) >= deadline {
+        if delivery.ended.is_some() || Instant::now() + Duration::from_secs(15) >= deadline {
             break;
         }
         let Some(Variant::String(text)) = session.doc.get_prop(r, "Source") else { break };
         let file = crate::paths::file_path(&session.doc, r).0;
         let (outcome, message, ended) = crate::confirm_source(session, r, &text, None);
         delivery.script(&file, outcome, &message);
-        delivery.ended = ended.is_some();
+        if ended.is_some() {
+            delivery.ended = session.end().or(Some("unknown"));
+        }
         if outcome != "applied" {
             break;
         }
