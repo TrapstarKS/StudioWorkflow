@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 import test_sw160_bridge as fixtures
-from studioworkflow import bridge, bridge_live
+from studioworkflow import bridge, bridge_files, bridge_live
 from studioworkflow.bridge import digest
 
 
@@ -277,7 +277,7 @@ class Wait(LiveCase):
                 said = self.ws._other_files("main", {self.path})
                 left = "uncertain" if state == "uncertain" else "pending"  # that one is never sent again by itself
                 self.assertEqual(said, {"count": count, "files": [{"path": other, "state": left}] * count})
-                self.assertEqual(self.ws._other_files("main", {other}) is None, bool(count))
+                self.assertEqual(self.ws._other_files("main", {other}) == {"unknown": "changed"}, bool(count))
                 checked = self.ws.verify("main")
                 self.assertEqual((checked["in_sync"], checked["differing_count"], checked.get("pending_writes", [])),
                                  (not count, 0, [{"path": other, "state": state}] * count))
@@ -316,8 +316,8 @@ class Wait(LiveCase):
                 self.assertIs(self.ask(other, flush=False)["files"][0]["confirmed"], False)
                 self.ws.auto_sync()
         self.assertEqual(self.ws.status("main", compact=True)["main"]["sync_issue_count"], 1)
-        with patch.object(bridge_live, "OTHERS_OPENED", 0):
-            self.assertIsNone(self.ws._other_files("main", {self.path}))
+        with patch.object(bridge_live, "OTHERS_SECONDS", 0):
+            self.assertEqual(self.ws._other_files("main", {self.path}), {"unknown": "reading"})
         self.ws.rebase("main", other, keep="studio")
         self.ws.auto_sync()
         self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
@@ -374,10 +374,10 @@ class Wait(LiveCase):
         other, new, gone = (f"ReplicatedStorage/{name}.luau" for name in ("Other", "New", "Gone"))
         self.open(self.record(), self.record("return 5\n", other), self.record("return 6\n", gone))
         self.assertNotIn("others", self.ask(self.path), "only for a caller that asks")
-        self.assertIsNone(self.ask(self.path, others=True)["others"], "no file was looked at yet")
+        self.assertEqual(self.ask(self.path, others=True)["others"], {"unknown": "starting"}, "no file was looked at yet")
         self.ws.archive_local_changes({})
-        with patch.object(bridge_live, "OTHERS_OPENED", 2):
-            self.assertIsNone(self.ask(self.path, others=True)["others"], "three files just saved have to be opened")
+        with patch.object(bridge_live, "OTHERS_SECONDS", 0):
+            self.assertEqual(self.ask(self.path, others=True)["others"], {"unknown": "reading"}, "files have to be opened")
         self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
         bridge.atomic_write(self.ws.work_file("main", other), "return 7\n")
         bridge.atomic_write(self.ws.work_file("main", new), "return 8\n")
@@ -393,7 +393,7 @@ class Wait(LiveCase):
         self.assertNotIn("others", self.ask(self.path, new, others=True, flush=False), "one of them did not arrive")
         self.ws.work_file("main", other).write_bytes(b"return '\xff'\n")
         answer = self.ask(self.path, others=True, flush=False)
-        self.assertEqual((answer["done"], "others" in answer), (True, False), "nobody can read the other file")
+        self.assertEqual((answer["done"], answer["others"]), (True, {"unknown": "unreadable"}), "nobody can read the other file")
 
     def test_a_clock_that_went_back_leaves_no_silent_observer_connected(self):
         self.open()
@@ -403,9 +403,106 @@ class Wait(LiveCase):
         checked = self.ws.verify("main")
         self.assertEqual((checked["state"], checked["in_sync"], checked["inventory"]["state"]), ("offline", False, "stale"))
         self.assertEqual((self.state(), self.info()["heartbeat_age_seconds"]), ("waiting_for_editor", None))
-        self.assertIsNone(self.ws._other_files("main", {"ReplicatedStorage/Other.luau"}))
+        self.assertEqual(self.ws._other_files("main", {"ReplicatedStorage/Other.luau"}), {"unknown": "not_observed"})
         self.post("/heartbeat")  # an observer that lives needs no new session
         self.assertIs(self.ws.verify("main")["in_sync"], True)
+
+    def test_a_list_of_scripts_that_is_still_arriving_is_never_called_complete(self):
+        """An editor sends one round of changes in several requests, the deletions first. Between two of them the files
+        that are here can all equal a shorter list."""
+        gone, new = "ReplicatedStorage/Gone.luau", "ReplicatedStorage/New.luau"
+        self.open(self.record(), self.record("return 5\n", gone))
+        self.ws.archive_local_changes({})
+        whole = self.ws.verify("main")
+        self.assertEqual((whole["in_sync"], whole["inventory"]["state"], whole["matching"]), (True, "current", 2))
+        self.post("/changes", deleted=[gone])
+        half = self.ws.verify("main")
+        self.assertEqual((half["in_sync"], half["matching"], half["scripts"], half["differing_count"]), (False, 1, 1, 0))
+        inventory = half["inventory"]
+        self.assertEqual((inventory["state"], inventory["updating"]["scripts"], inventory["updating"]["before"]), ("updating", 1, 2))
+        self.assertNotEqual(inventory["revision"], whole["inventory"]["revision"])
+        self.assertIn("still arriving", half["note"])
+        self.assertEqual(self.ws.changes("main")["inventory"]["state"], "updating")
+        for status in (self.info(), self.ws.status("main", compact=True)["main"]):
+            self.assertEqual((status["state"], status["updating"]["scripts"], status["updating"]["revision"]),
+                             ("ready", 1, inventory["revision"]))
+        bridge.atomic_write(self.ws.work_file("main", new), "return 7\n")
+        answer = self.ask(self.path, others=True, flush=False)
+        self.assertEqual((answer["done"], answer["others"]), (True, {"unknown": "updating"}))
+        self.assertEqual(self.ask(new, flush=False)["files"][0]["state"], "waiting", "the editor may be about to send it")
+        for _ in range(2):  # no request but a heartbeat ends the round
+            self.post("/changes", scripts=[self.record("return 7\n", new)])
+            updating = self.ws.verify("main")["inventory"]["updating"]
+            self.assertEqual((updating["scripts"], updating["before"]), (2, 2))
+        self.post("/heartbeat")
+        done = self.ws.verify("main")
+        self.assertEqual((done["in_sync"], done["inventory"]["state"], done["scripts"]), (True, "current", 2))
+        self.assertLess(done["inventory"]["list_changed_seconds_ago"], 60)
+        self.ws.archive_local_changes({})
+        self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
+
+    def test_an_edit_of_a_known_script_leaves_the_list_complete(self):
+        self.open()
+        self.post("/changes", scripts=[self.record("return 2\n")])
+        inventory = self.ws.verify("main")["inventory"]
+        self.assertEqual((inventory["state"], "list_changed_seconds_ago" in inventory), ("current", True), "the first list just came")
+        self.assertNotIn("updating", self.info())
+
+    def test_an_inventory_on_its_way_counts_what_came_and_since_when(self):
+        self.open()
+        self.post("/snapshot/start", count=3, snapshot_id="next")
+        self.post("/snapshot/batch", snapshot_id="next", scripts=[self.record()])
+        inventory = self.ws.changes("main")["inventory"]
+        self.assertEqual((inventory["state"], self.info()["state"]), ("stale", "refreshing"))
+        self.assertEqual({key: inventory["updating"][key] for key in ("scripts", "of", "before")}, {"scripts": 1, "of": 3, "before": 1})
+        self.assertGreaterEqual(inventory["updating"]["seconds"], 0)
+
+    def test_the_answer_of_the_rust_bridge_tells_about_the_others_too(self):
+        self.open()
+        self.ws.archive_local_changes({})
+        body = {"place": "main", "paths": [self.path], "others": True, "flush": False}
+        self.assertEqual(self.ws.wait_probe(body)["others"], {"count": 0, "files": []})
+
+    def test_files_of_an_earlier_process_are_read_once_for_the_others(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.enterContext(patch.object(bridge_files, "RACY_NS", 0))
+        self.ws.archive_local_changes({})
+        self.ws.inherited.extend([("main", self.path), ("main", other)])
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+        with patch.object(bridge_live, "OTHERS_SECONDS", 0):
+            self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []}, "nothing is left to open")
+
+    def test_line_endings_alone_are_in_place_and_are_not_sent(self):
+        self.open(self.record("return 1\n-- end\n"))
+        self.ws.config["sync_debounce_seconds"] = 0
+        file = self.ws.work_file("main", self.path)
+        file.write_bytes(b"return 1\r\n-- end\r\n")
+        row = self.ask(self.path)["files"][0]
+        self.assertEqual((row["state"], row["confirmed"], row["line_endings_only"]), ("synced", True, True))
+        self.assertEqual((self.ws.auto_sync(), self.post("/heartbeat")["operations"]), (None, []))
+        self.assertEqual((self.ws.changes("main")["changes"], self.ws.changes("main")["line_endings_only"]), ([], 1))
+        self.post("/changes", scripts=[self.record("return 1\n-- end\n")])
+        self.assertEqual(file.read_bytes(), b"return 1\r\n-- end\r\n", "the editor of this file keeps its line endings")
+        file.write_bytes(b"return 2\r\n-- end\r\n")
+        self.assertEqual(self.ask(self.path)["files"][0]["state"], "pending", "an edit is still an edit")
+
+    def test_a_wait_says_the_class_and_where_its_time_went(self):
+        record = self.record()
+        record["metadata"]["class"] = "ModuleScript"
+        self.open(record)
+        answer = self.ask(self.path, details=True)
+        self.assertEqual(answer["files"][0]["class"], "ModuleScript")
+        self.assertEqual(answer["inventory"]["revision"], self.ws.changes("main")["inventory"]["revision"])
+        self.assertNotIn("class", self.ask(self.path)["files"][0], "only on request")
+        self.local("return 2\n")
+        self.post("/heartbeat")
+        self.ws.queue_apply("main", self.path)
+        spent = self.ask(self.path, timeout_seconds=0.2, flush=False)["spent_ms"]
+        self.assertGreaterEqual(spent["queue"], 100, "nobody took it")
+        self.post("/heartbeat")
+        spent = self.ask(self.path, timeout_seconds=0.2, flush=False)["spent_ms"]
+        self.assertGreaterEqual(spent["delivery"], 100, "the editor has it")
 
     def test_line_endings_of_another_file_count_only_when_verify_counts_them(self):
         other = "ReplicatedStorage/Other.luau"

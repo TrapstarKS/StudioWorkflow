@@ -120,23 +120,22 @@ class InPlaceTests(FinishCase):
         self.assertEqual((result["verdict"], result["not_in_place"], len(result["files"])), ("not_in_place", 32, finish.LISTED))
         self.assertEqual([row["path"] for row in result["files"][:3]], ["Held.luau", "New.luau", "M0.luau"])
 
-    def test_a_long_list_is_asked_in_parts_and_one_unseen_part_proves_nothing(self):
-        paths = [f"M{index}.luau" for index in range(finish.WAIT_PATHS * 2 + 1)]
+    def test_a_long_list_is_one_wait_and_an_unseen_file_proves_nothing(self):
+        paths = [f"M{index}.luau" for index in range(401)]
         for path in paths:
             self.write(path, TEXT)
         asked = []
 
-        def answer(game, a):
-            asked.append(a["paths"])
-            state = "in_sync" if len(asked) != 2 else "unverified"
-            return {"files": [{"path": path, "state": state} for path in a["paths"]],
-                    "inventory": CURRENT if state == "in_sync" else STALE, "note": state}
+        def answer(game, a, **options):
+            asked.append((a["paths"], options))
+            return {"files": [{"path": path, "state": "unverified" if path == paths[300] else "in_sync"} for path in a["paths"]],
+                    "inventory": STALE, "spent_ms": {"queue": 90, "delivery": 40}}
 
         with mock.patch.object(mcp, "tool_wait_synced", side_effect=answer):
             result = self.finish(self.desk(), paths=paths)
-        self.assertEqual((sum(asked, []), max(map(len, asked))), (paths, finish.WAIT_PATHS))
-        self.assertEqual((result["ok"], result["verdict"], result["in_place"], result["not_in_place"]),
-                         (False, "offline", finish.WAIT_PATHS + 1, finish.WAIT_PATHS))
+        self.assertEqual(asked, [(paths, {"rows_only": True})])
+        self.assertEqual((result["ok"], result["verdict"], result["in_place"], result["not_in_place"], result["spent_ms"]),
+                         (False, "offline", 400, 1, {"queue": 90, "delivery": 40}))
         self.assertEqual(self.finish(self.desk(), paths=paths)["checked"], len(paths))
 
     def test_a_list_cut_short_says_how_many_there_are(self):

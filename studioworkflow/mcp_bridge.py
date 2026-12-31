@@ -20,7 +20,10 @@ CONNECT_SECONDS = 0.3  # Windows retries a refused loopback connect for about 2 
 REPLY_SECONDS = 5
 REPLY_LIMIT = 4 * 1024 * 1024
 SEARCH_SECONDS = 20  # the first one after an update opens every file
-WAIT_PATHS = 200
+WAIT_PATHS = 200  # in one request: every bridge takes these
+MAX_WAIT_PATHS = 20_000
+LATE_PASSES = 2  # over a list of several requests, past the deadline, to see it all at one moment
+REST_SECONDS = 2  # how long a wait whose files all arrived goes on to learn about the rest of the place
 # One /wait request. It answers as soon as the files settle, so a short one only lets a cancelled call end early.
 WAIT_SLICE_SECONDS = 5
 
@@ -78,12 +81,46 @@ def _valid(answer, place, paths):
             and [item.get("path") for item in files] == paths)
 
 
-def rest_of_place(others):
-    """What to add to a wait whose own files all arrived. `others` is the bridge's {"count", "files"}, or None when it
-    did not say."""
+# Why nobody can say now whether the whole place is in sync. The first four pass by themselves within seconds.
+REST_UNKNOWN = {
+    "starting": "the bridge just started and has not listed the files yet",
+    "updating": "the list of scripts of the place is still arriving",
+    "reading": "many files still have to be read",
+    "changed": "a file changed during the comparison",
+    "unreadable": "a file cannot be read: verify_sync names the problem",
+    "not_observed": "no editor in Edit shows the place now",
+    "play": "the place is in Play",
+    "not_compared": "no script was compared: verify_sync compares the whole place",
+    "not_told": "this bridge does not say: verify_sync does",
+}
+PASSING = ("starting", "updating", "reading", "changed")
+
+
+def unknown_rest(why):
+    return {"place_in_sync": None, "place_unknown": REST_UNKNOWN[why if why in REST_UNKNOWN else "not_told"]}
+
+
+def rest_of_place(answer, trusted=True):
+    """Whether the whole place is in sync, for the answer of a wait: true, false, or null with the reason."""
+    inventory = answer.get("inventory") or {}
+    if in_play(answer):
+        return unknown_rest("play")
+    if "updating" in inventory:
+        return unknown_rest("updating")
+    if answer.get("state") != "ready":
+        return unknown_rest("not_observed")
+    if not trusted:
+        return unknown_rest("changed" if answer.get("moving") else "not_observed")
+    if not all(item.get("confirmed") is True for item in answer["files"]):
+        # A path that names no file says nothing about the place.
+        return unknown_rest("not_compared") if all(
+            item.get("confirmed") is True or item["state"] == "missing" for item in answer["files"]) else {"place_in_sync": False}
+    others = answer.get("others")
     if not isinstance(others, dict) or type(others.get("count")) is not int or not isinstance(others.get("files"), list):
-        return {}
+        return unknown_rest(others.get("unknown") if isinstance(others, dict) else "not_told")
     if not others["count"]:
+        if not inventory:  # an older bridge cannot tell a list of scripts that is still arriving
+            return unknown_rest("not_told")
         return {"place_in_sync": True, "done": "Every file of the place is in sync, not only the ones asked for: "
                                                "verify_sync, changes and status have nothing to add about sync."}
     return {"place_in_sync": False, "others": {
@@ -97,37 +134,97 @@ def in_play(readiness):
     return readiness.get("state") == "play" or "playing" in str(readiness.get("reason") or "")
 
 
-def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
+def _together(answers, before):
+    """Whether the answers of a whole pass, one for each part of the list, show the place at one moment: the same inventory
+    at the same revision, or what every part had read before this pass began."""
+    if len(answers) == 1:
+        return True
+    if len({answer.get("inventory_id") for answer in answers if "inventory_id" in answer}) > 1:
+        return False
+    listed = {item["path"] for answer in answers for item in answer["files"]}
+    if any(row.get("path") in listed for row in (answers[-1].get("others") or {}).get("files") or ()):
+        return False  # it changed after its own part was read
+    revisions = {(answer.get("inventory") or {}).get("revision") for answer in answers}
+    return len(revisions) == 1 and None not in revisions or _read(answers) == before
+
+
+def _read(answers):
+    return [(answer.get("inventory_id"), item["path"], item["state"], item.get("local_sha256"), item.get("studio_sha256"))
+            for answer in answers for item in answer["files"]]
+
+
+def _merged(answers, spent, started):
+    """One answer for the whole list. What the last request said about the place is the newest."""
+    whole = {**answers[-1], "files": [item for answer in answers for item in answer["files"]],
+             "done": all(answer["done"] for answer in answers),
+             "elapsed_ms": round((time.monotonic() - started) * 1000)}
+    if spent:
+        whole["spent_ms"] = spent
+    if playing := next((answer for answer in answers if in_play(answer)), None):
+        whole.update({key: playing[key] for key in ("state", "reason") if key in playing})
+    if len({(answer.get("inventory") or {}).get("revision") for answer in answers}) > 1:
+        whole["inventory"] = {key: value for key, value in (whole.get("inventory") or {}).items() if key != "revision"}
+    return whole
+
+
+def wait(workspace, place, paths, *, timeout, grace, pauses, calls, others=True, details=False):
     """The bridge's last answer about these files and whether the editor behind it still holds the place, or None when
     this bridge has no /wait or stopped answering. It writes nothing in the place, so the older way can take over at
-    any point."""
-    if not 1 <= len(paths) <= WAIT_PATHS or "wait" not in routes(workspace):
+    any point. A long list goes in parts, and counts as settled only when all of them were seen settled together."""
+    if not 1 <= len(paths) <= MAX_WAIT_PATHS or "wait" not in routes(workspace):
         return None
+    parts = [paths[start:start + WAIT_PATHS] for start in range(0, len(paths), WAIT_PATHS)]
+    answers, spent, before = [None] * len(parts), {}, None
     started = time.monotonic()
     deadline = started + timeout
-    seconds, flush = 0, True  # the first one only asks, so that Play is told at once
+    seconds, flush, late, settled = 0, True, 0, None  # the first pass only asks, so that Play is told at once
+    every = True
     while True:
-        answer = request(workspace, "POST", "/wait",
-                         {"place": place, "paths": paths, "timeout_seconds": seconds, "flush": flush, "others": True},
-                         timeout=seconds + REPLY_SECONDS, on_open=calls.on_give_up)
-        if not _valid(answer, place, paths):
-            return None
+        # Later only the first part that is behind, until none is.
+        asked = range(len(parts)) if every else [next(i for i, answer in enumerate(answers) if not answer["done"])]
+        for index in asked:
+            answer = request(workspace, "POST", "/wait", {
+                "place": place, "paths": parts[index], "timeout_seconds": seconds if len(asked) == 1 else 0, "flush": flush,
+                "others": others and index == len(parts) - 1, **({"details": True} if details else {})},
+                timeout=seconds + REPLY_SECONDS, on_open=calls.on_give_up)
+            if not _valid(answer, place, parts[index]):
+                return None
+            answers[index] = answer
+            for phase, passed in (answer.get("spent_ms") or {}).items():
+                spent[phase] = spent.get(phase, 0) + passed
         flush = False
         now = time.monotonic()
-        confirmed = any(item.get("confirmed") is True for item in answer["files"])
+        done = all(answer["done"] for answer in answers)
+        every = done or now >= deadline or len(parts) == 1
+        if every and len(asked) < len(parts):
+            before = _read(answers)
+            continue  # each part arrived at its own moment
+        together = _together(answers, before)
+        before = _read(answers)
         # The editor can hand over between that answer and this line.
         trusted = True
-        if confirmed:
+        if any(item.get("confirmed") is True for answer in answers for item in answer["files"]):
             editor = edit_owner.read(workspace, place)
             trusted = editor.ready
-            if "inventory_id" in answer:
-                trusted = trusted and bool(editor.identity) and editor.identity[-1] == answer["inventory_id"]
-        final = answer["done"] and trusted
+            seen = {answer["inventory_id"] for answer in answers if "inventory_id" in answer}
+            if seen:
+                trusted = trusted and bool(editor.identity) and seen == {editor.identity[-1]}
+        final = done and trusted and together
         if final and now - started < grace:
-            final = not any(item["state"] == "waiting_for_editor" for item in answer["files"])
-        if final or in_play(answer) or now >= deadline or calls.gave_up():
-            return answer, trusted
-        if answer["done"]:  # /wait would answer the same at once
+            final = not any(item["state"] == "waiting_for_editor" for answer in answers for item in answer["files"])
+        whole = _merged(answers, spent, started)
+        if final and others and (whole.get("others") or {}).get("unknown") in PASSING:
+            settled = now if settled is None else settled
+            final = now - settled >= REST_SECONDS
+        if done and not together:
+            late += now >= deadline
+            if late <= LATE_PASSES and not calls.gave_up() and not in_play(whole):
+                time.sleep(min(next(pauses), max(0, deadline - now)))
+                continue
+            trusted, whole["moving"] = False, True
+        if final or in_play(whole) or now >= deadline or calls.gave_up():
+            return whole, trusted
+        if done:  # /wait would answer the same at once
             time.sleep(min(next(pauses), max(0, deadline - now)))
         seconds = round(min(WAIT_SLICE_SECONDS, max(0, deadline - time.monotonic())), 3)
 

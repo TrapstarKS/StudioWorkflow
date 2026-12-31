@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 import itertools
 import json
 import math
@@ -20,7 +19,8 @@ ROUTES = ["poll", "wait", "wake"]
 POLL_SECONDS = 6  # the plugin gives its request 8
 WAIT_SECONDS = 25
 WAIT_PATHS = 200
-OTHERS_SHOWN, OTHERS_OPENED = 5, 32
+OTHERS_SHOWN = 5
+OTHERS_SECONDS = 2  # what the files that have to be opened may take, inside one request
 RECHECK_SECONDS = 0.25  # another process commits without telling this one
 SAVE_SETTLE_SECONDS = 0.3
 SHIPPED_DEBOUNCE_SECONDS = 1.5
@@ -200,7 +200,7 @@ class LiveSync:
             paths = [change["path"] for change in self.changes(place)["changes"]]
         if body.get("flush", True) and paths:
             self._flush_saves(place, paths)
-        return self._wait_answer(place, paths)
+        return self._wait_answer(place, paths, body)
 
     def _flush_saves(self, place, paths):
         if not self.config.get("auto_sync", False):
@@ -222,33 +222,48 @@ class LiveSync:
         if paths is None:
             paths = [change["path"] for change in self.changes(place)["changes"]]
         flush = body.get("flush", True)
+        # queue: not handed to the editor yet. delivery: until the place was seen holding it. proof: comparing.
+        spent, mark = {"queue": 0.0, "delivery": 0.0, "proof": 0.0}, started
+
+        def passed(phase):
+            nonlocal mark
+            mark, before = time.monotonic(), mark
+            spent[phase] += mark - before
+
         while True:
             seen = self.activity
             if flush and paths:
                 self._flush_saves(place, paths)
                 flush = False
-            answer = self._wait_answer(place, paths)
-            elapsed = time.monotonic() - started
+                passed("queue")
+            answer = self._wait_answer(place, paths, body)
+            passed("proof")
+            elapsed = mark - started
             if answer["done"] or elapsed >= limit or stopped():
-                answer.update(timed_out=not answer["done"], elapsed_ms=round(elapsed * 1000))
-                if body.get("others") is True and paths and all(item["confirmed"] for item in answer["files"]):
-                    with suppress(OSError, ValueError, sqlite3.Error):  # a file nobody can read spoils no confirmation
-                        answer["others"] = self._other_files(place, set(paths))
+                answer.update(timed_out=not answer["done"], elapsed_ms=round(elapsed * 1000),
+                              spent_ms={phase: round(seconds * 1000) for phase, seconds in spent.items()})
                 return answer
             self._wait_activity(seen, min(limit - elapsed, RECHECK_SECONDS))
             time.sleep(0.02)
+            passed("queue" if any(item["state"] == "waiting" or item.get("operation_state") == "queued"
+                                  for item in answer["files"]) else "delivery")
 
     def _other_files(self, place, paths):
         """How many files besides these, which the place holds, are not in sync, and the first of them. A file counts by
-        the rules of verify, and also while a wait on it would not confirm it. None when the place or one of these files
-        changed meanwhile, or when it takes long to tell, as right after a start."""
+        the rules of verify, and also while a wait on it would not confirm it. {"unknown": reason} when that cannot be
+        told now."""
         if place not in self.local_files.places:
-            return None
+            return {"unknown": "starting"}
         with self.connect(durable=False) as connection:
             going = self.writes_going(connection, place)  # one can arrive while the files are compared
-        inventory, changes = self.differing_files(place, OTHERS_OPENED, prove=True)
-        if inventory["state"] != "current" or changes is None or any(row["path"] in paths for row in changes):
-            return None
+        until = time.monotonic() + OTHERS_SECONDS
+        inventory, changes = self.differing_files(place, prove=True, until=until)
+        if inventory["state"] != "current":
+            return {"unknown": "updating" if inventory["state"] == "updating" else "not_observed"}
+        if changes is None:
+            return {"unknown": "reading"}
+        if any(row["path"] in paths for row in changes):
+            return {"unknown": "changed"}
         with self.connect(durable=False) as connection:
             stuck = {row["path"] for row in connection.execute(
                 "SELECT path FROM autosync WHERE place=? AND state IN ('blocked','package')", (place,))}
@@ -262,7 +277,7 @@ class LiveSync:
             # A write that already left the file can still reach the place, whatever the file holds now.
             going |= self.writes_going(connection, place)
             if going.keys() & paths:
-                return None
+                return {"unknown": "changed"}
             # Without a script in the place it can reach nothing.
             rows += [{"path": path, "state": "uncertain" if going[path] == "uncertain" else "pending"}
                      for path in sorted(going.keys() - {row["path"] for row in rows})
@@ -270,11 +285,11 @@ class LiveSync:
             # Equal text is no proof: the script was replaced, or an edit stored for the file needs a decision.
             conflicts = {row["path"] for row in self._deferred(connection, place) if row["state"] == "conflict"}
             doubtful = conflicts.union(stuck, replaced) - paths.union(row["path"] for row in rows)
-            if len(doubtful) > OTHERS_OPENED:
-                return None
             session, readiness = self._readiness(connection, place)
             pause = self.outbound_pause(connection, place)
             for path in sorted(doubtful):
+                if time.monotonic() >= until:
+                    return {"unknown": "reading"}
                 item = self._file_sync(connection, place, path, session, readiness, pause)
                 if path in conflicts or not item["confirmed"]:
                     rows.append({"path": path, "state": "blocked" if path in conflicts else item["state"]})
@@ -286,29 +301,43 @@ class LiveSync:
                  if row["path"] not in seen and row["path"] not in listed]
         return {"count": len(rows), "files": rows[:OTHERS_SHOWN]}
 
-    def _wait_answer(self, place, paths):
+    def _wait_answer(self, place, paths, body=None):
+        body = body or {}
         with self.path_batch(), self.connect(durable=False) as connection:
             # An echo changes both the script hash and the pending operation in one commit.
             connection.execute("BEGIN")
             session, readiness = self._readiness(connection, place)
+            inventory = self._inventory(connection, place, session, readiness)
             pause = self.outbound_pause(connection, place)
             files = [self._file_sync(connection, place, path, session, readiness, pause) for path in paths]
+            if body.get("details") is True:
+                for item in files:
+                    row = connection.execute("SELECT json_extract(metadata,'$.class') FROM scripts WHERE place=? AND path=?",
+                                             (place, item["path"])).fetchone()
+                    if row and row[0]:
+                        item["class"] = row[0]
         counts = {"synced": 0, "waiting": 0, "blocked": 0}
         for item in files:
             final = item["state"] in FINAL_FILE_STATES and item["state"] != "waiting_for_editor"
             counts["synced" if item["confirmed"] else "blocked" if final else "waiting"] += 1
         answer = {"ok": True, "place": place, "done": all(item["state"] in FINAL_FILE_STATES for item in files),
                   "timed_out": False, "elapsed_ms": 0, "state": readiness["state"], "reason": readiness["reason"],
-                  "counts": counts, "files": files[:WAIT_PATHS]}
+                  "inventory": inventory, "counts": counts, "files": files[:WAIT_PATHS]}
         if counts["synced"]:
             answer["inventory_id"] = session["inventory_id"]
         if len(files) > WAIT_PATHS:
             answer["files_omitted"] = len(files) - WAIT_PATHS
+        if body.get("others") is True and files and all(item["confirmed"] for item in files):
+            try:
+                answer["others"] = self._other_files(place, set(paths))
+            except (OSError, ValueError, sqlite3.Error):  # a file nobody can read spoils no confirmation
+                answer["others"] = {"unknown": "unreadable"}
         return answer
 
     def _file_sync(self, connection, place, path, session, readiness, pause):
-        """One file's answer. Only a ready place that holds exactly the local text confirms it."""
-        from .bridge import digest, read_text
+        """One file's answer. Only a ready place that holds the local text confirms it. Line endings are no other text
+        while a later edit of the file would be sent."""
+        from .bridge import digest, read_text, same_but_line_endings
         row = connection.execute("""SELECT s.hash,s.metadata,b.path IS NOT NULL AS based,
                 a.state,a.detail,a.observed_hash,i.session AS bound_session,i.instance_id AS bound_instance,
                 EXISTS(SELECT 1 FROM leases l WHERE l.place=w.place AND l.path=w.path) AS leased
@@ -325,6 +354,7 @@ class LiveSync:
 
         def answer(state, detail=""):
             return {"path": path, "state": state, "detail": detail, "operation_id": operation["id"] if operation else None,
+                    **({"operation_state": operation["state"]} if operation else {}),
                     "local_sha256": local_hash, "studio_sha256": row["hash"], "confirmed": state == "synced"}
 
         try:
@@ -347,17 +377,23 @@ class LiveSync:
                 return answer("blocked", "Delivery is uncertain; it is never sent again without a fresh observation")
             return answer("pending", "Awaiting Studio confirmation")
         if row["hash"] is None:
-            return (answer("blocked", "The script is no longer in the place") if row["based"]
-                    else answer("local_only", "Exists only as a local file"))
+            if row["based"]:
+                return answer("blocked", "The script is no longer in the place")
+            if "updating" in readiness:
+                return answer("waiting", "The list of scripts of the place is still arriving and does not have this one yet")
+            return answer("local_only", "Exists only as a local file")
         if local is None:
             return answer("blocked", "The local file was deleted; that never deletes the script")
         noted = row["state"] if row["observed_hash"] == local_hash else None
-        if local_hash == row["hash"]:
+        line_endings = (local_hash != row["hash"] and row["based"] and noted not in ("blocked", "package")
+                        and same_but_line_endings(local, connection.execute(
+                            "SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()[0]))
+        if local_hash == row["hash"] or line_endings:
             instance = json.loads(row["metadata"]).get("instance_id", "")
             if (row["bound_session"] is not None
                     and (row["bound_session"], row["bound_instance"]) != (session["session"], instance)):
                 return answer("blocked" if noted == "blocked" else "waiting", row["detail"] or "Waiting to rebind this script")
-            return answer("synced")
+            return {**answer("synced"), **({"line_endings_only": True} if line_endings else {})}
         if not row["based"]:
             return answer("unbased", "Differs from the place and has no recorded base; rebase it explicitly")
         if noted in ("blocked", "package", "held"):

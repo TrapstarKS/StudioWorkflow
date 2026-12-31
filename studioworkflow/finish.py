@@ -10,9 +10,9 @@ import time
 
 from . import mcp_jobs, observer_save
 from .change import CLOUD_VERSION_PROOF
-from .mcp_bridge import WAIT_PATHS
 
 LISTED = 20
+SPENT_SHOWN = 100  # milliseconds in all, below which nobody asks where they went
 SAVE_MARGIN = 5  # seconds that keep the verdict of a sync that did not end inside the call that asked for a save
 SAVED_PATHS, SAVED_NAMES = 32, 256  # files that one read of a saved version compares, and names in all their paths
 IN_PLACE = ("in_sync", "applied")
@@ -26,6 +26,7 @@ NEXT = {
     "offline": "status says what is connected and what to call. Do not report the files as delivered.",
     "not_in_place": "Settle each file by its state and detail, then call finish again. Do not report them as delivered.",
 }
+STILL_ARRIVING = "The list of scripts of the place is still arriving, so nothing is proven yet. Call finish again in a few seconds."
 ON_ITS_WAY = "The bridge has not closed an earlier edit, which can still reach the place. Call finish again."
 CHANGED = "A file changed while it was being checked. Call finish again."
 NEVER_AGAIN = "Do not save again. "
@@ -68,7 +69,8 @@ def finish(core, game, a, place, paths, saving):
     seconds = core.CALL_SECONDS if a.get("timeout") is None else float(a["timeout"])
     if core.CALLS.current() is not None:
         seconds = min(seconds, core.CALL_SECONDS - (SAVE_MARGIN if saving else 0))
-    report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0)
+    spent = {}
+    report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0, spent)
     delivered, checked = report.pop("delivered", paths), report.pop("checked_files", None)
 
     def edited():
@@ -84,7 +86,8 @@ def finish(core, game, a, place, paths, saving):
             first = f"{SETTLE} " if report["next"].startswith(SETTLE) else NEVER_AGAIN
             report.update(ok=False, verdict="saved_newer_text", next=first + "A file changed during the save, so this "
                           "version can hold a text that nobody compiled. Call finish again with the same paths, without save.")
-    return {**report, "seconds": round(time.monotonic() - began, 1)}
+    return {**report, "seconds": round(time.monotonic() - began, 1),
+            **({"spent_ms": spent} if sum(spent.values()) >= SPENT_SHOWN else {})}
 
 
 def phase(name):
@@ -100,8 +103,13 @@ def stamps(core, files, paths):
     return {path: core.file_stamp(core.place_file(files, path)) for path in paths}
 
 
-def in_place(core, game, place, paths, deadline, offline_wait):
-    """Whether these files compile and the place holds their text. Without paths, the whole place."""
+def in_place(core, game, place, paths, deadline, offline_wait, spent):
+    """Whether these files compile and the place holds their text. Without paths, the whole place. `spent` takes the
+    milliseconds of each part of the wait, as the bridge and the comparison tell them."""
+    def add(answer):
+        for name, passed in (answer.get("spent_ms") or {}).items():
+            spent[name] = spent.get(name, 0) + passed
+
     phase("checking_files")
     base, whole = {"ok": False, "place": place}, not paths
     if whole:
@@ -125,6 +133,7 @@ def in_place(core, game, place, paths, deadline, offline_wait):
     if paths:
         phase("waiting_for_sync")
         answer = waited(core, game, place, paths, deadline, offline_wait)
+        add(answer)
         rows = answer["files"]
         # A write can be confirmed while a newer text of the same file still waits.
         left = [row if row["state"] not in IN_PLACE else {**row, "state": "pending"} for row in rows
@@ -135,6 +144,7 @@ def in_place(core, game, place, paths, deadline, offline_wait):
         phase("comparing_place")
         status = quiet(core, game, place)  # before the comparison: a write that lands after it would go unseen
         compared = game.cli("verify", "--place", place, "--limit", LISTED)
+        add(compared)
     if before != stamps(core, files, watched):
         return {**base, "verdict": "pending", "next": CHANGED}
     if whole:
@@ -149,17 +159,8 @@ def in_place(core, game, place, paths, deadline, offline_wait):
 
 
 def waited(core, game, place, paths, deadline, offline_wait):
-    """wait_synced in lists that the bridge answers itself: a longer one is read file by file from the index."""
-    answers = [core.tool_wait_synced(game, {"place": place, "paths": paths[start:start + WAIT_PATHS],
-                                            "offline_wait": offline_wait if not start else 0,
-                                            "timeout": max(0.0, deadline - time.monotonic())})
-               for start in range(0, len(paths), WAIT_PATHS)]
-    if len(answers) == 1:
-        return answers[0]
-    seen = [answer["inventory"] for answer in answers if answer.get("inventory")]
-    return {"files": [row for answer in answers for row in answer["files"]],
-            "inventory": next((one for one in seen if one.get("state") != "current"), None),
-            "note": " | ".join(dict.fromkeys(answer["note"] for answer in answers if answer.get("note"))) or None}
+    return core.tool_wait_synced(game, {"place": place, "paths": paths, "offline_wait": offline_wait,
+                                        "timeout": max(0.0, deadline - time.monotonic())}, rows_only=True)
 
 
 def quiet(core, game, place):
@@ -180,7 +181,7 @@ def compiled(core, game, place, paths):
 
 
 def undelivered(rows, total, answer):
-    unseen = (answer.get("inventory") or {}).get("state", "current") != "current"
+    unseen = (answer.get("inventory") or {}).get("state", "current") not in ("current", "updating")
     # Only the first ones are listed, and one that needs a decision must not hide behind those on their way.
     rows = sorted(rows, key=lambda row: row["state"] == "pending" and row.get("sync") not in NOT_SENT)
     states = {row["state"] for row in rows}
@@ -202,15 +203,17 @@ def different(compared, playing):
     kinds = "differing", "pending_writes", "local_only", "missing_local"
     counts = {f"{name}_count": compared[f"{name}_count"] for name in kinds if compared.get(f"{name}_count")}
     lists = {name: compared[name] for name in kinds if compared.get(name)}
+    arriving = "updating" in (compared.get("inventory") or {})
     observed = compared.get("state") == "ready" and (compared.get("inventory") or {}).get("state") == "current"
     # The bridge closes these by itself, except a write whose result is unknown.
     closing = set(lists) == {"pending_writes"} and all(row.get("state") != "uncertain" for row in lists["pending_writes"])
     kind = "play" if playing or compared.get("state") == "play" else (
-        "pending" if compared.get("state") == "refreshing" else "offline" if not observed else
+        "pending" if arriving or compared.get("state") == "refreshing" else "offline" if not observed else
         "pending" if closing else "not_in_place")
     # What matched the last text seen says nothing of a place that nobody observes now.
     return {"verdict": "pending" if kind == "play" else kind, **({"in_place": compared.get("matching")} if observed else {}),
-            **counts, **lists, "next": ON_ITS_WAY if kind == "pending" and closing else NEXT[kind]}
+            **counts, **lists, "next": STILL_ARRIVING if kind == "pending" and arriving else
+            ON_ITS_WAY if kind == "pending" and closing else NEXT[kind]}
 
 
 def receipt_confirmed(receipt, place):
@@ -223,7 +226,8 @@ def receipt_confirmed(receipt, place):
 
 
 def settled(core, game, place, edited):
-    """A save asked before the bridge closed its rows would be refused as sync_pending. The save itself still checks.
+    """A save asked before the bridge closed its rows, or the editor its round of changes, would be refused as
+    sync_pending. The save itself still checks.
     A newer text of these files is not waited for: nothing compiled it."""
     until = time.monotonic() + SYNC_SETTLES
     while time.monotonic() < until and not core.CALLS.gave_up():
@@ -231,7 +235,8 @@ def settled(core, game, place, edited):
             row = ((game.bridge_health() or {}).get("status") or {}).get(place) or {}
         except (core.ToolError, *SKIPPED):
             return
-        if type(row.get("sync_pending")) is not int or not row["sync_pending"] or edited():
+        busy = "updating" in row or type(row.get("sync_pending")) is int and row["sync_pending"]
+        if not busy or edited():
             return
         time.sleep(0.1)
 

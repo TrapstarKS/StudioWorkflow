@@ -26,6 +26,11 @@ def item(path, state, **fields):
             "studio_sha256": "1" * 64, "confirmed": state == "synced", **fields}
 
 
+def told(revision="r1", **fields):
+    """What only a bridge of this release says of its inventory."""
+    return {"inventory": {"state": "current", "age_seconds": 0.1, "revision": revision, **fields}}
+
+
 def reply(*files, state="ready", done=None):
     final = all(file["state"] not in ("waiting", "pending") for file in files)
     return {"ok": True, "place": "main", "done": final if done is None else done, "timed_out": False,
@@ -69,6 +74,8 @@ class BridgeCase(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 case.requests.append((self.path, body))
+                if callable(case.answers):
+                    return self.respond(case.answers(body))
                 self.respond(case.answers.pop(0) if len(case.answers) > 1 else case.answers[0])
 
             def log_message(self, *arguments):
@@ -116,7 +123,7 @@ class WaitTests(BridgeCase):
         self.assertIs(self.wait("A.luau", "B.luau", timeout=5)["all_synced"], True)
 
     def test_a_finished_wait_leaves_nothing_to_check_with_another_call(self):
-        self.answers = [{**reply(item("A.luau", "synced")), "others": {"count": 0, "files": []}}]
+        self.answers = [{**reply(item("A.luau", "synced")), **told(), "others": {"count": 0, "files": []}}]
         for result in (self.wait(timeout=5), self.wait("A.luau", timeout=5)):
             self.assertIs(result["place_in_sync"], True)
             self.assertIn("verify_sync, changes and status have nothing to add", result["done"])
@@ -131,13 +138,48 @@ class WaitTests(BridgeCase):
         self.assertEqual((result["all_synced"], result["place_in_sync"]), (True, False))
         self.assertEqual((result["others"]["count"], result["others"]["files"]), (7, left))
         self.assertNotIn("done", result)
-        self.answers = [reply(item("A.luau", "synced"))]  # a bridge that does not say
-        self.assertNotIn("place_in_sync", self.wait(timeout=5))
+        # An older bridge does not say it, or cannot know that its list of scripts is whole.
+        for older in ({}, {"others": None}, {"others": {"count": 0, "files": []}}):
+            self.answers = [{**reply(item("A.luau", "synced")), **older}]
+            result = self.wait(timeout=5)
+            self.assertEqual((result["state"], result["place_in_sync"], "done" in result), ("in_sync", None, False))
+            self.assertIn("does not say", result["place_unknown"])
+
+    def test_whether_the_place_is_in_sync_is_always_answered(self):
+        synced = item("A.luau", "synced")
+        for answer, expected, why in (
+                ({**reply(synced), **told(), "others": {"unknown": "unreadable"}}, None, "cannot be read"),
+                (reply(item("A.luau", "local_only")), False, None),
+                (reply(item("A.luau", "missing")), None, "no script was compared"),
+                (reply(item("A.luau", "waiting"), state="play"), None, "in Play"),
+                (reply(item("A.luau", "waiting_for_editor"), state="offline"), None, "no editor"),
+                ({**reply(synced), **told(state="updating", updating={"scripts": 497, "before": 512, "seconds": 0.4}),
+                  "others": {"unknown": "updating"}}, None, "still arriving")):
+            with self.subTest(why=why):
+                self.answers = [answer]
+                result = self.wait("A.luau", timeout=0)
+                self.assertIs(result["place_in_sync"], expected)
+                self.assertNotIn("done", result)
+                self.assertEqual("place_unknown" in result, why is not None)
+                self.assertIn(why or "", result.get("place_unknown", ""))
+        self.assertEqual((result["updating"]["scripts"], result["revision"]), (497, "r1"))
+
+    def test_what_passes_by_itself_is_asked_again_for_a_moment(self):
+        arriving = {**reply(item("A.luau", "synced")), **told(), "others": {"unknown": "updating"}}
+        self.answers = [arriving, arriving, {**arriving, "others": {"count": 0, "files": []}}]
+        self.assertIs(self.wait(timeout=10)["place_in_sync"], True)
+        self.answers = [arriving]
+        with mock.patch.object(mcp_bridge, "REST_SECONDS", 0.2):
+            started = time.monotonic()
+            result = self.wait(timeout=30)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual((result["state"], result["place_in_sync"]), ("in_sync", None))
 
     def test_the_rest_of_the_place_is_not_vouched_for_by_an_editor_that_left(self):
         self.editor.return_value = edit_owner.View("recovering")
-        self.answers = [{**reply(item("A.luau", "synced")), "others": {"count": 0, "files": []}}]
-        self.assertNotIn("place_in_sync", self.wait(timeout=0.2))
+        self.answers = [{**reply(item("A.luau", "synced")), **told(), "others": {"count": 0, "files": []}}]
+        result = self.wait(timeout=0.2)
+        self.assertEqual((result["place_in_sync"], "done" in result), (None, False))
 
     def test_an_editor_that_left_right_after_the_answer_confirms_nothing(self):
         self.editor.return_value = edit_owner.View("recovering")
@@ -379,6 +421,151 @@ class RestartTests(BridgeCase):
             self.assertIsNone(mcp_bridge.ensure(self.game))
             self.assertFalse(mcp_bridge.due(self.game))
         self.launch.assert_not_called()
+
+
+class LongListTests(BridgeCase):
+    """Lists that take several requests of the bridge. Each request answers the paths it was asked, and `place` holds what
+    differs from a place that is still and in sync."""
+
+    def setUp(self):
+        super().setUp()
+        self.answers = self.answer
+        self.asked = 0
+
+    def answer(self, body):
+        self.asked += 1
+        files = [item(path, "synced", **{"class": "ModuleScript"}) for path in body["paths"]]
+        return {**reply(*files), **told(), "inventory_id": "a" * 32,
+                **({"others": {"count": 0, "files": []}} if body["others"] else {})}
+
+    @staticmethod
+    def paths(count):
+        return [f"ReplicatedStorage/Modules/Module{index}.luau" for index in range(count)]
+
+    def owner_of(self, inventory):
+        self.editor.return_value = edit_owner.View("ready", edit_owner.PLUGIN, ("session", 1, "snap", 1, inventory))
+
+    def test_a_list_of_any_size_gets_one_answer(self):
+        self.owner_of("a" * 32)
+        for count in (1, 199, 200, 201, 5000):
+            with self.subTest(count=count):
+                self.requests.clear()
+                asked = self.paths(count)
+                result = self.wait(*asked, *asked[:3], timeout=30)  # a path given twice is one file
+                parts = [body["paths"] for body in self.sent()]
+                self.assertEqual(sum(parts, []), asked)
+                self.assertLessEqual(max(map(len, parts)), 200)
+                self.assertEqual([body["others"] for body in self.sent()], [False] * (len(parts) - 1) + [True])
+                self.assertEqual((result["all_synced"], result["place_in_sync"]), (True, True))
+                if count <= 200:
+                    self.assertEqual([row["path"] for row in result["files"]], asked)
+                else:
+                    self.assertEqual((result["count"], result["by_state"], result["files"]), (count, {"in_sync": count}, []))
+                    self.assertLess(len(mcp.compact_json(result)), 600)
+
+    def test_a_list_above_the_limit_is_refused_before_any_request(self):
+        with mock.patch.object(mcp_bridge, "MAX_WAIT_PATHS", 300), self.assertRaisesRegex(mcp.ToolError, "300 files.*301"):
+            self.wait(*self.paths(301))
+        self.assertEqual(self.sent(), [])
+        self.assertGreaterEqual(mcp_bridge.MAX_WAIT_PATHS, 10_000)
+
+    def test_a_long_answer_names_only_the_files_that_need_attention(self):
+        asked = self.paths(401)
+
+        def answer(body):
+            files = [item(path, "synced") for path in body["paths"]]
+            for row in files:
+                if row["path"] == asked[0]:
+                    row.update(state="pending", confirmed=False)
+                if row["path"] == asked[400]:  # the place holds another text
+                    row.update(state="unbased", confirmed=False, studio_sha256="2" * 64)
+            return {**reply(*files), **told(), "inventory_id": "a" * 32}
+
+        self.owner_of("a" * 32)
+        self.answers = answer
+        result = self.wait(*asked, timeout=0)
+        self.assertEqual((result["all_synced"], result["place_in_sync"], result["by_state"]),
+                         (False, False, {"pending": 1, "in_sync": 399, "unbased": 1}))
+        self.assertEqual([(row["path"], row["state"]) for row in result["files"]], [(asked[400], "unbased"), (asked[0], "pending")])
+
+    def test_a_revision_that_moves_in_the_middle_starts_the_comparison_again(self):
+        self.owner_of("a" * 32)
+        asked = self.paths(201)
+
+        def answer(body):
+            answered = self.answer(body)
+            changed = self.asked == 1  # after its part was read, a file of it changed and came back in sync
+            for row in answered["files"][:1] if body["paths"][0] == asked[0] else ():
+                row.update({key: ("1" if changed else "3") * 64 for key in ("local_sha256", "studio_sha256")})
+            return {**answered, **told("old" if changed else "new")}
+
+        self.answers = answer
+        result = self.wait(*asked, timeout=10, details=True)
+        self.assertEqual((result["all_synced"], result["revision"], len(self.sent())), (True, "new", 4))
+        self.assertEqual(result["files"][0]["sha256"], "3" * 64, "nothing of the first pass is left")
+
+    def test_a_place_that_others_keep_editing_is_proven_by_two_equal_readings(self):
+        self.owner_of("a" * 32)
+        self.answers = lambda body: {**self.answer(body), **told(f"r{self.asked}")}
+        result = self.wait(*self.paths(201), timeout=10, details=True)
+        self.assertEqual((result["all_synced"], len(self.sent()), "revision" in result), (True, 4, False))
+
+    def test_two_inventories_are_never_one_answer(self):
+        asked = self.paths(201)
+        self.owner_of("b" * 32)
+
+        def moved(body):  # the editor started over between the first part and the second
+            return {**self.answer(body), "inventory_id": ("a" if self.asked == 1 else "b") * 32}
+
+        self.answers = moved
+        self.assertIs(self.wait(*asked, timeout=10)["all_synced"], True)
+        self.assertEqual(len(self.sent()), 4)
+        self.answers = lambda body: {**self.answer(body), "inventory_id": ("a" if len(body["paths"]) == 200 else "b") * 32}
+        self.requests.clear()
+        result = self.wait(*asked, timeout=0)
+        self.assertEqual((result["all_synced"], result["by_state"], result["place_in_sync"]), (False, {"pending": 201}, None))
+        self.assertEqual((result["files"][0]["detail"], result["files_omitted"]), (mcp.MOVING, 151))
+        self.assertLessEqual(len(self.sent()), 6, "a place that never rests ends the call")
+
+    def test_a_part_that_answers_other_paths_proves_nothing(self):
+        asked = self.paths(201)
+        first = asked[:200]
+        self.answers = lambda body: {**self.answer({**body, "paths": first}), "others": {"count": 0, "files": []}}
+        self.assertIsNone(mcp_bridge.wait(self.game, "main", asked, timeout=0, grace=0, pauses=mcp.backoff(1.0), calls=mcp.CALLS))
+
+    def test_only_a_part_that_is_behind_is_waited_for(self):
+        self.owner_of("a" * 32)
+        asked = self.paths(401)
+
+        def answer(body):
+            answered = self.answer(body)
+            if self.asked == 2:  # the second part has an edit on its way
+                answered["files"][0].update(state="pending", confirmed=False)
+                answered["done"] = False
+            return answered
+
+        self.answers = answer
+        self.assertIs(self.wait(*asked, timeout=10)["all_synced"], True)
+        self.assertEqual([(body["paths"][0], body["flush"], body["timeout_seconds"] > 0) for body in self.sent()], [
+            (asked[0], True, False), (asked[200], True, False), (asked[400], True, False), (asked[200], False, True),
+            (asked[0], False, False), (asked[200], False, False), (asked[400], False, False)])
+
+    def test_details_come_in_pages_with_the_syntax_of_each_file(self):
+        self.owner_of("a" * 32)
+        asked = self.paths(1000)
+        broken = {"ok": False, "errors": [{"path": asked[0], "line": 1, "message": "no"}]}
+        seen, offset = [], 0
+        while offset is not None:
+            with mock.patch.object(self.game, "cli", return_value=broken):
+                result = self.wait(*asked, timeout=5, details=True, check_syntax=True, offset=offset)
+            self.assertLess(len(mcp.compact_json(result)), mcp.MAX_OUTPUT)
+            seen += result["files"]
+            offset = result.get("next_offset")
+        self.assertEqual([row["path"] for row in seen], asked)
+        self.assertEqual(seen[0], {"path": asked[0], "state": "in_sync", "sha256": "1" * 64, "class": "ModuleScript",
+                                   "parent": "ReplicatedStorage/Modules", "syntax": "error"})
+        self.assertEqual((seen[1]["syntax"], result["revision"], result["syntax"]["ok"]), ("ok", "r1", False))
+        self.assertNotIn("done", result)
 
 
 if __name__ == "__main__":
