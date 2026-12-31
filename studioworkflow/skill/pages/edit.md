@@ -15,7 +15,7 @@ The usual way is in the skill: edit, one `finish`, stop. This page is for the re
 
 - **Automatic.** The save of a file sends it. A larger edit in several steps goes out half done, unless the file is held.
 - **Held.** `check_syntax` on the `paths`, the tests, then `apply` once per file. Never drop a hold only to use `change`.
-- **Paused.** With `pause_sync` files, `changes`, `check_syntax` and reads work and nothing leaves. `paused: false` names the files saved meanwhile, and sends them only with `confirm: true`, when the user releases them.
+- **Paused.** With `pause_sync` nothing leaves. `paused: false` names the files saved meanwhile, and sends them only with `confirm: true`, when the user releases them.
 - **`change`.** 1–16 clean scripts without a hold, in one call: `edits` with `path`, a unique `old`, `new` and, better, `sha256`. It compiles before it writes. `sync` must match `auto_sync`. Up to 1 MiB in total. With an approved save, `"save": true, "confirm": true` also saves after delivery. Then no other wait, check or save is needed: read `phase`, `delivery`, `save` and `rollback`.
 - **New scripts.** `apply` with `create: true` takes up to 100 `paths` and makes parents and required modules first, so give together the files that require each other. A script with children is `Shop.luau` beside the folder `Shop/`. Answers, file by file: `created`, `already_exists`, `refused` (nothing was sent, read `reason`) and `unknown` (look for it with `get_instance`, do not repeat).
 
@@ -23,8 +23,8 @@ After a failed `change`, rollback is local only. On `preserved_conflict` or unkn
 
 ## Proof
 
-- `wait_synced` without `paths` takes the files that differ, and with none it says `nothing_pending` and `all_synced: false`: nothing was proven. `place_in_sync: null` is not a yes: read `place_unknown`.
-- `updating`: the list of scripts is still arriving. Call again, and compare the count with what you expect.
+- `wait_synced` without `paths` takes the files that differ, and with none it says `nothing_pending` and `all_synced: false`: nothing was proven. `place_in_sync: null` is not a yes.
+- `updating`: the list of scripts is still arriving. Call again.
 - `applied` with `local_matches_place: false`: the place was not seen with this text yet. Call `wait_synced` again, it sends nothing.
 - `confirmed: false` after `apply`: read `history(operation=ID)`. It is proven by `observed` with `current_identity_matches` and `source_matches_requested`. Do not send it again.
 - When the exact bytes matter, compare `sha256` and read the inventory age.

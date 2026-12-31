@@ -12,15 +12,15 @@ Run `doctor` under the failing Python to check every place and the selected `rbx
 | `index_busy`, `busy` | Wait `retry_after`, then read the operation. Do not apply again |
 | `session expired` | This connector ended for this chat. Use the other prefix, or the CLI `call TOOL --json '{...}'` (`play-test` for a Play). Read the target before any write. `status` again on the same one does not help |
 | `session_lost`, a timeout of a write | Jobs can be lost. Read `history(operation=ID)` and the target. Never send it by another connector |
-| `waiting` from `connect` | A Studio (PID) may have the place. Do not repeat it: the observer joins by itself. Use local files and the saved copy |
-| `editor_differs` | Nothing was sent: `expect` named another editor. Read the target and `edit_session` in `status` |
+| `waiting` from `connect` | A Studio may have the place. Do not repeat it: the join follows by itself |
+| `editor_differs` | Nothing was sent: `expect` named another editor. Read `edit_session` in `status` |
 | `studio_identification_timeout` | Automatic recovery ended for that session, also across restarts. Keep the edits and wait for a new verified session |
 | `already active` | The place has an owner: keep it |
 | `Observer session ended` | That session never comes back. Go on with a new one and its complete inventory. `superseded` there means equal text, not an earlier delivery |
 | `not_delivered`, `epoch_fenced` | Look in `history` for the operation that followed by itself |
-| `bridge_differs`, `server_outdated` | Two versions run, so no write left. Follow `Next` |
+| `bridge_differs`, `server_outdated` | Two versions run, so nothing was sent |
 | `rust_fallback` | Python took over the shared bridge here. Keep the index and check pending operations |
-| `observer.unsent` | Changes not sent: they hold a save until a new session |
+| `observer.unsent` | Not sent: they hold a save until a new session |
 | `observer.bridge_error` | With `offline_reads: true` only reads work: `explorer`, `get_instance`, `find_instances`, `live_luau` with `read_only: true` |
 
 Never restart a shared server, remove a lock, kill the owner of a port or clear state to get out of a refusal.
