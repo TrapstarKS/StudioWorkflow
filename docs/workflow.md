@@ -81,7 +81,7 @@ When several agents work on one place, give each its own files and what is alrea
 | `release --place lobby --path PATH` | Release a hold without sending. Local changes are reconciled/preserved. |
 | `resume --place lobby --path PATH` | Clear an investigated autosync block; normal identity/base checks still apply. |
 | `pause-outbound [--place lobby] [--reason TEXT]` | Block outbound delivery; inbound observations continue. |
-| `unpause-outbound [--place lobby]` | Remove the outbound pause. |
+| `unpause-outbound [--place lobby] [--send]` | Remove the outbound pause. [Files saved meanwhile](#prepare-files-during-a-pause) leave only with `--send`. |
 | `history --place lobby --path PATH` | List archived observed/edited versions for a script. |
 | `export-version HASH --output /new/file.luau` | Export an archived version to a new file; refuses overwrite. |
 | `checkpoint --place lobby` | Save the current observed inventory to a private local Git checkpoint. |
@@ -268,7 +268,15 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 | `modified` | Check the local change, base and any Studio change before delivery. |
 | `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
 
-`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. One that another program holds open waits for the next inventory and stays `unbased` until then. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. A file that has a base is sent exactly as saved, with its line endings.
+`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. One that another program holds open waits for the next inventory and stays `unbased` until then. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. For a file that has a base, line endings alone are no edit: nothing is sent, neither side is rewritten, and the next edit of the code is sent exactly as saved, with its line endings. An explicit `apply` still sends the text of the file.
+
+### Prepare files during a pause
+
+`pause-outbound` (MCP `pause_sync` with `paused: true`) keeps every saved file of a place here, also while the place is offline and after a new session. Preparing files, `changes`, `verify_sync`, `check_syntax`, `search` and reads go on. `changes` and `verify_sync` answer `outbound_paused: true` and compare the files with the place as it is observed now, when `inventory.state` is `current`. `search` says in `search_tree` which copy it read: `Files`, or `Source`, the last text seen in the place, with `observed`. `read` reads `Files`.
+
+Ending the pause sends the saved files, so it is a release. While there are any, `unpause-outbound` and `pause_sync` with `paused: false` name them and leave the pause as it is. With `--send` (MCP `confirm: true`) they leave. [Hold](#resolve-a-conflict) a file first to keep it here: a hold outlives the pause. With `auto_sync` off nothing leaves by itself, and the pause ends at once.
+
+The files leave one by one, each with its own check against the place. A set that must go in or stay out together belongs in one [`change`](#change-scripts), up to 16 files: when another editor touches one of them before the files are written, the refusal names it and no file is changed. If the process dies between two files, all of them stay on hold and nothing is sent. `changes` lists the ones already written: `apply` sends one, and `hold` with `action: "rebase"`, `keep: "studio"` and then `action: "release"` takes the text of the place back.
 
 ### Deliver linked edits
 

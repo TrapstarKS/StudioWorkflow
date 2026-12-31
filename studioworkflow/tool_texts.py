@@ -98,8 +98,10 @@ TEXTS = {
         "offline)."),
     "wait_synced": (
         "After saving script files: wait until the edits are applied to the live place or rejected for a conflict. "
-        "Saved several files? Pass them all in paths (one call waits for every file at once; do not call it once per "
-        "file or in parallel); with neither path nor paths it takes every file that changes lists, and when that "
+        "Saved several files? Pass them all in paths, up to 20,000 (one call waits for every file at once; do not call "
+        "it once per file or in parallel). Past 200 the answer has count, by_state and only the files that need "
+        "attention. details=true gives class, parent path, hashes, syntax and inventory revision of each file, by pages "
+        "(next_offset as offset); with neither path nor paths it takes every file that changes lists, and when that "
         "lists none it answers nothing_pending=true with all_synced=false, since no file was compared. During Play "
         "it returns at once with blocked_by=play (edits are sent after Play). check_syntax=true also compiles the "
         "files like loadstring and reports syntax errors (use it after larger edits). While the sync is offline it "
@@ -114,8 +116,11 @@ TEXTS = {
         "says so. not_found, unverified (the place is not observed now, or the path was not seen in it), blocked "
         "(with the call that settles it in next; also an equal text whose script was replaced in the place), busy "
         "(the local index was locked and nothing was read: call again after retry_after), pending and offline do not "
-        "mean the place has the file either, and all_synced is false with any of them. inventory (state, "
-        "age_seconds) comes with every dated answer."),
+        "mean the place has the file either, and all_synced is false with any of them. place_in_sync tells about the "
+        "whole place: true, false, or null with the reason in place_unknown. inventory "
+        "(state, age_seconds) comes with every dated answer. In state updating the list of scripts is still arriving: "
+        "updating counts what came, of how many when that is known, and since when, and nothing is complete until it "
+        "ends."),
     "verify_sync": (
         "Check that the local files match the place: compares every file in studio/<place>/Files with the last "
         "observed place source and lists differing files (with their sync state), local-only files, scripts without "
