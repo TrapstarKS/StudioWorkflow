@@ -216,7 +216,7 @@ studioworkflow rbxl --file sample.rbxl --run doors.luau --arg Door
 studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren() do print(one.Name) end'
 ```
 
-`--run -` reads the script from standard input.
+`--run -` reads the script from standard input. `--with FILE` (`files` in the tool) names a module or text file that the script may use, and `--memory` raises its limit for one call.
 
 | In the script | Meaning |
 | --- | --- |
@@ -226,7 +226,7 @@ studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren()
 | `one:Read("Text")` | The property, or `nil` when the class has none by that name. Over a whole place it takes a sixth of the time of a `pcall` that fails |
 | `one:StoredProperties()` | The names that the file stores for it |
 | Data types | `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim2`, `NumberRange`, `Enum` and the rest, with their usual operations |
-| `require` | `@lune/roblox`, `fs`, `process`, `serde` (JSON), `stdio` and `task`, so a script that calls `deserializePlace(fs.readFile(process.args[1]))` runs unchanged: it receives the open file. `args` are `process.args` from the second one on |
+| `require` | `@lune/roblox`, `fs`, `process`, `serde` (JSON), `stdio` and `task`, so a script that calls `deserializePlace(fs.readFile(process.args[1]))` runs unchanged: it receives the open file. `args` are `process.args` from the second one on. A module or text file of your own works when `files` names it: `require("./doors")` takes the one next to the script, or else the only one in `files` that ends that way, and `fs.readFile("data.json")` gives its text |
 
 | In the answer | Meaning |
 | --- | --- |
@@ -234,9 +234,13 @@ studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren()
 | `returned` | What it returned, as JSON. An instance becomes its path and an enum its name. Several values become a list. Over `max_chars` it comes as the start of that JSON, as text, with its whole size in `returned_chars`, and `offset` does not page it |
 | `exit_code` | Only when the script called `process.exit` with a number other than 0 |
 | `seconds`, `instances` | Time in the script, without opening the file, and the size of the file |
+| `peak_mb` | The most memory that the script held, only when it passed half of its limit |
+| `stopped` | Only with an error. `reason` is `memory`, `time`, `output` (too large as JSON) or `error` (in the script or a file). `phase` is `open` (the place), `load` (the script and its modules), `run` or `write` (the returned value). `seconds` has the time in each phase, and `peak_mb` stands beside `limit_mb` |
 
-- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. A returned value also stops there, when it would take more than 256 MB as JSON. An error names its line, `script:3: …`, and is followed by what was printed before it.
-- `Destroy`, `Parent =`, `SetAttribute`, `Instance.new`, `serializePlace` and `writeFile` are errors: use `lune run` to change a copy. So are other files, the network, other processes and modules of your own. Pass data in `args`.
+- A script stops after `timeout` seconds (20, up to 50) or when it holds more than `memory` MB (256, up to 1024). What it no longer uses does not count. A higher limit is refused when the computer does not have that much free. A returned value stops at 256 MB as JSON whatever the limit. An error names its line, `script:3: …`, and is followed by what was printed before it.
+- `files` takes up to 64 text files. All that cannot be opened are named together, before the script runs. A `require` or `readFile` of a file that is not there names everything else that the script and its modules ask for by a literal name and do not have, so one more call is enough.
+- `Destroy`, `Parent =`, `SetAttribute`, `Instance.new`, `serializePlace` and `writeFile` are errors: use `lune run` to change a copy. So are the network, other processes and a second place or model file: run once per file, and pass what one call returned to the next in `args` or `files`.
+- `TweenInfo`, `Random`, `RaycastParams`, `script`, `tick` and other globals of the engine are `nil`, and the error says so. Check that part of a module with [`play_test`](play-test.md).
 - `GetDescendants` goes depth first, as in Roblox. Lune goes level by level, so the same list can come in another order.
 
 ### Read long text and attributes

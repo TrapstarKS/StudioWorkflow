@@ -9,6 +9,7 @@ import json
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -21,6 +22,8 @@ ACTIONS = ("tree", "find", "scan", "get", "export", "run")
 DEFAULT_CHARS = 2000
 MAX_CHARS = 16_000
 MAX_RUN_SECONDS = 50
+RUN_MEMORY, MAX_RUN_MEMORY = 256, 1024
+MAX_RUN_FILES = 64
 MAX_OFFSET = 2_147_483_647
 INVALID_PAGE = "Missing or inconsistent rbx_query text pages. Update the binary."
 REQUEST_SECONDS = 120
@@ -105,10 +108,10 @@ def _get_options(request):
 
 
 def _run_options(request):
-    given = [name for name in ("code", "script", "args", "timeout") if request.get(name) is not None]
+    given = [name for name in ("code", "script", "args", "files", "timeout", "memory") if request.get(name) is not None]
     if request.get("action") != "run":
         if given:
-            raise ValueError("code, script, args and timeout require action=run")
+            raise ValueError("code, script, args, files, timeout and memory require action=run")
         return
     if ("code" in given) == ("script" in given):
         raise ValueError("run needs code (Luau text) or script (a .luau file), one of them")
@@ -118,8 +121,44 @@ def _run_options(request):
     args = request.get("args")
     if args is not None and (not isinstance(args, list) or not all(isinstance(a, str) for a in args)):
         raise ValueError("args must be a list of texts")
-    if "timeout" in given and (type(request["timeout"]) is not int or not 1 <= request["timeout"] <= MAX_RUN_SECONDS):
-        raise ValueError(f"timeout must be an integer between 1 and {MAX_RUN_SECONDS}")
+    files = request.get("files")
+    if files is not None and (not isinstance(files, list) or len(files) > MAX_RUN_FILES
+                              or not all(isinstance(path, str) and path for path in files)):
+        raise ValueError(f"files must be a list of up to {MAX_RUN_FILES} text file paths")
+    for name, low, high in (("timeout", 1, MAX_RUN_SECONDS), ("memory", RUN_MEMORY, MAX_RUN_MEMORY)):
+        if name in given and (type(request[name]) is not int or not low <= request[name] <= high):
+            raise ValueError(f"{name} must be an integer between {low} and {high}")
+
+
+def _free_memory():
+    """MB that a new process could take without pushing others out, or None when the system does not say."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            sizes = (ctypes.c_uint64 * 8)()  # MEMORYSTATUSEX: two 32-bit fields, then seven sizes in bytes
+            sizes[0] = ctypes.sizeof(sizes)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(sizes)):
+                return None
+            return min(sizes[2], sizes[4]) >> 20  # physical and commit still free
+        if sys.platform == "darwin":
+            import ctypes
+            level, total = ctypes.c_uint32(), ctypes.c_uint64()  # percent free, bytes installed
+            for name, value in ((b"kern.memorystatus_level", level), (b"hw.memsize", total)):
+                size = ctypes.c_size_t(ctypes.sizeof(value))
+                if ctypes.CDLL(None).sysctlbyname(name, ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)):
+                    return None
+            return total.value * level.value // 100 >> 20
+        with open("/proc/meminfo", encoding="ascii") as info:
+            return next((int(line.split()[1]) >> 10 for line in info if line.startswith("MemAvailable:")), None)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _require_memory(asked):
+    free = _free_memory() if asked > RUN_MEMORY else None
+    if free is not None and free < asked:
+        raise ValueError(f"memory={asked} was refused: this computer has {free} MB free. Close something, ask for less, "
+                         f"or leave memory out for the usual {RUN_MEMORY} MB. The script did not run")
 
 
 def _request_text(request):
@@ -156,19 +195,31 @@ def rbxl_query(request: dict, *, keep_open=None) -> dict:
     _get_options(request)
     _run_options(request)
     request = {key: value for key, value in request.items() if value is not None}
+    _require_memory(request.get("memory", 0))
     if keep_open is None:
         keep_open = KEEP_OPEN
     binary, result = _persistent_query(request) if keep_open else (query_binary(), None)
     if result is None:
         result = _one_off(binary, request)
+    elif (result.get("stopped") or result).get("peak_mb", 0) > RUN_MEMORY and "memory" in request:
+        # The allocator keeps what a script freed: only the end of the process gives a raised limit back.
+        close_server()
     if "error" in result:
         if action == "scan" and str(result["error"]).startswith("unknown action"):
             raise RuntimeError(f"This rbx_query is too old to scan. Update the binary. {query_detail(binary)}")
         if action == "run" and str(result["error"]).startswith("unknown action"):
             raise RuntimeError(f"This rbx_query is too old to run a script. Update the binary. {query_detail(binary)}")
+        if (action == "run" and "stopped" not in result and ("files" in request or "memory" in request)
+                and re.search(r"A script is one file here|Pass other text in args|needs more than \d+ MB", str(result["error"]))):
+            raise RuntimeError(f"This rbx_query is too old for files and memory. Update the binary. {query_detail(binary)}")
         error = ValueError(result["error"])
-        if result.get("output"):
-            error.details = {key: result[key] for key in ("output", "output_chars", "next_offset") if key in result}
+        details = {key: result[key] for key in ("output", "output_chars", "next_offset") if key in result}
+        if not result.get("output"):
+            details = {}
+        if isinstance(result.get("stopped"), dict):
+            details["stopped"] = result["stopped"]
+        if details:
+            error.details = details
         raise error
     if action == "get":
         properties = result.get("properties")

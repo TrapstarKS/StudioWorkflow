@@ -3093,8 +3093,10 @@ def run_arguments(a, action, absolute):
     if action != "run":
         return []
     arguments = [f"--code={a['code']}"] if a.get("code") else [f"--run={absolute(a['script'])}"]
-    if a.get("timeout") is not None:
-        arguments += ["--timeout", a["timeout"]]
+    for key in ("timeout", "memory"):
+        if a.get(key) is not None:
+            arguments += [f"--{key}", a[key]]
+    arguments += [f"--with={absolute(path)}" for path in a.get("files") or ()]
     return arguments + [f"--arg={text}" for text in a.get("args") or ()]
 
 
@@ -6149,7 +6151,7 @@ TOOLS = {
                    "place:Query{class=, name=, tag=, under=} lists instances without a loop and one:Read(name) is "
                    "nil, not an error, for a property the class does not have. output has what was printed "
                    "and returned what the script returned, as JSON; truncated and next_offset page the output. It cannot "
-                   "change the file or read another one. "
+                   "change the file or open a second place. "
                    "Paths are dotted names from "
                    "the file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
                    "Enums come by name (Enum.Material.Neon); a property the file keeps under another name is found "
@@ -6181,8 +6183,10 @@ TOOLS = {
                     "code": {**S, "description": "run: Luau text, such as return #place:Query{class=\"MeshPart\"}"},
                     "script": {**S, "description": "run: a .luau file in place of code"},
                     "args": {"type": "array", "items": S, "description": "run: process.args from the second one on"},
+                    "files": {"type": "array", "items": S, "description": "run: modules and text files it may require or read"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 50,
                                 "description": "run: seconds the script may take (default 20, up to 50)"},
+                    "memory": {"type": "integer", "minimum": 256, "maximum": 1024, "description": "run: MB (default 256)"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
                     "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
                     "class": {**S, "description": "find: exact ClassName; scan: IsA"},
@@ -6527,6 +6531,8 @@ def handle(game, message):
                 detail["action"] = details["action"]
             if name == "update" and detail["code"] == "confirmation_required" and isinstance(details, dict):
                 detail["binaries"] = details.get("binaries", {})
+            if isinstance(details, dict) and isinstance(details.get("stopped"), dict) and "phase" in details["stopped"]:
+                text += "\nstopped: " + compact_json(details["stopped"])
             if isinstance(details, dict) and details.get("output") and "output_chars" in details:
                 text += f"\nPrinted before the error ({details['output_chars']} characters):\n{details['output']}"
             if busy:

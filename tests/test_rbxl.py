@@ -87,6 +87,8 @@ class RbxlQueryTest(unittest.TestCase):
                              ({"code": "a", "timeout": 51}, "timeout must be"), ({"code": "a", "args": [1]}, "args must be"),
                              ({"code": "a", "max_chars": 16001}, "max_chars must be"),
                              ({"action": "find", "code": "a"}, "require action=run"),
+                             ({"action": "find", "memory": 512}, "require action=run"),
+                             ({"code": "a", "memory": 1025}, "memory must be"), ({"code": "a", "files": "b"}, "files must be"),
                              ({"code": "a", "decode_attributes": True}, "require action=get")):
             with self.subTest(fields=fields), mock.patch.object(rbxl.subprocess, "run") as run, \
                     self.assertRaisesRegex(ValueError, said):
@@ -101,8 +103,28 @@ class RbxlQueryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script:2: no") as caught:
             answer({"error": "script:2: no", "output": "one\n", "output_chars": 4, "seconds": 1})
         self.assertEqual(caught.exception.details, {"output": "one\n", "output_chars": 4})
+        stopped = {"reason": "memory", "phase": "run", "seconds": {"open": 0, "run": 1}, "peak_mb": 260, "limit_mb": 256}
+        with self.assertRaisesRegex(ValueError, "more than 256 MB") as caught:
+            answer({"error": "the script needs more than 256 MB", "output": "", "output_chars": 0, "stopped": stopped})
+        self.assertEqual(caught.exception.details, {"stopped": stopped})
         with self.assertRaisesRegex(RuntimeError, "too old to run a script. Update the binary"):
             answer({"error": 'unknown action "run": use tree, find, scan, get or export'})
+
+    def test_a_raised_memory_limit_needs_free_memory_and_a_binary_that_knows_it(self):
+        request = {"file": "map.rbxl", "action": "run", "code": "x", "memory": 1024}
+        old = completed({"error": "the script needs more than 256 MB", "output": "", "output_chars": 0}, 1)
+        with mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=old) as run:
+            with mock.patch.object(rbxl, "_free_memory", return_value=700), \
+                    self.assertRaisesRegex(ValueError, "this computer has 700 MB free.*did not run"):
+                rbxl.rbxl_query(request)
+            run.assert_not_called()
+            # a system that does not say how much is free is not a refusal
+            for free in (None, 1024):
+                with mock.patch.object(rbxl, "_free_memory", return_value=free), \
+                        self.assertRaisesRegex(RuntimeError, "too old for files and memory"):
+                    rbxl.rbxl_query(request)
+        self.assertGreater(rbxl._free_memory(), 0)
 
     def test_run_travels_from_the_cli_and_the_tool_to_the_reader(self):
         script = self.root / "count.luau"
@@ -111,6 +133,9 @@ class RbxlQueryTest(unittest.TestCase):
         piped = "\ufeffreturn 'Port\u00e3o'".encode()
         for arguments, sent in ((["--run", str(script), "--arg", "Hit", "--arg=-1", "--timeout", "5"],
                                  {"script": str(script), "args": ["Hit", "-1"], "timeout": 5}),
+                                (["--code", "return 1", "--with", "a.luau", "--with", "b.json", "--memory", "512"],
+                                 {"code": "return 1", "files": [str(Path(name).resolve()) for name in ("a.luau", "b.json")],
+                                  "memory": 512}),
                                 (["--code", "return 1", "--max-chars", "9"], {"code": "return 1", "max_chars": 9}),
                                 (["--action", "run", "--code=--x"], {"code": "--x"}),
                                 (["--run", "-"], {"code": "return 'Port\u00e3o'"})):
@@ -125,8 +150,8 @@ class RbxlQueryTest(unittest.TestCase):
         mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "run", "script": "count.luau", "args": ["-x"], "timeout": 9,
                                    "offset": 4})
         self.assertEqual(game.calls[-1][4:], ("run", "--offset", 4, f"--run={script}", "--timeout", 9, "--arg=-x"))
-        mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "run", "code": "--c"})
-        self.assertEqual(game.calls[-1][4:], ("run", "--code=--c"))
+        mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "run", "code": "--c", "memory": 512, "files": ["lib.luau"]})
+        self.assertEqual(game.calls[-1][4:], ("run", "--code=--c", "--memory", 512, f"--with={self.root / 'lib.luau'}"))
         for fields in ({"action": "run"}, {"action": "run", "code": "a", "script": "b"}, {"code": "a"},
                        {"action": "run", "code": "a", "args": "b"}):
             with self.subTest(fields=fields), self.assertRaises(mcp.ToolError):
@@ -268,6 +293,35 @@ class RbxlQueryTest(unittest.TestCase):
         self.assertIn("script:2: Bogus", reply["content"][0]["text"])
         self.assertIn("Printed before the error (5 characters):\nseen\n", reply["content"][0]["text"])
 
+    def test_real_binary_uses_the_files_given_and_says_why_a_script_stopped(self):
+        native_query_binary()
+        (self.root / "map.rbxmx").write_text(MODEL, encoding="utf-8")
+        (self.root / "lib").mkdir()
+        (self.root / "lib" / "names.luau").write_text("return function(top) return #top:GetDescendants() end", encoding="utf-8")
+        (self.root / "wanted.json").write_text('{"parts": 3}', encoding="utf-8")
+        game = SimpleNamespace(root=self.root, cli=lambda *arguments: mcp.run_cli(self.root, *arguments))
+
+        def run(**arguments):
+            reply = mcp.handle(game, {"method": "tools/call", "params": {"name": "rbxl_query", "arguments": {
+                "file": "map.rbxmx", "action": "run", **arguments}}})
+            return reply.get("isError", False), reply["content"][0]["text"]
+
+        code = 'local names, text = require("./names"), require("@lune/fs").readFile("wanted.json")\n' \
+               'return names(place.Map) == require("@lune/serde").decode("json", text).parts'
+        failed, text = run(code=code, files=["lib/names.luau", "wanted.json"])
+        if failed and not os.environ.get(OVERRIDE) and "too old for files" in text:
+            self.skipTest("this rbx_query is from before files")
+        self.assertFalse(failed, text)
+        self.assertIs(json.loads(text)["returned"], True)
+        failed, text = run(code=code)
+        self.assertTrue(failed)
+        self.assertIn("All that is missing: ./names, wanted.json", text)
+        self.assertRegex(text, r'stopped: \{.*"phase":"run".*"reason":"error"')
+        failed, text = run(code="return 1", files=["absent.luau", "gone.json"])
+        self.assertTrue(failed and "absent.luau" in text and "gone.json" in text, text)
+        (self.root / "map.rbxmx").write_text("<nothing/>", encoding="utf-8")
+        self.assertIn('"phase":"open"', run(code="return 1")[1])
+
 
 class KeptOpenTest(unittest.TestCase):
     def setUp(self):
@@ -285,6 +339,20 @@ class KeptOpenTest(unittest.TestCase):
         self.assertIsNotNone(server, "rbx_query did not answer the first query through --serve")
         self.assertEqual(server.identity, identity)
         return tree, server
+
+    def test_a_raised_limit_that_was_used_ends_the_process(self):
+        native_query_binary()
+        model = self.root / "map.rbxmx"
+        model.write_text(MODEL, encoding="utf-8")
+        run = {"file": str(model), "action": "run", "memory": 512}
+        with mock.patch.object(rbxl, "_free_memory", return_value=None):
+            rbxl.rbxl_query({**run, "code": "return 1"})
+            self.assertIsNotNone(rbxl.SERVER["running"])
+            held = rbxl.rbxl_query({**run, "code": "local all = {} for i = 1, 300 do all[i] = string.rep('x', 2^20 - 9) .. i end"})
+        if "peak_mb" not in held and not os.environ.get(OVERRIDE):
+            self.skipTest("this rbx_query is from before memory")
+        self.assertGreater(held["peak_mb"], 256)
+        self.assertIsNone(rbxl.SERVER["running"])
 
     def test_successful_one_off_query_cannot_qualify_an_unready_server(self):
         binary = self.root / binaries.file_name("rbx_query")
