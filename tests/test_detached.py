@@ -138,9 +138,12 @@ class DetachedTest(unittest.TestCase):
             service = detached._below_init([REAL, "-c", code], log, self.folder, None)
         self.addCleanup(self.end, service.pid)
         parent = parents()[service.pid]
+        if os.name == "nt":  # an exited handover can still be in the process snapshot
+            self.assertTrue(self.gone(parent), path.read_text(errors="replace"))
+            deadline = time.monotonic() + 10
+            while parent in parents() and time.monotonic() < deadline:
+                time.sleep(0.02)
         self.assertNotIn(service.pid, below(os.getpid()))
-        if os.name == "nt":  # elsewhere it is init or the session manager
-            self.assertTrue(self.gone(parent))
         deadline = time.monotonic() + 10
         while not path.read_bytes().endswith(b"\n") and time.monotonic() < deadline:
             time.sleep(0.02)

@@ -158,6 +158,11 @@ class SweepTests(RetentionCase):
         self.assertEqual(list(deleting), [])
         self.assertEqual(self.pictures(folder), [1, 3, 4, 5, 6])
 
+    def test_a_stamp_one_clock_tick_ahead_still_counts(self):
+        with mock.patch.object(play_retention.time, "time", return_value=100):
+            self.assertTrue(play_retention._recent(mock.Mock(st_size=1, st_mtime=100.016)))
+            self.assertFalse(play_retention._recent(mock.Mock(st_size=1, st_mtime=101)))
+
     def test_one_sweep_an_hour_whoever_asks(self):
         self.captures.mkdir(parents=True)
         ready, won = threading.Barrier(6), []

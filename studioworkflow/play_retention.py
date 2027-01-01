@@ -71,7 +71,8 @@ def take_note(root):
 
 
 def _recent(stamp):
-    return stamp.st_size and 0 <= time.time() - stamp.st_mtime < SWEEP_SECONDS
+    # On Windows the wall clock can lag a fresh file timestamp by one tick.
+    return stamp.st_size and -0.05 <= time.time() - stamp.st_mtime < SWEEP_SECONDS
 
 
 def _work(root, area, first, runs):
