@@ -121,6 +121,14 @@ class Verify(FilesCase):
 
 
 class Search(FilesCase):
+    def test_mac_search_drops_a_hit_before_the_removal_notice(self):
+        watch = Mock(active=True, mac=True)
+        watch.take.return_value = set()
+        self.ws.local_files.watch = watch
+        self.assertEqual(self.found("gamma"), [THIRD])
+        self.file(THIRD).unlink()
+        self.assertEqual(self.found("gamma"), [])
+
     def test_a_known_file_is_found_without_being_opened(self):
         self.assertEqual(self.opened("alpha"), ([FIRST], 0))
         self.assertEqual(self.opened("absentWord"), ([], 0))

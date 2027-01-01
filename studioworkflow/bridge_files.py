@@ -496,6 +496,8 @@ class FileSearch:
             lowered = path.lower() if path.isascii() else None
             return excerpt(text, finders, [find(path, lowered) is not None for find in finders])
 
+        watch = self.local_files.watch
+        verify_hits = watch is not None and getattr(watch, "mac", False)
         identities, pool, opened = wanted(), None, 0
         try:
             while batch := list(itertools.islice(identities, 64)):
@@ -519,6 +521,17 @@ class FileSearch:
                         FROM scripts WHERE place=? AND path=?""", identity).fetchone()
                     if not disk:
                         found = matched(identity[1], row["source"])
+                        # A macOS removal notice can arrive after the search marker.
+                        if verify_hits and found is not None:
+                            try:
+                                info = self.work_file(*identity).lstat()
+                            except (FileNotFoundError, NotADirectoryError):
+                                continue
+                            except (OSError, ValueError):
+                                found = False
+                            else:
+                                if not stat.S_ISREG(info.st_mode) or _is_link(info):
+                                    found = False
                     if found is False:
                         unread.append((row, identity))
                     elif found is not None:

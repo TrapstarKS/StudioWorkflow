@@ -1,6 +1,8 @@
 # Install on a Mac
 
-**Experimental.** The macOS code is tested with simulated system answers, and [an automated job](#what-was-tested-and-how) checks it on Macs without Studio. The [native tools](#native-tools) of 1.8.8 were built on a hosted Mac, and nobody has confirmed macOS yet with Roblox Studio open. Start with a disposable place, and see [what still needs a person with a Mac](#what-still-needs-a-person-with-a-mac).
+**Experimental.** While watching files, search checks indexed matches on disk so a delayed deletion notice cannot leave a missing script in the results.
+
+ The macOS code is tested with simulated system answers, and [an automated job](#what-was-tested-and-how) checks it on Macs without Studio. The [native tools](#native-tools) of 1.8.8 were built on a hosted Mac, and nobody has confirmed macOS yet with Roblox Studio open. Start with a disposable place, and see [what still needs a person with a Mac](#what-still-needs-a-person-with-a-mac).
 
 You need:
 

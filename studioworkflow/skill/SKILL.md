@@ -14,7 +14,7 @@ description: Edit, hotfix, test or optimize Roblox game scripts in a StudioWorkf
 
 Follow the line of your task and stop at **Done**. Send independent calls in one message.
 
-1. **Edit scripts.** Make every edit under `Files/` with your file tools, then one `finish` with all the `paths`: it compiles, delivers and proves them. **Done:** `verdict: "in_place"`. If `syntax` is `not_checked`, say so.
+1. **Edit scripts.** Search current `Files/` with `search`. Edit there, then use one `finish` with all `paths` to compile and verify delivery. **Done:** `verdict: "in_place"`. If `syntax` is `not_checked`, say so.
 2. **New scripts.** Write all the new files, `check_syntax` on their `paths`, then one `apply` with `create: true` and the same `paths`. Only then edit the existing scripts that require them, and follow line 1 for those. **Done:** each new file is `created` with `confirmed: true`. A saved file alone never creates its script, and a deleted file never deletes one.
 3. **Interface or behavior.** Use `play_test` with `source: "saved"` or a `file`, edits in `local_scripts` and all checks in `steps`. Use `validate_only: true` to check structure. Capture one device per run. Respect Play limits and use `queue_wait` when busy. **Done:** the run shows the fix. Then follow line 1. To keep edits private until tested, take `hold(action="checkout", path=PATH)` before editing and deliver with `apply`.
 4. **Instances.** Check `routes`. Find paths with `find_instances`. Use `if_properties` in Studio or batch `edits` in `set_properties` or `create_instance`. Check `routes.operations.clone` before `clone_instance` with `confirm: true`. Verify returned paths with `get_instance` in that editor. **Done:** the values are right and `delivery.status` is not `partial`.

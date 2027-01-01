@@ -161,7 +161,7 @@ studioworkflow search "Inventory" --place lobby --limit 5
 studioworkflow read --place lobby --path ReplicatedStorage/Inventory.luau --start 20 --lines 40
 ```
 
-`search` looks in the current files, your unsent edits included, and returns short excerpts. `read` returns a numbered range, not the whole script. Both keep an agent's context small.
+`search` looks in the current files, your unsent edits included, and returns short excerpts. On macOS it checks that indexed matches still exist before showing them. `read` returns a numbered range, not the whole script. Both keep an agent's context small.
 
 Where available, use [batch reads and `place_diff`](docs/workflow.md#read-several-scripts) to track several scripts. For a small approved edit in a clean Edit session, [`change`](docs/workflow.md#change-scripts) checks syntax before writing. It defaults to automatic delivery and no save. Inspect each stage after a failure and preserve any delivered work.
 

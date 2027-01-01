@@ -201,9 +201,10 @@ class DetachedTest(unittest.TestCase):
     def test_without_a_shell_of_the_same_rights_the_service_starts_as_before(self):
         mine = detached._rights(detached._kernel32.GetCurrentProcess())
         self.assertEqual([len(part) for part in mine], [8, 4])
+        other = (0x2000 if mine[1] == (0x3000).to_bytes(4, "little") else 0x3000).to_bytes(4, "little")
         for name, changes in (("no shell", dict(_shell_pid=lambda: 0)),
                               ("other rights", dict(_shell_pid=lambda: self.shell.pid,
-                                                    _rights=iter([mine, (mine[0], b"\0\x30\0\0")]).__next__)),
+                                                    _rights=iter([mine, (mine[0], other)]).__next__)),
                               ("restricted", dict(_shell_pid=lambda: self.shell.pid, _rights=lambda process: None))):
             if "_rights" in changes and name == "other rights":
                 step = changes["_rights"]

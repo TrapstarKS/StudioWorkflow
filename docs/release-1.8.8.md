@@ -8,6 +8,8 @@ Use `clone_instance` with `confirm: true` to copy a subtree. Check `routes.opera
 
 ## Initial sync and Play
 
+On macOS, search checks indexed matches against the current files before returning them.
+
 The bridge batches the initial script inventory. In three paired Linux runs with 3,000 disposable scripts, median initial inventory time fell from 4.70 to 2.97 seconds between the two implementation stages. This measurement excludes Studio and network time.
 
 Native Play uses the updated KiuStudio engine. It releases cancelled task arguments earlier and adds support for `utf8.graphemes`. Use the matching Play executable. On macOS, simultaneous requests for the same asset now retry opening a newly created cache lock if the first open reports a missing file.
