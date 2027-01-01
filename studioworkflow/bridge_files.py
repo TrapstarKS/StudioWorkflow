@@ -92,7 +92,8 @@ class Comparison(NamedTuple):
 
 def record(connection, place, path, seen, text, hashed, checked):
     """`seen` was taken before the text was read, so a write in between leaves another time behind."""
-    known = Known(*seen, hashed, 0 if UNEVEN.search(text) else WORDS, checked)
+    uneven = "\x00" in text if text.isascii() else UNEVEN.search(text)
+    known = Known(*seen, hashed, 0 if uneven else WORDS, checked)
     connection.execute("INSERT OR REPLACE INTO local_files VALUES(?,?,?,?,?,?,?,?)", (place, path, *known))
     return known
 
@@ -148,6 +149,8 @@ class LocalFiles:
         self.watch = None
         self.locks = {}
         self.places = {}
+        self.retry = {}  # a locked file can open again without another notice
+        self.stopped = {}
         self.lock = threading.Lock()
         self.numbers = itertools.count(1)
         self.touched = {}  # {(place, relative): number} written since they were last read, whatever their time says
@@ -168,7 +171,10 @@ class LocalFiles:
             lock = self.locks.setdefault(place, threading.Lock())
         with lock:
             # Taken before looking, so a save made meanwhile is reported again.
-            names = watch.take(self.folder(place)) if watch is not None else None
+            active = watch is not None and watch.active
+            names = watch.take(self.folder(place)) if active else None
+            if names is not None and (retry := self.retry.pop(place, None)):
+                names = {name.replace("\\", "/") for name in names} | retry
             seen = self.places.get(place)
             if fresh or seen is None or names is None or len(names) > NAMES_LIMIT:
                 seen = None
@@ -176,9 +182,14 @@ class LocalFiles:
                 seen = self._revise(place, seen, names)
             if seen is None:
                 seen = listing(self.folder(place))
+                if active:
+                    self.retry[place] = {path for path, info in seen.items() if info == HIDDEN}
                 # A missed Windows notification can hide a write that kept the file ID, size and time.
-                if os.name == "nt" and watch is not None and watch.active:
+                if (os.name == "nt" and watch is not None and not watch.mac
+                        and (active or self.stopped.get(place) is not watch)):
                     self.touch(place, seen)
+                    if not active:
+                        self.stopped[place] = watch
                 elif names:
                     self.touch(place, (name.replace("\\", "/") for name in names if name.endswith(".luau")))
                 previous = self.places.get(place)
@@ -190,6 +201,10 @@ class LocalFiles:
     @property
     def watching(self):
         return self.watch is not None and self.watch.active
+
+    @property
+    def lost_watch(self):
+        return os.name == "nt" and self.watch is not None and not self.watch.active
 
     def touch(self, place, relatives):
         with self.lock:
@@ -208,37 +223,50 @@ class LocalFiles:
 
     def _revise(self, place, seen, names):
         """`seen` with these files looked at again, or None when the names do not say which files changed."""
-        root, files, touched, known = self.folder(place), dict(seen), [], None
+        root, touched, known = self.folder(place), [], None
+        revised, removed = {}, []
         for name in names:
             relative = name.replace("\\", "/")
             script = relative.endswith(".luau")
+            if not script and relative.lower().endswith(".luau"):
+                return None
             if relative not in seen:
-                known = known or {spelled(path) for path in seen}
-                if script and (SHORT_NAME.search(relative) or spelled(relative) in known):
-                    return None  # maybe the short form of a longer name, or a known file in another case
+                if SHORT_NAME.search(relative):
+                    return None
                 if script:
+                    known = known or {spelled(path) for path in seen}
+                    if spelled(relative) in known:
+                        return None
                     known.add(spelled(relative))
             try:
                 info = os.lstat(root / relative)
             except (FileNotFoundError, NotADirectoryError):
-                if script:
-                    files.pop(relative, None)
-                else:
+                if relative in seen:
+                    removed.append(relative)
+                else:  # a folder can also end in .luau
+                    known = known or {spelled(path) for path in seen}
                     prefix = spelled(relative) + "/"
                     if any(path.startswith(prefix) for path in known):
                         return None
                 continue
             except OSError:
                 if script:
-                    files[relative] = HIDDEN
+                    revised[relative] = HIDDEN
+                    self.retry.setdefault(place, set()).add(relative)
                     continue
                 return None
-            if not stat.S_ISREG(info.st_mode) or _is_link(info) or not script and SHORT_NAME.search(relative):
+            if not stat.S_ISREG(info.st_mode) or _is_link(info):
                 return None
             if script:
-                files[relative] = seen_file(info)
+                if (current := seen_file(info)) != seen.get(relative):
+                    revised[relative] = current
                 touched.append(relative)
         self.touch(place, touched)
+        if not revised and not removed:
+            return seen
+        files = {**seen, **revised}
+        for relative in removed:
+            del files[relative]
         return files
 
 
@@ -441,13 +469,17 @@ class FileSearch:
     def _file_matches(self, connection, terms, places, unread):
         """(row, excerpt) of the files that have every term, by place and path. What the index already knows word
         for word is not opened. `unread` collects the files nobody could read."""
+        if any(place not in self.config["places"] for place in places):
+            raise ValueError("Unknown place alias; use a name from studio-workflow.json")
         finders = [finder(term) for term in terms]
         seen = self.local_files.look(places)
         doubtful = self.local_files.read_again()
         connection.execute("BEGIN")  # one moment of the index: a place can be refreshed while this reads
         versions = self._inventory_versions(connection)
         shelves = {place: self._shelf(connection, place, seen[place], versions.get(place)) for place in sorted(places)}
-        indexed = any(len(shelf.stale) + len(shelf.uneven) < len(shelf.paths) for shelf in shelves.values())
+        lost_watch = self.local_files.lost_watch
+        indexed = not lost_watch and any(len(shelf.stale) + len(shelf.uneven) < len(shelf.paths)
+                                         for shelf in shelves.values())
         hits = self._hits(connection, terms, places) if indexed else None
 
         def wanted():
@@ -458,7 +490,7 @@ class FileSearch:
                     stale = stale.union(path for name, path in doubtful if name == place and path in shelf.paths)
                 paths = shelf.paths if hits is None else sorted(stale | shelf.uneven | hits[place] & shelf.paths.keys())
                 for path in paths:
-                    yield (place, path), path in stale
+                    yield (place, path), lost_watch or path in stale
 
         def matched(path, text):
             lowered = path.lower() if path.isascii() else None

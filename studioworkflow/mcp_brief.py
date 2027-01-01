@@ -45,7 +45,7 @@ def brief_routes(row):
         return row
     routes = row["routes"]
     operations = routes.get("operations", {})
-    keys = ("read", "runtime_read", "write", "sync")
+    keys = ("read", "runtime_read", "write", "clone", "sync")
     return {**row, "routes": {"authority": routes.get("authority"),
                               "operations": {k: operations[k] for k in keys if k in operations},
                               "more": "mode=health or full"}}

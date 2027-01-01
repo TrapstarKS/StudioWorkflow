@@ -84,6 +84,15 @@ class StudioSessionTests(unittest.TestCase):
         self.assertIn("ToolError:", response["content"][0]["text"])
         return response["content"][0]["text"]
 
+    def test_an_incomplete_tool_descriptor_cannot_be_cached_or_start_a_call(self):
+        for reply in (None, {}, {"tools": None}, {"tools": [{}]}, {"tools": [{"name": []}]},
+                      {"tools": [{"name": " "}]}, {"tools": [tool("get_studio_state"), None]}):
+            with self.subTest(reply=reply):
+                self.proxy.request.side_effect = [reply]
+                self.assertIn("Invalid StudioMCP tool list", self.blocked("get_studio_state"))
+                self.assertIsNone(self.game._studio_tools)
+        self.proxy.call_tool.assert_not_called()
+
     def test_play_edit_is_one_edit_without_stop_save_or_runtime_copy(self):
         args = {"studio_id": "game", "file_path": "game.Workspace.Example", "edits": [{}]}
         self.blocked("multi_edit", args)
@@ -235,8 +244,31 @@ class StudioSessionTests(unittest.TestCase):
             self.blocked(name, home, confirm=True)
         self.assertEqual([name for name, _ in self.sent], ["get_studio_state", "list_place"])
 
+    def test_disagreeing_process_mode_or_responsiveness_blocks_dispatch(self):
+        args = {"studio_id": "game", "code": "mock", "datamodel_type": "Edit"}
+        self.rows = [dict(PROJECT, PID=123)]
+        for fields in ({"pid": 321}, {"pid": 123, "PID": 321}, {"currentStudioMode": "Play"},
+                       {"Current Studio Mode": "Play"}, {"responsive": False}, {"responsive": "false"},
+                       {"Responsive": False}, {"responsive": 1}):
+            with self.subTest(fields=fields):
+                self.state = dict(EDIT, **fields)
+                self.blocked("execute_luau", args)
+        self.state = dict(EDIT, pid=123)
+        self.call("execute_luau", args)
+        self.assertEqual(self.sent, [("execute_luau", args)])
+
+    def test_mutating_state_probes_are_not_used_as_proof(self):
+        self.state = EDIT
+        for probe in ("get_studio_state", "list_roblox_studios"):
+            self.tools[probe]["annotations"] = {"destructiveHint": True}
+            self.blocked("execute_luau", {"studio_id": "game", "code": "mock"})
+            self.assertNotIn(probe, [call.args[0] for call in self.proxy.call_tool.call_args_list])
+            self.proxy.call_tool.reset_mock()
+            self.tools[probe].pop("annotations")
+
     def test_no_place_id_does_not_identify_the_start_page(self):
         for row in ({"id": "home"}, dict(HOME, mode="Edit"), dict(HOME, name="local.rbxl"),
+                    dict(HOME, currentStudioMode="Play"), dict(HOME, responsive="false"),
                     dict(HOME, persistedToCloud=True), dict(HOME, filePath="x"), dict(HOME, isPlaying=True)):
             self.rows = [row]
             self.blocked("list_place", {"studio_id": "home"})
@@ -268,6 +300,9 @@ class StudioSessionTests(unittest.TestCase):
         for busy in (0, 1):
             lists[:] = [[HOME, dict(other, responsive=i != busy)] for i in range(2)]
             self.assertIn(mcp.STUDIO_BUSY, self.blocked("open_place", {"studio_id": "home", "place_id": 7}, confirm=True))
+        for first in (dict(other, placeId=7), {"id": "other", "name": "Loading"}):
+            lists[:] = [[HOME, first], [HOME, other]]
+            self.blocked("open_place", {"studio_id": "home", "place_id": 7}, confirm=True)
 
     def test_another_game_may_change_while_a_place_opens_but_not_the_windows(self):
         args = {"studio_id": "home", "place_id": 7}

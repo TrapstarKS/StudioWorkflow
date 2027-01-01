@@ -946,9 +946,6 @@ class Recovery:
                 with ws.busy_activity_lock:
                     if any(key[0] == place for key in ws.active_requests):
                         return "verifying_exit", "request_pending"
-                if (closed_after(ws.state, place, bound.contact) or self._handoff(place) != (record, None)
-                        or ws.outbound_pause(db, place)["paused"]):
-                    return "verifying_exit", "handoff_changed"
                 reason = self._other_studios(place, bound)
                 if reason:
                     return "waiting_other_studio", reason
@@ -957,6 +954,13 @@ class Recovery:
                 identity = _identity(bound.pid)
                 if identity is not None and (not identity[1] or identity[1] == bound.started):
                     return "verifying_exit", "unreadable_studio" if not identity[1] else "studio_running"
+                if _leases(ws, place) != leases:
+                    return "verifying_exit", "leases_changed"
+                if (closed_after(ws.state, place, bound.contact) or self._handoff(place) != (record, None)
+                        or ws.outbound_pause(db, place)["paused"] or read_config(ws.root) != config):
+                    return "verifying_exit", "handoff_changed"
+                if leases and not any(mcp.process_matches(lease[3]) for lease in leases):
+                    return "verifying_exit", "no_active_agent"
                 if bridge_instances.pending_write(db, place):
                     return self._drop(place, bound, "instance_delivery_unknown", db=db)
                 if row["heartbeat"]:
@@ -997,6 +1001,11 @@ class Recovery:
                 raise ValueError("Observer lock changed")
 
         operation.verify_record()
+        try:
+            if mcp.observer_launch(ws, place):
+                raise ValueError("Another observer is starting")
+        except mcp.ToolError as error:
+            raise ValueError("Unverified observer launch") from error
         with ws.busy_activity_lock:
             if plugin is not None:
                 check_guard()
@@ -1009,6 +1018,7 @@ class Recovery:
             self._report(place, "joining", studio_absent_since=absent_at, started_at=started)
             child = mcp.spawn(command, subprocess.DEVNULL)
             self.joining[place] = _Joining(child, started, mode, plugin)
+            mcp.record_observer_launch(ws, place, child.pid)
             self._report(place, "joining", studio_absent_since=absent_at, started_at=started,
                          observer_pid=child.pid, **({"evidence": evidence} if evidence else {}))
 
@@ -1059,6 +1069,8 @@ class Recovery:
                     raise ValueError("Handoff no longer verified")
 
                 def verify():
+                    if _leases(ws, place) != watch.leases or _record(ws, place) != record:
+                        raise ValueError("Handoff changed")
                     cutoff = time.time() - ws.config["heartbeat_timeout_seconds"]
                     if (any(key[0] == place for key in ws.active_requests)
                             or any(key[0] == place and entry["last"] >= cutoff

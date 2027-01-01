@@ -11,6 +11,7 @@ local task = require("@lune/task")
 local input = serde.decode("json", fs.readFile(process.args[1]))
 local recordings = {}
 local active = not input.play and not input.runtime
+local editorText = {}
 local place = roblox.Instance.new("DataModel")
 place.PlaceId = input.place or 7
 place:GetService("StudioTestService").EditModeActive = not input.play
@@ -30,6 +31,9 @@ roblox.implementMethod("HttpService", "JSONDecode", function(_, text)
 end)
 roblox.implementMethod("HttpService", "JSONEncode", function(_, value)
     return serde.encode("json", value)
+end)
+roblox.implementMethod("ScriptEditorService", "GetEditorSource", function(_, instance)
+    return editorText[instance] or instance.Source
 end)
 roblox.implementMethod("ChangeHistoryService", "TryBeginRecording", function(_, name)
     if input.recording == "busy" then
@@ -108,8 +112,15 @@ local function build(parent, items)
     for _, item in items do
         local instance = roblox.Instance.new(item.class)
         instance.Name = item.name
+        if item.archivable == false then
+            instance.Archivable = false
+        end
         if item.source then
             instance.Source = item.source
+            editorText[instance] = item.editor
+        end
+        if item.guid then
+            instance.ScriptGuid = item.guid
         end
         for name, value in item.attributes or {} do
             instance:SetAttribute(name, value)
@@ -156,6 +167,18 @@ local run = luau.load(code, {
         UDim2 = roblox.UDim2, BrickColor = roblox.BrickColor, typeof = roblox.typeof or typeof, task = task },
 })
 local reply = run(input.payload, function()
+    if input.onAttach then
+        local workspace = place:GetService("Workspace")
+        local children = workspace:GetChildren()
+        if input.onAttach == "detachTarget" and #children[2]:GetChildren() > 0 then
+            children[2].Parent = nil
+            input.onAttach = nil
+        elseif #children > #input.tree.Workspace then
+            local child = children[#children]:GetChildren()[1]
+            child.Parent = if input.onAttach == "move" then workspace else nil
+            input.onAttach = nil
+        end
+    end
     if not active then
         error("old session", 0)
     end

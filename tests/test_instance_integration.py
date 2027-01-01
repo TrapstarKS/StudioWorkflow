@@ -1,7 +1,7 @@
 """Real MCP tools, HTTP bridge and index. Only the editors are simulated."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler
 import itertools
@@ -26,12 +26,12 @@ EDIT = {"path": PATH, "properties": {"Anchored": True}}
 CHANGED = {"path": PATH, "changed": ["Anchored"], "unverified_properties": [], "undo_step": True}
 
 
-def message(name, **arguments):
+def message(tool, **arguments):
     return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": {"place": "main", **arguments}}}
+            "params": {"name": tool, "arguments": {"place": "main", **arguments}}}
 
 
-class InstanceIntegration(unittest.TestCase):
+class EditorCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         settings = self.root / "studio-workflow.json"
@@ -93,15 +93,22 @@ class InstanceIntegration(unittest.TestCase):
             self.assertNotIn("retry", answer)
         return answer
 
-    def snapshot(self, *, instances=True):
+    def snapshot(self, *, instances=True, clone=False):
         snapshot = f"{self.session}-snap{next(self.numbers)}"
-        capabilities = {"capabilities": ["instances", "poll"]} if instances else {}
+        requested = ["instances", "poll"] if instances else []
+        if clone:
+            requested.append("instance_clone")
+        capabilities = {"capabilities": requested} if requested else {}
         result = self.post("/snapshot/start", snapshot_id=snapshot, count=0, **capabilities)
-        if instances:
-            self.assertIn("instances", result.get("capabilities", []))
+        accepted = result.get("capabilities", [])
+        self.assertIs("instances" in accepted, instances)
+        self.assertIs("instance_clone" in accepted, instances and clone)
+        self.clone = "instance_clone" in accepted
         self.post("/snapshot/finish", snapshot_id=snapshot)
 
     def heartbeat(self, **fields):
+        if self.clone:
+            fields.setdefault("instance_clone", True)
         reply = self.post("/heartbeat", instances=True, **fields)
         job = reply.get("instance_request")
         if job:
@@ -115,21 +122,21 @@ class InstanceIntegration(unittest.TestCase):
     def finish(self, job, result=CHANGED):
         self.post("/instance/result", id=job["id"], reply={"ok": True, "result": result})
 
-    def call(self, name, **arguments):
-        return mcp.handle(self.game, message(name, **arguments))
+    def call(self, tool, **arguments):
+        return mcp.handle(self.game, message(tool, **arguments))
 
-    def worker(self, name, **arguments):
+    def worker(self, tool, **arguments):
         # Each client has a separate MCP process and reuses the same JSON-RPC id.
         command = [sys.executable, "-m", "studioworkflow.mcp", "--worker", "--root", str(self.root)]
         answer = subprocess.run(command, cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=LIMIT,
-                                input=json.dumps(message(name, **arguments)) + "\n", text=True, encoding="utf-8",
+                                input=json.dumps(message(tool, **arguments)) + "\n", text=True, encoding="utf-8",
                                 env={**os.environ, "STUDIOWORKFLOW_ROOT": str(self.root)})
         self.assertEqual(answer.returncode, 0, answer.stderr)
         return json.loads(answer.stdout)["result"]
 
-    def start(self, name, *, isolated=False, **arguments):
+    def start(self, tool, *, isolated=False, **arguments):
         expected = len(self.requests) + 1
-        future = self.pool.submit(self.worker if isolated else self.call, name, **arguments)
+        future = self.pool.submit(self.worker if isolated else self.call, tool, **arguments)
 
         def ended(_):
             with self.submitted:
@@ -169,14 +176,22 @@ class InstanceIntegration(unittest.TestCase):
         self.assertIs(result["instance_api"], backend == "observer")
         return result["edit_session"]
 
-    def test_one_connection_follows_the_observer_to_studio_and_back(self):
-        observed = []
+    @contextmanager
+    def observer(self, respond, number=1):
+        observed, errors = [], []
 
         class Observer(BaseHTTPRequestHandler):
             def do_POST(self):
-                observed.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                body = json.dumps({"path": PATH, "local_ok": True, "server_confirmed": False,
-                                   "delivery": {"status": "sent", "retry_safe": False}}).encode()
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                observed.append(request)
+                try:
+                    answer = respond(request)
+                except Exception as error:
+                    errors.append(error)  # an exception on this thread could look like a lost reply
+                    return
+                if answer is None:
+                    return
+                body = json.dumps(answer).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -187,26 +202,32 @@ class InstanceIntegration(unittest.TestCase):
 
         server = loopback.Server(("127.0.0.1", 0), Observer)
         self.serve(server)
-        self.enterContext(patch.object(mcp, "process_matches", return_value=True))
         status = self.ws.state / "tc-main.json"
         lock = self.ws.state / "tc-main.observer.lock"
-
-        def join(number):
+        with lock.open("a+b") as handle, patch.object(mcp, "process_matches", return_value=True):
+            bridge.lock_file(handle)
             self.session = f"tc2a1234-s{number}"
             record = dict(alias="main", place_id=1, state="live", mode="edit", pid=42, lifetime_lock=True,
                           session=self.session, epoch=self.epoch, started=1.0, updated=time.time(),
                           api_port=server.server_port)
             status.write_text(json.dumps(record), encoding="utf-8")
             self.snapshot(instances=False)
-            return record
-
-        with lock.open("a+b") as handle:
-            bridge.lock_file(handle)
-            record = join(1)
-            first = self.connect("team-create-observer")
-            self.assertEqual(self.answer(self.call("set_properties", expect=first, **EDIT))["source"], "observer")
+            yield observed
+            if errors:
+                raise errors[0]
             self.post("/disconnect")
             status.write_text(json.dumps({**record, "state": "handed-over-to-studio"}), encoding="utf-8")
+
+
+class InstanceIntegration(EditorCase):
+    def test_one_connection_follows_the_observer_to_studio_and_back(self):
+        def written(_):
+            return {"path": PATH, "local_ok": True, "server_confirmed": False,
+                    "delivery": {"status": "sent", "retry_safe": False}}
+
+        with self.observer(written) as before:
+            first = self.connect("team-create-observer")
+            self.assertEqual(self.answer(self.call("set_properties", expect=first, **EDIT))["source"], "observer")
         self.session = "plugin-a"
         self.snapshot()
         studio = self.connect("studio-plugin")
@@ -216,15 +237,13 @@ class InstanceIntegration(unittest.TestCase):
         self.finish(self.heartbeat())
         self.assertEqual(self.answer(pending.result(LIMIT))["source"], "plugin")
         self.post("/disconnect", unloaded=True)
-        with lock.open("a+b") as handle:
-            bridge.lock_file(handle)
-            join(2)
+        with self.observer(written, number=2) as after:
             latest = self.connect("team-create-observer")
             self.assertNotEqual(first, latest)
             for former in (studio, first):
                 self.refused(self.call("set_properties", expect=former, **EDIT), "editor_differs")
             self.assertEqual(self.answer(self.call("set_properties", **EDIT))["source"], "observer")
-        self.assertEqual([request["op"] for request in observed], ["set", "set"])
+        self.assertEqual([request["op"] for request in before + after], ["set", "set"])
         self.assertEqual(len(self.requests), 1)
 
     def test_play_retires_a_queued_edit_until_a_fresh_inventory(self):

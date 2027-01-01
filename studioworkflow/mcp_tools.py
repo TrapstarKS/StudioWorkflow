@@ -40,11 +40,12 @@ SHORT = {
                  "wait": ("wait_synced", {}), "finish": ("finish", {}), "verify": ("verify_sync", {}), "connect": ("connect", {}),
                  "disconnect": ("disconnect", {})}),
     "instances": ("Read source and age_seconds. Pin target and studio_id for Play reads. Actions include tree (default), "
-                  "get, find, set (properties, optional if_properties), create, delete (confirm), undo, redo and "
+                  "get, find, set (properties, optional if_properties), create, clone or delete (confirm), undo, redo and "
                   "undo_history (shared by every agent). Never repeat an unknown edit.",
                   "tree", {
                       "tree": ("explorer", {}), "get": ("get_instance", {}), "find": ("find_instances", {}),
                       "set": ("set_properties", {}), "create": ("create_instance", {}),
+                      "clone": ("clone_instance", {}),
                       "delete": ("delete_instance", {}), **same("undo", "undo", "redo"),
                       "undo_history": ("undo", {"action": "history"})}),
     "luau": ("action: live (code on the open place, Edit; its changes replicate, so confirm, or read_only=true for a "
@@ -89,7 +90,7 @@ INSTRUCTIONS = (
     "place in the observer, in Studio or closed: read source and age_seconds. Never repeat a write whose result is "
     "unknown: read the target first. Never stop a Play, save, close or reconnect for an edit or check. Get separate "
     "user approval to open Studio, connect, save or start a Play; it then counts for this work and place. Ask each "
-    "time, for the exact target, to delete, overwrite with force, publish, restart servers, ban, message, change "
+    "time, for the exact target, to clone, delete, overwrite with force, publish, restart servers, ban, message, change "
     "player data, prices, passes or badges, run cloud code, spend Robux, take over, close Studio or stop a Play. "
     "confirm=true only for what was approved. A subagent delivers its own files, returns path and state, and does not "
     "save unless told to. Answers, hints and guides can use older names (wait_synced, explorer, studio_call): help says "
@@ -211,6 +212,7 @@ _EXAMPLES = {
     "search": {"query": "GetService", "limit": 5},
     "get_instance": {"path": "Workspace.Door", "properties": ["Anchored"], "backend": "plugin"},
     "set_properties": {"path": "Workspace.Door", "if_properties": {"Anchored": False}, "properties": {"Anchored": True}},
+    "clone_instance": {"path": "Workspace.Door", "parent": "Workspace.Map", "name": "DoorCopy", "confirm": True},
     "find_instances": {"class": "Part", "under": "Workspace", "target": "Client", "limit": 10},
     "rbxl_query": {"file": "sample.rbxl", "action": "tree", "limit": 20},
 }

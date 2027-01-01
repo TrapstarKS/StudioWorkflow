@@ -18,7 +18,7 @@ import time
 from typing import NamedTuple
 import weakref
 
-from . import play_process
+from . import play_process, play_recovery
 
 MAX_WORKSPACE = 2
 MAX_TOTAL = 4
@@ -231,11 +231,31 @@ def _large(process):
     return f"memory {resident >> 20} MB" if resident > MAX_RESIDENT else None
 
 
+class _InvalidFrame(play_process.MissingReport):
+    """A corrupt frame cannot request a fresh process, even during Studio preparation."""
+
+
+def decode(text):
+    return json.loads(text, object_pairs_hook=play_recovery._unique, parse_constant=play_recovery._finite,
+                      parse_float=play_recovery._finite)
+
+
+def valid_result(report):
+    if not isinstance(report, dict):
+        return False
+    if "error" in report:
+        return (report.get("ok", False) is False and isinstance(report["error"], str)
+                and bool(report["error"].strip()))
+    return type(report.get("ok")) is bool
+
+
 def _line(process, limit):
     data = bytearray()
     while len(data) <= limit:
         part = process.stdout.read(min(play_process.BLOCK, limit + 1 - len(data)))
         if not part:
+            if not data:
+                raise BrokenPipeError
             break
         end = part.find(b"\n")
         if end < 0:
@@ -248,7 +268,7 @@ def _line(process, limit):
             part = data
         text = part.decode("utf-8")
         del data, part
-        return json.loads(text)
+        return decode(text)
     raise ValueError("incomplete or oversized Play response")
 
 
@@ -324,7 +344,10 @@ class _Worker:
                         return
                 del payload
                 output.append(_line(self.process, limit))
-            except (ValueError, OSError, RecursionError):
+            except (ValueError, RecursionError):
+                output.append(None)
+                return
+            except OSError:
                 return
             finally:
                 with job.lock:
@@ -351,8 +374,10 @@ class _Worker:
             job.raise_if_cancelled()
             if not done or time.monotonic() >= deadline or (output and output[0] is _QUEUE_TIMEOUT):
                 raise subprocess.TimeoutExpired("play_test", 0)
-            if not output or not isinstance(output[0], dict):
+            if not output:
                 raise play_process.MissingReport("Invalid play_test worker response.", self.process.poll())
+            if not isinstance(output[0], dict):
+                raise _InvalidFrame("Invalid play_test worker response.", self.process.poll())
             return output[0]
         except BaseException:
             self.failed = job
@@ -686,6 +711,8 @@ def run(job, command, request, text, deadline, environment):
             attempt -= min(RETRY_SECONDS, max(0, deadline - time.monotonic()) / 3)
         try:
             frame = worker.exchange(job, (text + "\n").encode("utf-8"), attempt)
+        except _InvalidFrame:
+            raise
         except (subprocess.TimeoutExpired, play_process.MissingReport):
             if not studio:
                 raise
@@ -712,10 +739,9 @@ def run(job, command, request, text, deadline, environment):
         elif studio and not (isinstance(frame.get("result"), dict) and isinstance(frame["result"].get("error"), str)):
             raise play_process.MissingReport("Invalid play_test preparation.", worker.process.poll())
         report = frame.get("result")
-        if ("prepared" in frame or "retry_fresh" in frame or
+        if (frame.keys() & {"prepared", "retry_fresh", "start", "serve"} or
                 type(frame.get("seq")) is not int or frame["seq"] != worker.count or
-                type(frame.get("retire")) is not bool or not isinstance(report, dict) or
-                type(report.get("ok")) is not bool and not isinstance(report.get("error"), str)):
+                type(frame.get("retire")) is not bool or not valid_result(report)):
             raise play_process.MissingReport("Invalid play_test worker frame.", worker.process.poll())
         reported = True
         job.raise_if_cancelled()

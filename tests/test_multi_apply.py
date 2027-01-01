@@ -167,6 +167,62 @@ class MultiApplyTest(unittest.TestCase):
         self.assertTrue(result["results"][0]["timed_out"])
         self.assertEqual(result["results"][1]["state"], "skipped")
 
+    def test_a_timeout_or_disconnect_after_delivery_is_not_a_refusal(self):
+        self.local("return 2\n")
+
+        def leave(operation, timeout):
+            self.post("/heartbeat")
+            if dropped:
+                self.post("/disconnect")
+            return self.original_wait(operation, 0)
+
+        for dropped in (False, True):
+            with self.subTest(dropped=dropped), mock.patch.object(self.workspace, "wait_operation", side_effect=leave):
+                result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+                source, later = result["results"]
+                self.assertEqual((source["state"], source.get("retryable"), source.get("confirmed"), later["state"]),
+                                 ("uncertain" if dropped else "delivered", False, False, "skipped"))
+                self.assertIn(source["id"], source["hint"])
+                if not dropped:
+                    self.post("/operation/result", id=source["id"], outcome="rejected", details={"write_attempted": False})
+
+    def test_a_replacement_after_an_ack_cannot_start_delivery_to_the_next_place(self):
+        self.local("return 2\n")
+
+        def changed(operation, timeout):
+            answer = self.deliver(operation, timeout)
+            replacement = self.record("return 2\n")
+            replacement["metadata"]["instance_id"] = "replacement"
+            self.post("/changes", scripts=[replacement])
+            return answer
+
+        with mock.patch.object(self.workspace, "wait_operation", side_effect=changed):
+            result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+        source, later = result["results"]
+        self.assertFalse(source["ok"])
+        self.assertEqual(later["state"], "skipped")
+        self.assertNotIn("confirmed_sha256", source)
+        self.assertEqual(self.post("/heartbeat", place=2)["operations"], [])
+
+    def test_a_replacement_after_unchanged_cannot_start_the_next_place(self):
+        queue = self.workspace.queue_apply
+
+        def changed(place, *args, **kwargs):
+            answer = queue(place, *args, **kwargs)
+            if place == "main":
+                self.assertEqual(answer["state"], "unchanged")
+                replacement = self.record()
+                replacement["metadata"]["instance_id"] = "replacement"
+                self.post("/changes", scripts=[replacement])
+            return answer
+
+        with mock.patch.object(self.workspace, "queue_apply", side_effect=changed):
+            result = self.run_batch()
+        source, later = result["results"]
+        self.assertFalse(source["ok"])
+        self.assertEqual(later["state"], "skipped")
+        self.assertNotIn("confirmed_sha256", source)
+
     def test_the_same_text_in_a_replacement_target_does_not_identify_it(self):
         self.local("return 2\n")
 

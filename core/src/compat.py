@@ -178,15 +178,22 @@ class Workspace(bridge.Workspace):
 
     def archive_saves(self, dirty, fingerprints):
         unread = set()
+        tracked = hasattr(self, "_remember_files")
         for place, relative in dirty:
             try:
                 path = self.work_file(place, relative)
                 info = path.stat()
                 old = fingerprints.get(str(path))
-                fingerprint = info.st_mtime_ns, info.st_size
+                fingerprint = bridge.bridge_files.seen_file(info) if tracked else (info.st_mtime_ns, info.st_size)
+                checked = time.time_ns()
                 source = bridge.read_text(path)
                 if source is None:
                     continue
+            except UnicodeDecodeError:
+                if tracked:
+                    with self.lock, self.connect() as db:
+                        db.execute("DELETE FROM local_files WHERE place=? AND path=?", (place, relative))
+                continue
             except (FileNotFoundError, NotADirectoryError, ValueError):
                 continue
             except OSError:
@@ -197,10 +204,21 @@ class Workspace(bridge.Workspace):
                                   (place, relative)).fetchone()
                 if not base:
                     continue
+                # A second notification can also be an in-place save with the same file ID, size and time.
+                if tracked and old == fingerprint and db.execute("""SELECT 1 FROM local_files
+                        WHERE place=? AND path=? AND mtime=? AND size=? AND stamp=? AND hash=?""",
+                        (place, relative, *fingerprint, bridge.digest(source))).fetchone():
+                    continue
                 if source != base["source"]:
-                    self.archive(db, source)
-                    if fingerprint != old:
-                        self.event(db, place, relative, "local_saved", {"hash": bridge.digest(source)})
+                    hashed = self.archive(db, source) or bridge.digest(source)
+                    if tracked or fingerprint != old:
+                        self.event(db, place, relative, "local_saved", {"hash": hashed})
+                else:
+                    hashed = bridge.digest(source)
+                if tracked:
+                    record = self._record_file(db, place, relative, fingerprint, source, hashed, checked)
+            if tracked:
+                self._remember_files([record])
             fingerprints[str(path)] = fingerprint
         return unread
 
@@ -392,12 +410,14 @@ def dispatch(ws, request):
             # The response is capped at 200 files. Keep the entire initial selection off the wire.
             place, _, _ = ws._wait_request(body)
             paths = request.get("wait_paths")
-            if paths is None:
+            first = paths is None
+            if first:
                 paths = [change["path"] for change in ws.changes(place)["changes"]]
                 if paths and body.get("flush", True):
                     ws._flush_saves(place, paths)
-                return dict(ws._wait_answer(place, paths), _wait_paths=paths)
-            return ws._wait_answer(place, paths)
+            options = (body,) if hasattr(ws, "_other_files") else ()
+            answer = ws._wait_answer(place, paths, *options)
+            return dict(answer, _wait_paths=paths) if first else answer
         return getattr(ws, "wait_probe", ws.probe)(body)
     elif action == "poll_probe":
         if hasattr(ws, "poll_probe"):

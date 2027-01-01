@@ -46,6 +46,7 @@ local function newFixture()
         instanceRequests = {},
         replies = {},
         recordings = {},
+        clones = 0,
         operationChunks = {},
         history = {},
         results = {},
@@ -62,6 +63,7 @@ local function newFixture()
         childScans = 0,
         sourceReads = 0,
         metadataEncodes = 0,
+        recordEncodes = 0,
         frameYields = 0,
         readCost = 0,
         configuration = { endpoint = "http://localhost:12001", key = "fixture-only", places = { ["1"] = "main" } },
@@ -194,6 +196,7 @@ local function newFixture()
         local instance = {
             ClassName = className,
             Name = name,
+            Archivable = true,
             Parent = parent,
             Source = source or "",
             children = {},
@@ -205,6 +208,38 @@ local function newFixture()
 
         function instance:IsA(expected)
             return self.ClassName == expected or (expected == "LuaSourceContainer" and self.ClassName == "ModuleScript")
+        end
+
+        function instance:IsDescendantOf(ancestor)
+            local parent = self.Parent
+            while parent do
+                if parent == ancestor then
+                    return true
+                end
+                parent = parent.Parent
+            end
+            return false
+        end
+
+        function instance:Clone()
+            fixture.clones += 1
+            local copy = node(self.ClassName, self.Name, nil, self.Source)
+            copy.ScriptGuid = fixture.cloneGuid
+            return setmetatable(copy, {
+                __newindex = function(child, key, value)
+                    rawset(child, key, value)
+                    if key == "Parent" and value then
+                        table.insert(value.children, child)
+                        fixture.game.DescendantAdded:Fire(child)
+                    end
+                end,
+            })
+        end
+
+        function instance:Destroy()
+            if self.Parent then
+                fixture:remove(self)
+            end
         end
 
         function instance:GetChildren()
@@ -274,6 +309,11 @@ local function newFixture()
 
     fixture.game = node("DataModel", "game")
     fixture.game.PlaceId = 1
+    fixture.placeChanged = signal()
+    function fixture.game:GetPropertyChangedSignal(property)
+        assert(property == "PlaceId")
+        return fixture.placeChanged
+    end
     fixture.game.DescendantAdded = signal()
     fixture.game.DescendantRemoving = signal()
     fixture.root = node("ReplicatedStorage", "ReplicatedStorage", fixture.game)
@@ -397,6 +437,13 @@ local function newFixture()
         if type(value) == "table" and value.class ~= nil then
             fixture.metadataEncodes += 1
         end
+        if type(value) == "table" then
+            if value.metadata then
+                fixture.recordEncodes += 1
+            elseif value.entries or value.scripts then
+                fixture.recordEncodes += #(value.entries or value.scripts)
+            end
+        end
 
         return serde.encode("json", value)
     end
@@ -415,6 +462,7 @@ local function newFixture()
         if endpoint == "/snapshot/start" then
             fixture.complete = false
             fixture.staging = {}
+            response.script_guids = fixture.scriptGuids
             if fixture.capabilities then
                 for _, name in fixture.capabilities do
                     assert(table.find(payload.capabilities, name))
@@ -737,6 +785,35 @@ test("normal inventory and exact-base application", function(fixture)
     assert(fixture.mirror[operation.path].source == "return 'local'")
 end)
 
+test("snapshot records and manifest rows are encoded only once per transfer", function(fixture)
+    fixture.capabilities = { "manifest" }
+    local source = 'return "\\n,}] %"\r\n-- café'
+    for index = 1, 20 do
+        fixture:add("Script" .. index, source)
+    end
+    fixture:start()
+    assert(fixture.recordEncodes == 42 and fixture.sourceReads == 21)
+    assert(fixture.mirror["ReplicatedStorage/Script20.luau"].source == source)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setMode(true)
+    fixture:advance(1)
+    assert(fixture.recordEncodes == 63 and fixture:count("/snapshot/batch") == 1)
+end)
+
+test("an incomplete finish acknowledgement cannot enable writes", function(fixture)
+    fixture.responseHook = function(endpoint, _, response)
+        if endpoint == "/snapshot/finish" then
+            response.complete = nil
+            fixture.responseHook = nil
+        end
+    end
+    fixture:start()
+    assert(fixture:count("/heartbeat") == 0)
+    fixture:advance(2)
+    assert(fixture:count("/snapshot/start") == 2)
+end)
+
 test("dirty edit during a suspended changes request survives its ACK", function(fixture)
     fixture:start()
     fixture:setSource(fixture.script, "return 'first'")
@@ -874,6 +951,7 @@ test("server pause retry hint is bounded and resumes inventory", function(fixtur
         if endpoint == "/snapshot/start" and not intercepted then
             intercepted = true
             response.paused = true
+            response.snapshot_id = nil
             response.retry_after_seconds = 3
         end
     end
@@ -956,6 +1034,22 @@ test("identity is rechecked inside UpdateSourceAsync", function(fixture)
     fixture:advance(1)
     assert(fixture.writes == 0 and fixture.script.Source == "return 'base'")
     assert(fixture.results[operation.id].outcome == "rejected")
+end)
+
+test("a changed PlaceId fences the callback and retires the controller", function(fixture)
+    fixture:start()
+    fixture:operation("return 'not here'")
+    fixture.beforeWrite = function()
+        fixture.game.PlaceId = 2
+    end
+    fixture:advance(1)
+    assert(fixture.writes == 0 and fixture.script.Source == "return 'base'")
+    fixture.placeChanged:Fire()
+    fixture:advance(1)
+    assert(fixture.connected == 0)
+    for _, request in fixture.requests do
+        assert(request.payload.place_id == 1)
+    end
 end)
 
 test("rapid callback mode change reports no-write transient result", function(fixture)
@@ -1587,6 +1681,18 @@ test("a poll that outlives its epoch cannot start work for the new one", functio
     assert(fixture:count("/snapshot/start") == 2 and fixture.poll)
 end)
 
+test("an old poll refusal cannot cancel a newly negotiated poll", function(fixture)
+    polled(fixture)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setMode(true)
+    fixture:advance(1)
+    local polls = fixture:count("/poll")
+    fixture:answerPoll("refused")
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/start") == 2 and fixture:count("/poll") == polls + 1 and fixture.poll)
+end)
+
 test("a bridge that does not offer the poll never receives one", function(fixture)
     fixture:start()
     fixture:advance(5)
@@ -1599,6 +1705,85 @@ local function setOwner(fixture)
         properties = { Attributes = { Owner = "team" } }, cleared = {}, cleared_attributes = {},
     })
 end
+
+local function cloneExample(fixture)
+    return fixture:instance({
+        op = "clone", writes = true, confirm = true, place_id = "1", path = "ReplicatedStorage.Example",
+    })
+end
+
+local firstGuid = "{12345678-1234-5678-9ABC-123456789ABC}"
+local secondGuid = "ABCDEF12-3456-789A-BCDE-123456789ABC"
+local firstId = "12345678123456789abc123456789abc"
+local secondId = "abcdef123456789abcde123456789abc"
+
+test("clone needs both capabilities in the current inventory and confirmation for one path", function(fixture)
+    fixture.capabilities = { "instances", "instance_clone" }
+    fixture:start()
+    cloneExample(fixture).payload.confirm = 1
+    cloneExample(fixture).payload.batch = { { path = "ReplicatedStorage.Example" } }
+    cloneExample(fixture).payload.path = nil
+    fixture:advance(1)
+    assert(fixture.requests[#fixture.requests].payload.instance_clone == true)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture.capabilities = { "instances" }
+    fixture:setMode(true)
+    fixture:advance(1)
+    cloneExample(fixture)
+    fixture:advance(1)
+    local heartbeat = fixture.requests[#fixture.requests].payload
+    assert(heartbeat.instances and heartbeat.instance_clone == nil)
+    assert(fixture:count("/instance/result") == 4 and #fixture.recordings == 0 and fixture.clones == 0)
+    for _, reply in fixture.replies do
+        assert(reply.ok == false and reply.restored == true)
+    end
+end)
+
+test("a same-name clone updates both script identities before the next heartbeat", function(fixture)
+    fixture.capabilities = { "instances", "instance_clone" }
+    fixture.scriptGuids = true
+    fixture.script.ScriptGuid, fixture.cloneGuid = firstGuid, secondGuid
+    fixture:start()
+    local edit = cloneExample(fixture)
+    table.insert(fixture.instanceRequests, edit)
+    fixture:advance(1)
+    local answer = assert(fixture.replies[edit.id])
+    assert(answer.ok and answer.result.path == "ReplicatedStorage.Example~2", answer.error)
+    assert(answer.result.cloned_from == "ReplicatedStorage.Example~1" and fixture.clones == 1)
+    assert(not fixture.mirror["ReplicatedStorage/Example.luau"])
+    local original = fixture.mirror["ReplicatedStorage/Example~g" .. firstId .. ".luau"]
+    local copy = fixture.mirror["ReplicatedStorage/Example~g" .. secondId .. ".luau"]
+    assert(original.metadata.script_guid == firstId and copy.metadata.script_guid == secondId)
+    assert(copy.source == original.source and copy.metadata.instance_id ~= original.metadata.instance_id)
+end)
+
+test("a script clone with a duplicate GUID is refused before parenting", function(fixture)
+    fixture.capabilities = { "instances", "instance_clone" }
+    fixture.scriptGuids = true
+    fixture.script.ScriptGuid, fixture.cloneGuid = firstGuid, firstGuid:sub(2, -2):lower()
+    fixture:start()
+    local edit = cloneExample(fixture)
+    fixture:advance(1)
+    local reply = assert(fixture.replies[edit.id])
+    assert(fixture.clones == 1 and not reply.ok and reply.restored and reply.error:find("ScriptGuid"))
+    assert(#fixture.root.children == 1 and fixture:count("/changes") == 0)
+end)
+
+test("a second owner of a GUID in the source callback fences a pending edit", function(fixture)
+    fixture.scriptGuids = true
+    fixture.script.ScriptGuid = firstGuid
+    fixture:add("Example", "return 'sibling'").ScriptGuid = secondGuid
+    fixture:start()
+    local operation = fixture:operation("return 'new'", false, "Example~g" .. firstId)
+    operation.script_guid, operation.session, operation.epoch = firstId, fixture.controller.session, 0
+    fixture.beforeWrite = function()
+        fixture:add("Copy", "return 'base'").ScriptGuid = firstGuid
+    end
+    fixture:advance(1)
+    assert(fixture.updateCalls == 1 and fixture.writes == 0 and fixture.results[operation.id].outcome == "rejected")
+    assert(fixture.script.Source == "return 'base'" and fixture.mirror["ReplicatedStorage/Example~1.luau"].metadata.ambiguous)
+end)
 
 test("a negotiated instance request uses the poll and the next heartbeat reads the change", function(fixture)
     fixture.capabilities = { "poll", "instances" }

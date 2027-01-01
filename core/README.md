@@ -50,7 +50,8 @@ and console ingestion. On current indexes the shared Python helper runs inventor
 delivery and receipt transactions using the installed workspace implementation. It also handles
 file reconciliation, recovery and autosync. Each request uses one implementation.
 A native transaction that defers to Python rolls back before handing over. Worker failure ends the
-request without attempting a second delivery. A lost response must be retried with the original identity.
+request without attempting a second delivery. When the observer retries a protocol 3 packet after
+a lost reply, it must keep the original request ID.
 
 `core_counts` and `core_flags` are additive SQLite tables. Triggers maintain counters and wake generations
 for external writers as well. A missed filesystem event is covered by a full scan every 30 seconds.
@@ -58,9 +59,10 @@ The lightweight authenticated probe is `GET /health?status=0`. The complete `/he
 available. Changes to a plugin's protocol are gated by the capabilities negotiated at snapshot start.
 
 For structured instance requests, check for `instances` in both the bridge's `/health?status=0` routes
-and the current Edit session's capabilities. The listener and installed Python helper must both support
-the routes. A request wakes that place's poll. Only the first successful delivery includes the request
-in a heartbeat. After a lost answer, check the original ID through `/instance/status` and never repeat the edit.
+and the current Edit session's capabilities. Cloning also requires `instance_clone` in that session.
+The listener and installed Python helper must both support the routes. A request wakes that place's poll.
+Only the first heartbeat that delivers it includes the payload. After a lost answer, check the original
+ID through `/instance/status` and never repeat the edit.
 
 ## Default rollout
 

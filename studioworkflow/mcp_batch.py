@@ -10,6 +10,7 @@ import re
 import time
 
 from . import instance_guards, instance_paths, mcp_route, undo_steps
+from .instance_guards import names_of, steps
 from .new_scripts import outcome
 
 
@@ -47,22 +48,6 @@ STUDIO_UNDO = " One Ctrl+Z in Studio undoes them all."
 
 
 # --- paths ---
-
-def names_of(path):
-    if not isinstance(path, str):
-        return list(path)
-    text = re.sub(r"^game(\.|$)", "", instance_paths.trimmed(path))
-    return text.split(".") if text else []
-
-
-def steps(path):
-    """((name, number), ...) as both editors read a path: Door~2 is the second child with that name, Door the first."""
-    found = []
-    for name in names_of(path):
-        numbered = re.fullmatch(r"(.*)~([0-9]+)", name, re.DOTALL)
-        found.append((numbered[1], max(int(numbered[2]), 1)) if numbered else (name, 1))
-    return tuple(found)
-
 
 def valid_path(value):
     return isinstance(value, str) and bool(value.strip()) or (
@@ -320,17 +305,33 @@ def small_enough(refuse, items):
 
 # --- reads ---
 
-def with_properties(host, game, place, found, names, *, backend="auto", target="Edit", studio_id=None):
+def with_properties(host, game, place, found, names, *, backend="auto", target="Edit", studio_id=None, pin=None):
     """The matches of a find with these properties, read from the same source right after it."""
     matches = found.get("results") if isinstance(found, dict) else None
     if not matches:
         return found
     if backend == "auto":
         backend = "saved" if found["source"] in (mcp_route.SAVED, mcp_route.EXPORT) else found["source"]
-    asked = {"paths": [match["path"] for match in matches], "properties": names}
+
+    def valid(match):
+        if not isinstance(match, dict) or not valid_path(match.get("path")) or not isinstance(match.get("class"), str):
+            return False
+        if "path_segments" not in match:
+            return all("\x00" not in name for name in names_of(match["path"]))
+        parts = match["path_segments"]
+        return (isinstance(parts, list) and valid_path(parts) and ".".join(parts) == match["path"]
+                and all("\x00" not in name for name in parts))
+
+    if not isinstance(matches, list) or not all(map(valid, matches)):
+        raise host.ToolError("find_instances returned an invalid list of matches")
+    asked = {"paths": [match.get("path_segments", match["path"]) for match in matches], "properties": names}
+    # A repeat lookup must use the same inventory or Studio process, even for identical names and classes.
+    expected = (pin or {}).get("view") if backend != "saved" else None
+    if backend == mcp_route.STUDIO:
+        studio_id = (pin or {}).get("studio_id", studio_id)
     try:
         read = mcp_route.read(host, game, place, "get", asked, backend=backend, target=target, studio_id=studio_id,
-                              session=found.get("edit_session"))
+                              session=found.get("edit_session"), expected_view=expected, pin=pin)
     except host.ToolError as error:
         return {**found, "properties_error": f"{mcp_route.short(error)}. Another source was not used."}
     if (read["source"], read.get("version")) != (found["source"], found.get("version")):
@@ -340,7 +341,7 @@ def with_properties(host, game, place, found, names, *, backend="auto", target="
             match["error"] = item["error"]
         elif item.get("ambiguous"):
             match["error"] = "a saved file cannot tell same-named siblings apart"
-        elif (item.get("class"), item.get("name")) != (match["class"], match.get("name")):
+        elif any(item.get(key) != match.get(key) for key in ("class", "name", "path")):
             match["error"] = "the place changed meanwhile"
         else:
             match["properties"] = item.get("properties")
@@ -353,6 +354,8 @@ def with_properties(host, game, place, found, names, *, backend="auto", target="
 
 def write(host, game, place, operation, edits, *, backend="auto"):
     """The results keep the order of `edits`. So do the edits, except deletions, whose order keeps every path true."""
+    if operation not in ("set", "create", "delete"):
+        raise host.ToolError(f"Only set, create and delete accept a batch. {mcp_route.NOT_SENT}")
     order = deletion_order([edit["path"] for edit in edits]) if operation == "delete" else list(range(len(edits)))
     under = parents_made_here(edits) if operation == "create" else {}
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]

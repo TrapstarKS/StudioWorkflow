@@ -107,6 +107,15 @@ class InPlaceTests(FinishCase):
             result = self.finish(self.desk(), save=True, confirm=True)
         self.assertEqual((result["ok"], result["verdict"], result["not_in_place"], result["save"]), (False, "pending", 1, "not_asked"))
 
+    def test_an_incomplete_wait_cannot_authorize_a_save(self):
+        first, second = ({"path": name + ".luau", "state": "in_sync"} for name in ("A", "B"))
+        for rows in ([], [first], [first, first], [first, {**second, "state": "applied"}]):
+            game = self.desk()
+            with self.subTest(rows=rows), mock.patch.object(mcp, "tool_wait_synced", return_value={"files": rows}):
+                result = self.finish(game, save=True, confirm=True)
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+                self.assertNotIn("studio-save", game.commands)
+
     def test_what_no_save_sends_is_not_in_place(self):
         game = self.desk({"changes": [edited("A.luau", "local_only")]})
         result = self.finish(game)

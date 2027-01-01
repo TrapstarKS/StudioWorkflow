@@ -104,6 +104,11 @@ def refused(path, reason):
     return {"path": path, "state": "refused", "reason": str(reason)}
 
 
+def check_pending(path, pending):
+    if path in pending:
+        raise ValueError(f"An earlier edit of this script is unsettled. Check history operation=\"{pending[path]['id']}\".")
+
+
 def existing(ws, db, place, path):
     try:
         local = bridge.read_text(ws.work_file(place, path))
@@ -144,11 +149,13 @@ def plan(ws, place, paths):
         spelled_folders = {bridge.path_collision_key(folder): folder for folder in inside}
         held = {row["path"] for row in db.execute("SELECT path FROM leases WHERE place=?", (place,))}
         packages = packaged(ws, db, place)
+        pending = ws._pending_operations(db, place, paths)
         for path in paths:
-            if path in listed:
-                rows[path] = existing(ws, db, place, path)
-                continue
             try:
+                check_pending(path, pending)
+                if path in listed:
+                    rows[path] = existing(ws, db, place, path)
+                    continue
                 script = read_file(ws, place, path)
                 if path in held:
                     raise ValueError(HELD)
@@ -331,6 +338,10 @@ class Batch:
             if proof == "refused":
                 raise ValueError(f"The editor refused it: {mcp_route.short(error)}") from error
             raise (Lost if proof == "unknown" else Stop)(f"{mcp_route.short(error)}.") from error
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError) as error:
+            if tried:
+                raise Lost("The editor gave no usable result for the create.") from error
+            raise
         delivery = answer.get("delivery") if isinstance(answer, dict) else None
         if not isinstance(answer, dict) or isinstance(delivery, dict) and delivery.get("status") == "session_ended":
             raise Lost("The editor's session ended during the edit.")
@@ -380,12 +391,20 @@ class Batch:
 
     def reserve(self, db, path, **details):
         """Records that this create is about to leave. Refused while another one, of any process, has no known end."""
-        last = db.execute("""SELECT kind,at FROM events WHERE place=? AND path=?
-            AND kind IN ('create_sent','create_refused','create_made','added') ORDER BY id DESC LIMIT 1""",
-                          (self.place, path)).fetchone()
-        if last and last["kind"] == "create_sent" and time.time() - last["at"] < DOUBT_SECONDS:
-            raise ValueError(f"A create of {path} left less than {DOUBT_SECONDS} seconds ago and its end is not known. "
-                             "Look for it with get_instance before calling again")
+        # A folder, a module and a script with a RunContext can all name the same child.
+        stem = path.partition(".")[0]
+        siblings = [stem, *(f"{stem}.{ending}" for ending in saved_content.KINDS)]
+        pending = self.ws._pending_operations(db, self.place, siblings)
+        for sibling in siblings:
+            check_pending(sibling, pending)
+            if db.execute("SELECT 1 FROM scripts WHERE place=? AND path=?", (self.place, sibling)).fetchone():
+                raise ValueError(f"The place got {sibling} during the call")
+            last = db.execute("""SELECT kind,at FROM events WHERE place=? AND path=?
+                AND kind IN ('create_sent','create_refused','create_made','added') ORDER BY id DESC LIMIT 1""",
+                              (self.place, sibling)).fetchone()
+            if last and last["kind"] == "create_sent" and time.time() - last["at"] < DOUBT_SECONDS:
+                raise ValueError(f"A create of {sibling} left less than {DOUBT_SECONDS} seconds ago and its end is not known. "
+                                 "Look for it with get_instance before calling again")
         self.ws.event(db, self.place, path, "create_sent", details)
 
     def settle(self, path, kind):
@@ -400,6 +419,8 @@ class Batch:
             raise Stop("The place changed editors during this call. Call again with the same paths.")
         if self.ws.outbound_pause(db, self.place)["paused"]:
             raise Stop(PAUSED)
+        if self.ws.waits_for_save(self.place):
+            raise Stop(f"{observer_save.EDITS_WAIT} {observer_save.SETTLE}")
 
     def allow(self, script):
         """The last look at the index and the file before this script leaves."""
@@ -409,8 +430,6 @@ class Batch:
             key = self.place, script.path
             if db.execute("SELECT 1 FROM leases WHERE place=? AND path=?", key).fetchone():
                 raise ValueError(HELD)
-            if db.execute("SELECT 1 FROM scripts WHERE place=? AND path=?", key).fetchone():
-                raise ValueError("The place got this script during the call")
             if bridge.read_text(self.ws.work_file(*key)) != script.source:
                 raise ValueError("The file changed during the call. Call again when it is complete")
             self.ws.archive(db, script.source)
@@ -461,14 +480,23 @@ class Batch:
         with self.ws.connect() as db:
             self.ws._begin(db)
             session = self.ws.require_ready(db, self.place)
+            if ((session["session"], session["epoch"]) != self.view.identity[:2]
+                    or edit_owner.generation(session) != self.view.identity[4]
+                    or script.path in self.ws._pending_operations(db, self.place, (script.path,))):
+                return False
             key = self.place, script.path
             record = db.execute("SELECT source,hash,metadata FROM scripts WHERE place=? AND path=?", key).fetchone()
             bound = db.execute("SELECT session,instance_id FROM file_identities WHERE place=? AND path=?",
                                key).fetchone()
             if record and record["hash"] == script.sha256:
-                instance = json.loads(record["metadata"]).get("instance_id", "")
+                metadata = json.loads(record["metadata"])
+                instance = metadata.get("instance_id")
+                if not instance or metadata.get("ambiguous"):
+                    return False
                 if not bound or tuple(bound) != (session["session"], instance):
                     self.ws.set_file_base(db, *key, record["source"], session["session"], instance)
+                return True
+            return False
 
     def confirm(self):
         """{path: answer} of every script that left, from the same evidence that wait_synced takes."""
@@ -484,8 +512,12 @@ class Batch:
                     again, same = item["local_sha256"] != script.sha256, seen[path] == script.sha256
                     if answer["state"] != "ready" or not same and not item["confirmed"]:
                         continue
-                    if not item["confirmed"]:
-                        self.bind(script)
+                    if path == self.lost and item["confirmed"] and answer.get("inventory_id") != self.view.identity[4]:
+                        rows[path] = {"path": path, "state": "unknown",
+                                      "reason": "The inventory changed after this create lost its reply. Do not repeat it."}
+                        continue
+                    if not item["confirmed"] and not self.bind(script):
+                        continue
                     if again or item["confirmed"]:
                         rows[path] = {"path": path, "state": "created", "confirmed": True, "sha256": seen[path],
                                       **({"note": CHANGED if same else ENDINGS if self.same_code(path) else NEWER}

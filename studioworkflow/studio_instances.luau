@@ -83,7 +83,7 @@ end
 local function isHidden(service)
     local name = nameOf(service)
     return name == nil or HIDDEN_SERVICES[name] == true or name:sub(1, 6) == "Roblox"
-        or embedded and (HIDDEN_SERVICES[service.ClassName] == true or service.ClassName:sub(1, 6) == "Roblox")
+        or HIDDEN_SERVICES[service.ClassName] == true or service.ClassName:sub(1, 6) == "Roblox"
 end
 
 local function isScript(instance)
@@ -110,8 +110,8 @@ local function segmentOf(instance, parent)
     return if known[instance] and (#known[name] > 1 or name:match("~%d+$")) then `{name}~{known[instance]}` else name
 end
 
-local function pathOf(instance)
-    local parts = {}
+local function pathOf(instance, segmentsOut)
+    local parts = segmentsOut or {}
     local current = instance
     while current and current ~= game do
         local parent = current.Parent
@@ -137,6 +137,9 @@ local function resolve(path, start)
 
     local current = start or game
     for index, segment in names do
+        if envelope.op == "clone" and (segment == "" or segment:find("%z")) then
+            fail("clone paths need nonempty names without NUL")
+        end
         local name, ordinal = segment:match("^(.*)~(%d+)$")
         local wanted = math.max(tonumber(ordinal) or 1, 1)
         local seen, found = 0, nil
@@ -159,7 +162,8 @@ local function resolve(path, start)
             local parent = if index > 1 then table.concat(names, ".", 1, index - 1) else pathOf(current)
             fail(`{parent} has no child named "{name or segment}"`)
         end
-        if embedded and (found == script or current == game and isHidden(found)) then
+        if (embedded or envelope.op == "clone") and (found == script or current == game and isHidden(found)
+            or found:IsA("Plugin") or found:IsA("PluginGui")) then
             fail("the Studio plugin cannot access internal services or its own script")
         end
         current = found
@@ -167,11 +171,11 @@ local function resolve(path, start)
     return current
 end
 
-local function summary(instance)
+local function summary(instance, segmentsOut)
     return {
         name = nameOf(instance),
         class = instance.ClassName,
-        path = if envelope.batch and envelope.writes then nil else pathOf(instance),
+        path = if envelope.batch and envelope.writes then nil else pathOf(instance, segmentsOut),
         children = #instance:GetChildren(),
     }
 end
@@ -499,7 +503,15 @@ function operations.find()
                     continue
                 end
             end
-            table.insert(results, summary(instance))
+            local parts = {}
+            local found: any = summary(instance, parts)
+            for _, segment in parts do
+                if segment:find(".", 1, true) or segment:find("^%s") or segment:find("%s$") then
+                    found.path_segments = parts
+                    break
+                end
+            end
+            table.insert(results, found)
             if #results >= request.limit then
                 return { results = results, truncated = true }
             end
@@ -854,6 +866,36 @@ function operations.set()
     }, applied
 end
 
+local function addInstance(instance, apply, branch)
+    local done, result = pcall(apply)
+    local function removed()
+        if instance.Parent then
+            return false
+        end
+        for _, node in branch or {} do
+            if node.copy and node.copy:IsDescendantOf(game) then
+                return false
+            end
+        end
+        return true
+    end
+    unchanged = { removed }
+    if not done then
+        pcall(function()
+            if instance.Parent then
+                guard()
+                instance.Parent = nil
+            elseif removed() then
+                instance:Destroy()
+                unchanged = {}
+            end
+        end)
+        fail(result)
+    end
+    touched = instance
+    return result
+end
+
 function operations.create()
     if type(request.class) ~= "string" or request.name ~= nil and type(request.name) ~= "string"
         or request.source ~= nil and type(request.source) ~= "string" then
@@ -876,7 +918,7 @@ function operations.create()
     if not ok then
         fail(`{request.class} is not a creatable class`)
     end
-    local done, result = pcall(function()
+    local result = addInstance(instance, function()
         guard()
         instance.Name = request.name or request.class
         if isScript(instance) then
@@ -904,24 +946,175 @@ function operations.create()
         created.unverified_properties = if #unverified > 0 then unverified else nil
         return created
     end)
-    -- All properties disappear with the new instance.
-    unchanged = { function()
-        return instance.Parent == nil
-    end }
-    if not done then
-        pcall(function()
-            if instance.Parent then
-                guard()
-            end
-            instance:Destroy()
-        end)
-        fail(result)
-    end
     if request.number then
         made[request.number] = instance
     end
-    touched = instance
     return result
+end
+
+local function cloneGuid(instance)
+    local read, raw = pcall(function()
+        return instance.ScriptGuid
+    end)
+    if not read then
+        fail("could not read ScriptGuid to verify clone identity")
+    end
+    if type(raw) ~= "string" then
+        return nil
+    end
+    raw = raw:match("^%{(.-)%}$") or raw
+    if #raw == 36 and raw:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x+$") then
+        local guid = raw:gsub("-", ""):lower()
+        return if guid:find("[^0]") then guid else nil
+    end
+    return nil
+end
+
+local function cloneScript(instance, owners, detached)
+    local guid = cloneGuid(instance)
+    if not guid or owners[guid] and owners[guid] ~= instance then
+        fail("clone needs a distinct, valid ScriptGuid for every script")
+    end
+    owners[guid] = instance
+    local ok, text = pcall(function()
+        local source = instance.Source
+        if detached or game:GetService("ScriptEditorService"):GetEditorSource(instance) == source then
+            return source
+        end
+        return nil
+    end)
+    if not ok or type(text) ~= "string" then
+        fail("script Source differs from the editor or could not be verified")
+    end
+    return guid, text
+end
+
+local function checkOwners(owners)
+    if not next(owners) then
+        return
+    end
+    for _, service in game:GetChildren() do
+        if isHidden(service) then
+            continue
+        end
+        for _, item in service:GetDescendants() do
+            if isScript(item) then
+                local owner = owners[cloneGuid(item)]
+                if owner and owner ~= item then
+                    fail("another script has this ScriptGuid")
+                end
+            end
+        end
+    end
+end
+
+-- Native Clone silently skips non-archivable descendants. Keep identities and sibling order for readback.
+local function clonePlan(source, owners)
+    local branch = { { original = source } }
+    local index = 1
+    while index <= #branch do
+        local node = branch[index]
+        local original = node.original
+        if original == script or original:IsA("Plugin") or original:IsA("PluginGui") then
+            fail("cannot clone a plugin or its contents")
+        end
+        if original.Archivable ~= true then
+            fail("clone requires Archivable on the entire source tree")
+        end
+        if isScript(original) then
+            node.guid, node.text = cloneScript(original, owners, false)
+        end
+        local children = original:GetChildren()
+        node.name, node.parent = original.Name, original.Parent
+        node.offset, node.count = #branch, #children
+        for _, child in children do
+            table.insert(branch, { original = child })
+        end
+        index += 1
+    end
+    return branch
+end
+
+local function verifyClone(branch, owners, name, parent)
+    local detached = parent == nil
+    if not detached and (not parent:IsDescendantOf(game) or not branch[1].original:IsDescendantOf(game)) then
+        mayHaveChanged = true
+        fail("clone source or parent left the place during parenting")
+    end
+    if branch[1].copy.Parent ~= parent or #branch[1].original:GetDescendants() ~= #branch - 1 then
+        fail("clone parent or source tree changed")
+    end
+    for index, node in branch do
+        local original, copy = node.original, node.copy
+        if copy == original or copy.ClassName ~= original.ClassName or copy.Archivable ~= true or original.Archivable ~= true
+            or original.Name ~= node.name or original.Parent ~= node.parent
+            or copy.Name ~= (if index == 1 then name else node.name) then
+            fail("clone did not preserve the source tree")
+        end
+        local children = copy:GetChildren()
+        if #children ~= node.count then
+            fail("clone did not preserve all descendants")
+        end
+        for ordinal, child in children do
+            local entry = branch[node.offset + ordinal]
+            if child.Parent ~= copy or entry.copy and child ~= entry.copy then
+                fail("clone descendants changed during parenting")
+            end
+            entry.copy = child
+        end
+        if node.guid then
+            local id, text = cloneScript(copy, owners, detached)
+            local originalId, originalText = cloneScript(original, owners, false)
+            if node.copyId and node.copyId ~= id or node.guid ~= originalId
+                or node.text ~= text or node.text ~= originalText then
+                fail("script identity or source changed during clone")
+            end
+            node.copyId = id
+        end
+    end
+    checkOwners(owners)
+end
+
+function operations.clone()
+    local source = resolve(request.path)
+    if isProtected(source) then
+        fail("services cannot be cloned")
+    end
+    local parent = if request.parent ~= nil then resolve(request.parent) else source.Parent
+    if parent == game or parent == source or parent:IsDescendantOf(source) then
+        fail("clone under a service and outside the source tree")
+    end
+    local name = if request.name ~= nil then request.name else source.Name
+    if type(name) ~= "string" or name == "" or name:find("%z") or not utf8.len(name) then
+        fail("clone needs a nonempty UTF-8 name without NUL")
+    end
+    local owners = {}
+    local branch = clonePlan(source, owners)
+    guard()
+    local copy = source:Clone()
+    if not copy or copy == source or copy.Parent ~= nil then
+        fail("Studio did not return a detached clone")
+    end
+    branch[1].copy = copy
+    return addInstance(copy, function()
+        guard()
+        copy.Name = name
+        verifyClone(branch, owners, name, nil)
+        guard()
+        if not parent:IsDescendantOf(game) or not source:IsDescendantOf(game) then
+            fail("clone source or parent left the place")
+        end
+        copy.Parent = parent
+        segments = {}
+        guard()
+        verifyClone(branch, owners, name, parent)
+        local path, from = {}, {}
+        local result: any = summary(copy, path)
+        result.cloned_from = pathOf(source, from)
+        result.path_segments, result.cloned_from_segments = path, from
+        result.descendants = #branch - 1
+        return result
+    end, branch)
 end
 
 function operations.delete()
@@ -1007,9 +1200,22 @@ end
 
 local function answer()
     local op, operation = request.op, operations[request.op]
-    local writes = op == "set" or op == "create" or op == "delete"
-    if not operation or request.writes ~= writes or embedded and op == "delete" and request.confirm ~= true then
+    local writes = op == "set" or op == "create" or op == "delete" or op == "clone"
+    if not operation or request.writes ~= writes
+        or embedded and (op == "delete" or op == "clone") and request.confirm ~= true then
         fail("invalid instance operation or missing confirmation")
+    end
+    if op == "clone" then
+        local allowed = { op = true, writes = true, place_id = true, confirm = true, datamodel_type = true,
+            path = true, parent = true, name = true }
+        for key in request do
+            if not allowed[key] then
+                fail("clone accepts only a single path, optional parent and name")
+            end
+        end
+        if request.path == nil or request.confirm ~= nil and request.confirm ~= true then
+            fail("missing clone path or confirmation")
+        end
     end
     if request.if_properties ~= nil and (op ~= "set" or request.batch ~= nil) then
         fail("if_properties requires a single set")

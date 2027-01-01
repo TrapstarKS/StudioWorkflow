@@ -88,6 +88,8 @@ A worker may reuse its last clean check for **less than 30 seconds** when place 
 
 The pool allows up to two guest workers per workspace and four per host process, separate from [active job limits](mcp.md#independent-plays). Workers retire after 12 jobs, 60 seconds idle or five minutes of age. A place over 256 MiB, an unavailable slot or incompatible options can use a one-shot process. Checks use a separate network policy. A run with `asset_auth` has workers of its own, each for one account, workspace and place. Profiles, seeds, HTTP, performance collection and isolated replication stay outside this pool. Independent CLI invocations do not share a resident worker. A lost reply after dispatch does not trigger automatic resubmission.
 
+A malformed worker response, including duplicate JSON fields or contradictory success and error fields, ends that request. A missing result does not show that Play never started. Check the report and any local profile before another run.
+
 A Play that fails its test keeps its worker. A failed step, a script error, a kick, a time limit or an incomplete picture says nothing about the process, and the next Play starts from a clean copy of the place with its own engine, saves and asset run. A worker ends early when the process itself is in doubt or too large, and the report of that Play names the reason in `worker_retired`:
 
 | `worker_retired` | Meaning |

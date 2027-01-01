@@ -350,31 +350,82 @@ class FileChanged(OSError):
 UNREAD = object()
 
 
-def atomic_write(path: Path, content: str, mode: int = 0o600, *, durable: bool = True, previous=UNREAD) -> None:
+def _exclusive_rename(folder, temporary, name):
+    """Publish a complete file on a volume without hard links. A check followed by replace could lose an edit."""
+    import ctypes
+    function, flag = (("renameatx_np", 4) if sys.platform == "darwin" else  # RENAME_EXCL
+                      ("renameat2", 1))  # RENAME_NOREPLACE
+    rename = getattr(ctypes.CDLL(None, use_errno=True), function, None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "Initial inventory needs hard links or exclusive rename", name)
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(folder, os.fsencode(temporary), folder, os.fsencode(name), flag):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), name)
+
+
+def atomic_write(path: Path, content: str, mode: int = 0o600, *, durable: bool = True, previous=UNREAD,
+                 new_parent=None) -> None:
     """durable=False skips fsync; use it only for copies the next refresh compares and rewrites
     (the Source mirror). `previous` is the content the caller decided on, None for no file;
     if the file differs by then, FileChanged is raised instead.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".workflow-", dir=path.parent)
+    if new_parent is not None:
+        # First inventory. Keep POSIX writes relative to the checked, open directory.
+        folder, info = new_parent
+        temporary = ".workflow-" + secrets.token_hex(12)
+        if folder is None:
+            if not os.path.samestat(info, path.parent.lstat()):
+                raise FileChanged(f"Folder changed while creating {path}")
+            temporary = path.with_name(temporary)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                             0o600, dir_fd=folder)
+    else:
+        folder = None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".workflow-", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
-            stream.write(content)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content.encode("utf-8"))
+            if folder is not None:
+                os.fchmod(descriptor, mode)
             if durable:
                 stream.flush()
                 os.fsync(stream.fileno())
+        if new_parent is not None:
+            try:
+                if os.name == "nt":
+                    if not os.path.samestat(info, path.parent.lstat()):
+                        raise FileChanged(f"Folder changed while creating {path}")
+                    os.rename(temporary, path)  # on Windows rename refuses an existing file
+                    temporary = None
+                    if not mode & stat.S_IWRITE:
+                        os.chmod(path, mode)
+                else:
+                    try:
+                        os.link(temporary, path.name, src_dir_fd=folder, dst_dir_fd=folder)
+                    except OSError as error:
+                        if error.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+                            raise
+                        _exclusive_rename(folder, temporary, path.name)
+                        temporary = None
+                return
+            except FileExistsError as error:
+                raise FileChanged(f"{path} changed while it was being refreshed") from error
         os.chmod(temporary, mode if os.name != "nt" else 0o600)
         if previous is not UNREAD and read_text(path) != previous:
             raise FileChanged(f"{path} changed while it was being refreshed")
         if os.name == "nt" and path.exists():
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
         os.replace(temporary, path)
+        temporary = None
         # Whoever waited for this file may have taken it away already.
         if os.name == "nt" and not mode & stat.S_IWRITE:
             os.chmod(path, mode)
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        if temporary is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=folder)
 
 
 def finish_write(write, refused=None):
@@ -1458,7 +1509,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 raise RuntimeError("Cached workflow response is invalid")
             response.pop("instance_request", None)
             if not self.instance_routes and endpoint == "/snapshot/start" and "capabilities" in response:
-                response["capabilities"] = [name for name in response["capabilities"] if name != "instances"]
+                from .bridge_live import INSTANCE_CAPABILITIES
+                response["capabilities"] = [name for name in response["capabilities"] if name not in INSTANCE_CAPABILITIES]
             inventory_id = response.pop("_inventory_id", None)
             if endpoint in ("/operation/chunk", "/heartbeat"):
                 # Order replay against pauses and inventory changes in other processes.
@@ -1701,16 +1753,21 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             AND state='conflict' AND detail=?""", (place, path, source_hash, UNSAVED_EDIT)).fetchone() is not None
 
     def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True, prevalidated=False,
-                     write=write_now, local=UNREAD, mirrored=UNREAD):
+                     write=write_now, local=UNREAD, mirrored=UNREAD, initial_session=UNREAD):
         """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
         contents it has already read. True when the script is new in the list of the place."""
         if not prevalidated:
             record = self._validated_record(record)
-        collision = connection.execute("SELECT path FROM scripts WHERE place=? AND path=? COLLATE NOCASE", (place, record["path"])).fetchone()
-        if collision and collision["path"] != record["path"]:
-            raise ValueError("Case-insensitive file collision; change blocked")
-        old = connection.execute("SELECT instance_path,hash,metadata,native_path,sync_status FROM scripts WHERE place=? AND path=?",
-                                 (place, record["path"])).fetchone()
+        if initial_session is UNREAD:
+            key = (place, record["path"])
+            collision = connection.execute("SELECT path FROM scripts WHERE place=? AND path=? COLLATE NOCASE", key).fetchone()
+            if collision and collision["path"] != record["path"]:
+                raise ValueError("Case-insensitive file collision; change blocked")
+            old = connection.execute("SELECT instance_path,hash,metadata,native_path,sync_status FROM scripts "
+                                     "WHERE place=? AND path=?", key).fetchone()
+        else:
+            # _first_snapshot already checked every incoming path and the empty tables in this transaction.
+            old = None
         source_hash = self.archive(connection, record["source"])
         work_file = self.work_file(place, record["path"])
         if observed:
@@ -1719,14 +1776,16 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         blocked = self.package_delivery_block(place, record["metadata"])
         if blocked:
             self._withdraw(connection, place, record["path"], blocked)
-        base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?",
-                                  (place, record["path"])).fetchone()
-        session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
-        identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?",
-                                      (place, record["path"])).fetchone()
+        if initial_session is UNREAD:
+            base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", key).fetchone()
+            session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+            identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?", key).fetchone()
+            held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", key).fetchone()
+        else:
+            base = identity = held = None
+            session = initial_session
         if local is UNREAD:
             local = read_local(work_file)
-        held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, record["path"])).fetchone()
         edited = bool(base) and not same_code(local, base["source"])
         replaced_identity = bool(identity and session and identity["session"] == session["session"]
                                  and identity["instance_id"] != record["metadata"].get("instance_id", "")
@@ -1783,6 +1842,64 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             ))
         return old is None
 
+    def _first_snapshot(self, connection, place, records, pool):
+        """An empty index and two absent trees. Record the same bases, identities and history, then create
+        the files in bounded groups without opening thousands of missing paths or interleaving SQLite calls."""
+        root = self.root / "studio" / place
+        if (not records or not connection.in_transaction or os.path.lexists(root / "Files")
+                or os.path.lexists(root / "Source") or is_link(root.parent) or is_link(root)):
+            return False
+        for table in ("scripts", "file_bases", "file_identities", "leases", "operations"):
+            if connection.execute(f"SELECT 1 FROM {table} WHERE place=? LIMIT 1", (place,)).fetchone():
+                return False
+        session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+        directories, writes = {self.root: self.root.stat()}, {}
+
+        def plan(path, source, mode, *, durable=True, previous=UNREAD):
+            parent = path.parent
+            if parent not in directories:
+                if not parent.is_relative_to(self.root):
+                    raise FileChanged(f"Unexpected path during initial inventory: {path}")
+                missing = []
+                while parent not in directories:
+                    missing.append(parent)
+                    parent = parent.parent
+                for directory in reversed(missing):
+                    if not os.path.samestat(directories[directory.parent], directory.parent.lstat()):
+                        raise FileChanged(f"Folder changed while creating {directory}")
+                    directory.mkdir(exist_ok=True)
+                    info = directory.lstat()
+                    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise FileChanged(f"Linked folder during initial inventory: {directory}")
+                    directories[directory] = info
+            writes.setdefault(path.parent, []).append((path, source, mode, durable, previous))
+
+        def create(group):
+            parent, entries = group
+            info = directories[parent]
+            folder = None if os.name == "nt" else os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if folder is not None and not os.path.samestat(info, os.fstat(folder)):
+                    raise FileChanged(f"Folder changed during initial inventory: {parent}")
+                for path, source, mode, durable, previous in entries:
+                    atomic_write(path, source, mode, durable=durable, previous=previous, new_parent=(folder, info))
+                if not os.path.samestat(info, parent.lstat()):
+                    raise FileChanged(f"Folder changed during initial inventory: {parent}")
+            finally:
+                if folder is not None:
+                    os.close(folder)
+
+        scripts = iter(records)
+        while batch := list(islice(scripts, 16 * SNAPSHOT_WRITERS)):
+            for record in batch:
+                self.apply_record(connection, place, record, snapshot=True, prevalidated=True, observed=False,
+                                  write=plan, local=None, mirrored=None, initial_session=session)
+            groups = ((parent, entries[i:i + 8]) for parent, entries in writes.items() for i in range(0, len(entries), 8))
+            for _ in pool.map(create, groups):
+                pass
+            writes.clear()
+        return True
+
     def apply_snapshot(self, connection, place, records, *, prevalidated=False):
         """Overlaps file reads and synced writes on a thread pool. Each record reads its own files before
         writing them, so no two paths may name the same file. All writes finish before the transaction commits."""
@@ -1790,6 +1907,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             records = self.validate_records(connection, place, records, snapshot=True)
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
+            if self._first_snapshot(connection, place, records, pool):
+                return
             writes = deque()
 
             def write(*arguments, refused=None, **options):
@@ -1798,13 +1917,19 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     finish_write(pending.result, on_refusal)
                 writes.append((pool.submit(atomic_write, *arguments, **options), refused))
 
-            reads = (read for record in records for read in (
-                (read_local, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"]))))
-            contents = read_ahead(pool, reads)
-            for record in records:
-                local, mirrored = next(contents), next(contents)
-                self.apply_record(connection, place, record, snapshot=True, prevalidated=True,
-                                  write=write, local=local, mirrored=mirrored)
+            def read(pair):
+                return read_local(pair[0]), read_mirror(pair[1])
+
+            observed = not connection.in_transaction or connection.execute(
+                "SELECT 1 FROM operations WHERE place=? LIMIT 1", (place,)).fetchone() is not None
+            scripts = iter(records)
+            while batch := list(islice(scripts, 32)):
+                pairs = ((self.work_file(place, r["path"]), self.source_file(place, r["path"])) for r in batch)
+                contents = list(pool.map(read, pairs))
+                for record, (local, mirrored) in zip(batch, contents):
+                    self.apply_record(connection, place, record, snapshot=True, prevalidated=True, observed=observed,
+                                      write=write, local=local, mirrored=mirrored)
+                del contents
             for pending, refused in writes:
                 finish_write(pending.result, refused)
 
@@ -4269,17 +4394,20 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 change["line_endings_only"] = True
             changes.append(change)
 
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place alias; use a name from studio-workflow.json")
+        # A committed scan can clear its notices after our SQLite snapshot starts.
+        seen = self.local_files.look([place])[place]
+        unheard = set(self.inherited) - self.heard if prove else set()
+        doubtful = unheard.union(self.local_files.read_again())
         with self.connect() as connection:
             connection.execute("BEGIN")  # one revision for the whole list
             session, readiness = self._readiness(connection, place)
             inventory = self._inventory(connection, place, session, readiness)
             current = inventory["state"] in ("current", "updating")
             comparison = self._comparison(connection, place)
-            seen = self.local_files.look([place])[place]
-            trusted = not prove or os.name != "nt" or self.local_files.watching
+            trusted = (os.name != "nt" or self.local_files.watching) if prove else not self.local_files.lost_watch
             known = self.known_files(connection, place, version=self._file_version(connection, place)) if trusted else {}
-            unheard = set(self.inherited) - self.heard if prove else set()
-            doubtful = unheard.union(self.local_files.read_again())
             for path, same in comparison.based.items():
                 file = known.get(path)
                 if same and self._recorded(file, seen.get(path), same) and (place, path) not in doubtful:
@@ -4405,7 +4533,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         recorded for it, and only the others are opened. Windows tells no change that keeps both, so without the watch
         of the folder every file is opened there."""
         began = time.monotonic()
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place alias; use a name from studio-workflow.json")
         seen = self.local_files.look([place])[place]
+        doubtful = {path for name, path in self.local_files.read_again() if name == place}
         with self.connect() as connection:
             connection.execute("BEGIN")
             status = self._status(connection, place, compact=True)[place]
@@ -4419,7 +4550,6 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 unread = list(hashes)
             else:
                 shelf = self._shelf(connection, place, seen, version, hashes)
-                doubtful = {path for name, path in self.local_files.read_again() if name == place}
                 doubtful.update(path for path, (state, _) in sync.items() if state != "synced")
                 unread = sorted(shelf.stale | (doubtful & hashes.keys()))
             differences, based = {}, set()

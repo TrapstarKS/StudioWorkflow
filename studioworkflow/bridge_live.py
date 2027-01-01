@@ -14,7 +14,8 @@ import threading
 import time
 
 
-CAPABILITIES = ("manifest", "operation_batch", "poll", "instances")
+INSTANCE_CAPABILITIES = ("instances", "instance_clone")
+CAPABILITIES = ("manifest", "operation_batch", "poll", *INSTANCE_CAPABILITIES)
 ROUTES = ["poll", "wait", "wake", "instances"]
 POLL_SECONDS = 6  # the plugin gives its request 8
 WAIT_SECONDS = 25
@@ -66,7 +67,8 @@ class LiveSync:
         if (payload.get("protocol_version") != 3 or str(payload.get("session")).startswith("tc")
                 or not isinstance(asked, list)):
             return []
-        return [name for name in CAPABILITIES if name in asked and (name != "instances" or self.instance_routes)]
+        instances = self.instance_routes and "instances" in asked
+        return [name for name in CAPABILITIES if name in asked and (instances or name not in INSTANCE_CAPABILITIES)]
 
     @staticmethod
     def session_capabilities(session):
@@ -692,7 +694,7 @@ class FolderWatch:
                 last = name.rpartition("\\")[2]
                 script = last.lower().endswith(".luau")
                 # A folder is reported as modified whenever something in it is, and that says nothing new.
-                if last.startswith(".workflow-") or action == self.MODIFIED and not script:
+                if not script and (last.startswith(".workflow-") or action == self.MODIFIED):
                     continue
                 place, _, rest = name.partition("\\")
                 folder = self.places.get(place.lower())

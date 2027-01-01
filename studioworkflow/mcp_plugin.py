@@ -20,14 +20,14 @@ class Unknown(Exception):
     """The plugin may have received it."""
 
 
-def current(host, game, place, view):
+def current(host, game, place, view, payload):
     try:
         if host.read_config(game.root) != game.config:
             return "workspace_changed"
     except (ValueError, OSError):
         return "workspace_changed"
     latest = edit_owner.read(game, place)
-    if latest != view or not latest.instances:
+    if latest != view or not latest.instances or payload["op"] == "clone" and not latest.instance_clone:
         return "edit_owner_changed"
 
 
@@ -37,6 +37,8 @@ def exchange(host, game, place, view, payload, *, request_id=None):
     seconds = EDIT_SECONDS if writing else READ_SECONDS
     if not view.ready or view.source != edit_owner.PLUGIN or not view.instances or len(view.identity) != 5:
         raise Unavailable("No complete Edit inventory with plugin instance access")
+    if payload["op"] == "clone" and not view.instance_clone:
+        raise Unavailable("This Edit plugin did not negotiate instance_clone")
     session, epoch, _, _, inventory = view.identity
     key = {"place": place, "session": session, "epoch": epoch, "inventory_id": inventory,
            "id": request_id or secrets.token_hex(16)}
@@ -50,7 +52,7 @@ def exchange(host, game, place, view, payload, *, request_id=None):
     if writing:
         host.refuse_while_closing(game, place)
         host.refuse_unsettled_save(game, place)
-    if code := current(host, game, place, view) or ("cancelled" if host.CALLS.gave_up() else None):
+    if code := current(host, game, place, view, payload) or ("cancelled" if host.CALLS.gave_up() else None):
         raise edit_owner.refusal(None, host.ToolError, code=code, note="Nothing was sent.")
 
     try:
@@ -77,11 +79,13 @@ def submit(host, game, view, key, body):
             if not isinstance(answer, dict) or answer.get("ok") is not True or answer.get("id") != key["id"]:
                 raise Unknown("The bridge did not identify this request")
             state = answer.get("state")
+            if state == "completed" and "error" in answer or state != "completed" and "reply" in answer:
+                raise Unknown("The bridge returned a contradictory receipt")
             if state == "completed":
                 reply = answer.get("reply")
                 if not writing and isinstance(reply, dict) and reply.get("ok") is False:
                     return reply
-                if current(host, game, key["place"], view):
+                if current(host, game, key["place"], view, body["payload"]):
                     raise Unknown("The Edit session changed during the request")
                 return reply
             if state == "refused" and not delivered:

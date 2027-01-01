@@ -81,6 +81,24 @@ for its text while `RunContext` remains in `unverified_properties` and the call 
 `SaveKind::Save`. A missing acknowledgement within the 35-second window leaves the outcome uncertain.
 Follow [save recovery](studio.md#save-through-team-create) before another write.
 
+### Cloning in Edit
+
+After explicit confirmation, the [host](../studioworkflow/observer_clone.py) submits one mutating `run` to
+the observer's Edit document for [`clone_instance`](mcp.md#clone-an-instance). The host supplies the static
+Luau program. Callers supply only the selected path, optional parent and name as data. The observer needs
+no new Rust operation. The same writable session, heartbeat, outbound pause and lifecycle checks apply as
+for other live edits.
+
+The observer accepts one archivable subtree without scripts. It refuses a service as the source and a parent
+inside the source tree. For a script-bearing subtree, a separately selected Studio route needs editor text and
+script identity checks. Never change routes to repeat an uncertain request.
+
+Check `delivery`, `local_ok`, `changed_instances` and any warnings. The host checks a per-call token and both
+path segment lists. Read `cloned_from` and `path` again in the same editor because duplicate siblings can
+change the ordinals. Verify the name, class, direct children and descendant count.
+The copy uses the Edit run's shared undo history. Check the current step and coordinate with other users.
+A local copy, an undo label and an empty outgoing queue cannot establish replication or a saved version.
+
 ## Independent Play
 
 [play_main](../tc/src/lib.rs) loads a place and starts a fresh engine per simulation. [Scripted Play](../tc/src/play.rs)
@@ -95,10 +113,17 @@ Use `validate_only` in the Python host to inspect an ordinary request without ex
 [play_pool.py](../studioworkflow/play_pool.py) reserves workers independently. [play_serve.rs](../tc/src/play_serve.rs)
 exchanges one JSON value per line. Guest workers announce `{"serve":1}`. Studio asset workers announce
 `{"serve":2,"asset_auth":"studio"}`, then send `{"seq":1,"prepared":true}` before the host sends `{"start":1}`.
-Only an unused start callback can return `{"seq":1,"retire":true,"retry_fresh":true}` to request a fresh process.
-A final frame has the same sequence number, boolean `retire` and a `result` object. Mixing a preparation or retry
-signal into the result invalidates the frame. Losing a guest reply or a Studio reply after start ends that worker
-without repeating the job.
+Only the exact reply `{"seq":1,"retire":true,"retry_fresh":true}` from an unused start callback can request a
+fresh process. A malformed preparation reply fails the job without starting a second process. A timeout or a
+closed pipe before start can still allow a fresh process after the old worker exits and the host verifies the
+retry conditions. Losing a guest reply or a Studio reply after start ends that worker without repeating the job.
+
+For ordinary Play, [dedicated processes](../studioworkflow/playtest.py) and pooled workers reject duplicate
+JSON keys at any depth, non-finite numbers and a report that combines `ok: true` with `error`. A worker's
+final frame must carry the matching integer sequence number, a boolean `retire` and a valid `result` object.
+Control fields such as `prepared`, `retry_fresh`, `serve` or `start` invalidate a final frame. The
+[worker tests](../tests/test_play_worker_reply.py) cover ambiguous JSON, contradictory reports and concurrent
+jobs. [Isolated replication](../studioworkflow/replication.py) uses its own decoder.
 
 Measure `time.phases_ms` separately from host queue and export time. `place_cache_hit` means a parsed place matched.
 `reused` means a previous clean check supplied the answer. Use `force` to bypass verdict reuse and
@@ -110,11 +135,17 @@ Run focused host contracts without private dependencies.
 
 ```sh
 python tests/run.py test_shared_observer test_write_guards.SessionTests test_observer_reply test_new_scripts
+python tests/run.py test_observer_clone test_clone_integration
 python tests/run.py test_play_worker_reply test_sw160_play_pool.PoolContracts test_cpu30_cpupool.Exchanges
 ```
 
-These exercise simulated peers, including lost replies, concurrent jobs and session changes. With private access,
-run `python tests/edit_cycle.py tc --rust-tests` for both binaries. Use `observer` or `play` to narrow the cycle.
+These exercise simulated peers, including lost replies, concurrent jobs and session changes. The
+[observer clone fixture](../tests/test_observer_clone.py) exercised the static Luau program under Lune 0.10.5.
+With a compatible `play_test` binary, [the native fixture](../tests/test_clone_native.py) runs the same Luau on
+a disposable local model with HTTP off and in-memory data stores. Cloning, undo and replication still need
+verification with a connected Team Create observer.
+
+With private access, run `python tests/edit_cycle.py tc --rust-tests` for both binaries. Use `observer` or `play` to narrow the cycle.
 Follow the [local build instructions](../CONTRIBUTING.md#local-edit-cycle) for an external engine checkout and
 [release checks](../CONTRIBUTING.md#tests) for a committed revision. Record architecture, revision, profile and
 skips. Host tests cannot verify live replication, GPU output or engine compatibility.

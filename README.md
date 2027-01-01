@@ -142,6 +142,14 @@ studioworkflow call instances '{"action":"get","place":"lobby","path":"Workspace
 studioworkflow call instances '{"action":"set","place":"lobby","path":"Workspace.Door","if_properties":{"Anchored":false},"properties":{"Anchored":true}}'
 ```
 
+To copy an archivable subtree in Edit, get approval for that source and destination. Check `routes.operations.clone`. This example uses the short name for `clone_instance`. Omit `parent` to keep the same parent. Use a distinct name so existing sibling paths stay meaningful.
+
+```sh
+studioworkflow call instances '{"action":"clone","place":"lobby","path":"Workspace.Door","parent":"Workspace.Map","name":"SideDoor","confirm":true}'
+```
+
+Read back the returned `path`. A missing reply can mean the copy already exists. Never repeat an uncertain clone. Check [instance history](docs/backends.md#recover-a-lost-reply) for plugin requests. The observer cannot clone a subtree containing scripts. In Studio, scripts need verifiable identity and editor contents.
+
 If the owner opens or closes this place, [follow the verified session](docs/studio.md#work-alongside-the-owner). [Automatic recovery](docs/studio.md#after-a-manual-close) requires a verified handoff and proof that the identified Studio process exited. A possible conflict with any place in the same universe stops the observer even on the first rejoin. During Play or uncertainty, preserve queues and holds, label cached reads and work outside the mirror. After a handoff or Play, require matching identity, place, session, epoch and a new complete Edit inventory. Never take over, force a disconnect or rejoin on heartbeat loss.
 
 On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` can identify a matching Studio MCP window even without the plugin. If the observer reports `waiting`, let it [check again](docs/studio.md#after-a-manual-close) by itself. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
@@ -190,8 +198,8 @@ The Claude Code plugin adds an MCP server. [Independent calls run together](docs
 | Offline, built from `tools/` | `check_syntax`, `rbxl_query` |
 | Roblox Studio's own MCP | `studio_tools`, `studio_call` |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
-| [Short list](docs/mcp.md#the-short-list), optional with `--tools short` | 13 tools with actions in place of the 45 names in this table: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin`, `help` |
-| Instances, with the place in the observer, in Studio or closed | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau`. [Every read says who answered and how old it is](docs/mcp.md#instances-in-any-state) |
+| [Short list](docs/mcp.md#the-short-list), optional with `--tools short` | 13 tools with actions in place of the 46 names in this table: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin`, `help` |
+| Instances, with the place in the observer, in Studio or closed | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `clone_instance`, `delete_instance`, `live_luau`. [Every read says who answered and how old it is](docs/mcp.md#instances-in-any-state) |
 | Team Create and headless Play | `connect`, `disconnect`, `undo`, `play_test`, `seed_assets` |
 
 Authorize the exact target and action before changing live state. Use literal `confirm: true` only when required and authorized. See [agent tools](docs/mcp.md).

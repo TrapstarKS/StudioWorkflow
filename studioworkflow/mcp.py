@@ -136,7 +136,10 @@ class Game:
 
     def cli(self, *arguments):
         if arguments and arguments[0] in ("studio-open", "studio-close"):
-            self.close()
+            with studio_turn(self):
+                if CALLS.gave_up():
+                    raise ToolError("Studio request cancelled")
+                self.close()
         return run_cli(self.root, *arguments)
 
     def key(self):
@@ -190,7 +193,7 @@ class Game:
                 raise ToolError("Cannot verify a linked observer status file.")
             status = read_observer_record(path)
         except FileNotFoundError:
-            return {"state": "not-started"}
+            return observer_launch(self, place) or {"state": "not-started"}
         except (OSError, ValueError, RecursionError) as error:
             if edit_owner.bridge.observer_record_damaged(path):
                 raise edit_owner.refusal(kind=ToolError, code="observer_record_damaged") from error
@@ -209,6 +212,8 @@ class Game:
                     raise ToolError("Cannot verify the observer process. No edit sent. Check status.")
             elif not process_matches(status):
                 status["state"] = "exited"
+        if status["state"] not in LIVE_STATES:
+            return observer_launch(self, place) or status
         return status
 
     pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
@@ -263,10 +268,13 @@ class Game:
                 raise edit_owner.refusal(latest, ToolError, code="outbound_paused", note=mcp_route.NOT_SENT)
         started = time.monotonic()
         try:
+            opener = loopback_opener()
+            if writing and CALLS.gave_up():
+                raise edit_owner.refusal(None, ToolError, code="cancelled", note=mcp_route.NOT_SENT)
             # The observer answers within 41 s. These reads have other sources, so they do not wait that long.
-            with loopback_opener().open(request, timeout=15 if operation in ("tree", "get", "find") else 45) as response:
+            with opener.open(request, timeout=15 if operation in ("tree", "get", "find") else 45) as response:
                 raw = response.read()
-                result = observer_json(raw) if writing else json.loads(raw)
+                result = observer_json(raw)
                 if writing and edit_owner.read(self, place, observer=status) != owner:
                     LIVE_EDITS[(str(self.root), place)] = time.time()
                     error = ToolError("Observer changed during the edit. Delivery unknown. Do not repeat the write.")
@@ -280,6 +288,9 @@ class Game:
                 message = detail.get("error") if isinstance(detail, dict) else None
                 if not isinstance(message, str) or not message.strip():
                     raise ValueError("missing observer error")
+                if (writing and (detail.keys() - {"error", "elapsed_ms"} or type(detail.get("elapsed_ms", 0)) is not int
+                                 or detail.get("elapsed_ms", 0) < 0)):
+                    raise ValueError("unrecognized observer refusal")
                 if type(detail.get("elapsed_ms")) is int:
                     message += f" Observer elapsed: {detail['elapsed_ms']} ms."
             except (ValueError, RecursionError, OSError, http.client.HTTPException) as fault:
@@ -305,10 +316,21 @@ class Game:
 
     def studio(self, *, timeout=120):
         from .studio import StudioMCP, studio_mcp_command
+
+        def cancel_with(proxy):
+            guard = getattr(self, "_studio_guard", None)
+
+            def close():
+                with guard:
+                    if self._studio_guard is guard:
+                        proxy.close()
+
+            CALLS.on_give_up(close if guard else proxy.close)
+
         if CALLS.gave_up():
             raise ToolError("StudioMCP request cancelled")
         if self._studio is not None and studio_healthy(self._studio):
-            CALLS.on_give_up(self._studio.close)
+            cancel_with(self._studio)
             return self._studio
         self.close()
         recovery = ("Check the Roblox Studio installation and launch permissions on Windows (Roblox/mcp.bat) "
@@ -320,7 +342,7 @@ class Game:
             if not command:
                 raise ToolError(studio_absent() or f"Cannot find StudioMCP. {recovery}")
             proxy = StudioMCP(command, timeout=timeout)
-            CALLS.on_give_up(proxy.close)
+            cancel_with(proxy)
             self._studio = proxy.__enter__()
             proxy.timeout = 120
         except OSError as error:
@@ -336,8 +358,12 @@ class Game:
         if tools is None or refresh:
             self._studio_tools = None
             listing = proxy.request("tools/list", {})
-            tools = listing["tools"]
             require_studio(proxy, self)
+            tools = listing.get("tools") if isinstance(listing, dict) else None
+            if not isinstance(tools, list) or any(
+                    not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"].strip()
+                    for tool in tools):
+                raise ToolError("Invalid StudioMCP tool list. Refresh studio_tools before continuing.")
             if listing.get("nextCursor"):
                 raise ToolError("Incomplete StudioMCP tool list. Check the editor before continuing.")
             if len({tool["name"] for tool in tools}) != len(tools):
@@ -658,6 +684,13 @@ def call_tool(target, name, arguments):
         arguments = {field: value for field, value in arguments.items() if field != "confirm"}  # asks for nothing less
     if strict and (unknown := sorted(arguments.keys() - known.keys())):
         raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
+    if "backend" in known or name == "undo":
+        if "place" in arguments:
+            place = arguments["place"]
+            if not isinstance(place, str) or not place.strip() or place.endswith("/"):
+                raise ToolError(f"Choose a place alias or project/alias for {name}. Nothing was sent.")
+        if "expect" in arguments and arguments["expect"] is None:
+            raise ToolError("expect needs an editor or edit_session. Nothing was sent.")
     for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
             flag(arguments, field)
@@ -738,7 +771,8 @@ def guard_place(game, name, arguments):
 
 def edits_place(name, arguments):
     """Whether a call can change the place or what the bridge sends to it."""
-    if name in ("apply", "hold", "change", "checkpoint", "set_properties", "create_instance", "delete_instance"):
+    if name in ("apply", "hold", "change", "checkpoint", "set_properties", "create_instance", "clone_instance",
+                "delete_instance"):
         return True
     action = arguments.get("action")
     return (name == "undo" and action != "history" or name == "live_luau" and arguments.get("read_only") is not True
@@ -975,6 +1009,11 @@ PROCESS_START_TOLERANCE_SECONDS = 5
 
 
 def read_observer_record(path):
+    if path.exists():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1_048_576
+                or edit_owner.bridge.is_link(path)):
+            raise ValueError("Cannot verify a linked or invalid observer record.")
     return observer_json(path.read_text(encoding="utf-8"))
 
 
@@ -985,10 +1024,13 @@ def observer_json(raw):
             raise ValueError("Duplicate observer metadata")
         return record
 
-    def invalid_number(_):
-        raise ValueError("Invalid observer metadata number")
+    def finite(token):
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError("Invalid observer metadata number")
+        return number
 
-    return json.loads(raw, object_pairs_hook=unique_fields, parse_constant=invalid_number)
+    return json.loads(raw, object_pairs_hook=unique_fields, parse_constant=finite, parse_float=finite)
 
 
 def valid_process_record(record):
@@ -1039,6 +1081,11 @@ def lease_directory(game, place):
 
 def hold_lease(game, place):
     """Returns how many live servers hold a lease now, this one included."""
+    with edit_owner.PROBE:
+        return _hold_lease(game, place)
+
+
+def _hold_lease(game, place):
     from .bridge import atomic_write
     directory = lease_directory(game, place)
     holders = live_leases(game, place)
@@ -1102,9 +1149,14 @@ def live_leases(game, place, *, exclude_self=False, release_self=False):
     return holders
 
 
-def clear_leases(game, place):
+def _lease_stamps(game, place):
+    return {path: observer_stamp(path) for path in lease_files(game, place)}
+
+
+def _release_unchanged(game, place, expected):
     for path in lease_files(game, place):
-        path.unlink(missing_ok=True)
+        if expected.get(path) and observer_stamp(path) == expected[path]:
+            path.unlink(missing_ok=True)
 
 
 # --- observer binary freshness ---
@@ -1571,6 +1623,44 @@ def observer_stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def record_observer_launch(game, place, pid):
+    """The detached child can outlive the caller before it has written its first status."""
+    if type(pid) is not int:
+        return
+    started = time.time()
+    identity = process_identity(pid)
+    if identity is None:
+        return
+    exe, created = identity
+    record = {"pid": pid, "started": started, "exe": exe, "process_started": created}
+    path = game.state / f"tc-{place}.launch.json"
+    edit_owner.bridge.atomic_write(path, json.dumps(record), previous=None)
+
+
+def observer_launch(game, place):
+    """A launch reserves the place. It cannot identify a writable session or authorize a stop."""
+    path = game.state / f"tc-{place}.launch.json"
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096
+                or edit_owner.bridge.is_link(path)):
+            raise ValueError
+        record = read_observer_record(path)
+        if not valid_process_record(record) or not record.get("started"):
+            raise ValueError
+        active = process_matches(record)
+        if observer_stamp(path) != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+            raise ValueError
+        if active:
+            return {"state": "starting", "pid": record["pid"], "launch_pending": True}
+        if studio_lifecycle.owned(game, place):
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as error:
+        raise edit_owner.refusal(kind=ToolError, code="observer_record_invalid") from error
+
+
 def ensure_observer_start(game, place, current):
     others = live_leases(game, place, exclude_self=True)
     if others and current.get("state") == "not-started":
@@ -1594,6 +1684,8 @@ def studio_operation(game, place, action):
     with contextlib.ExitStack() as stack:
         with edit_owner.PROBE:
             operation = stack.enter_context(studio_lifecycle.operation(game, place, action))
+        if action == "save" and (bind := getattr(game, "_finish_save", None)):
+            bind(operation)
         yield operation
 
 
@@ -1621,12 +1713,23 @@ def tool_connect(game, a):
         result = connect_state(game, place, running["op_id"], timeout)
         if result.get("state") != "joining" and result.get("connection") != edit_owner.OBSERVER:
             return result
-        users = hold_lease(game, place)
-        # The other call held the lifecycle lock. A disconnect may have taken it before this lease appeared.
+
+        def verify():
+            if CALLS.gave_up() or studio_lifecycle.status(game, place).get("op_id") != running["op_id"]:
+                raise edit_owner.refusal(kind=ToolError, code="cancelled" if CALLS.gave_up() else "edit_owner_changed")
+
+        # A disconnect can take the lock between our checks. Undo only a lease created by this call.
         with edit_owner.PROBE:
-            latest = studio_lifecycle.status(game, place)
-        if latest.get("op_id") != running["op_id"] or CALLS.gave_up():
-            raise edit_owner.refusal(kind=ToolError, code="cancelled" if CALLS.gave_up() else "edit_owner_changed")
+            verify()
+            own = lease_directory(game, place) / f"{os.getpid()}.json"
+            had_lease = observer_stamp(own) is not None
+            users = hold_lease(game, place)
+            claimed = {} if had_lease else {own: observer_stamp(own)}
+            try:
+                verify()
+            except ToolError:
+                _release_unchanged(game, place, claimed)
+                raise
         return {**result, "users": users}
     except ToolError as error:
         if (getattr(error, "details", None) or {}).get("code") in edit_owner.REASONS:
@@ -1717,16 +1820,20 @@ def plugin_connection(game, place, started_bridge, lifecycle):
             "note": "Studio already owns Edit. Use script sync or change. Check the available instance routes."}
 
 
-def studio_access(game, place):
+def studio_access(game, place, *, opening=False):
     """Identify the existing window with read-only calls. No window is a normal result, an unclear answer is not."""
     from .studio import studio_mcp_command
 
     if not isinstance(game, Game):
         return None
     try:
-        if ((game._studio is None or not studio_healthy(game._studio))
-                and (not mcp_route.studio_running() or not studio_mcp_command())):
-            return None
+        if game._studio is None or not studio_healthy(game._studio):
+            if not mcp_route.studio_running():
+                return None
+            if not studio_mcp_command():
+                if opening:
+                    raise StudioBusy(STUDIO_BUSY)
+                return None
         with studio_turn(game), contextlib.ExitStack() as stack:
             deadline = time.monotonic() + 5
             proxy = game.studio(timeout=5)
@@ -1747,6 +1854,11 @@ def studio_access(game, place):
                 if any(row.get("responsive", True) is not True or
                        "placeId" not in row and not studio_session.start_page(row) for row in sessions.values()):
                     raise StudioBusy(STUDIO_BUSY)
+                if opening:
+                    current = studio_sessions(game, proxy)
+                    if (not current and mcp_route.studio_running() or current.keys() != sessions.keys()
+                            or any(session_key(current[key]) != session_key(row) for key, row in sessions.items())):
+                        raise StudioBusy(STUDIO_BUSY)
                 return None
             if len(matches) != 1 or matches[0].get("responsive", True) is not True:
                 raise StudioBusy(STUDIO_BUSY)
@@ -1802,7 +1914,7 @@ def studio_connection(game, place, owner, observer, record):
 
 
 def existing_studio(game, place, owner):
-    if not owner.vacant or not (session := studio_access(game, place)):
+    if not owner.vacant or not (session := studio_access(game, place, opening=True)):
         return None
     if read_config(game.root) != game.config:
         raise edit_owner.refusal(kind=ToolError, code="workspace_changed")
@@ -1864,7 +1976,7 @@ def connect_locked(game, a, operation):
         return plugin_connection(game, place, started_bridge, lifecycle)
     ensure_observer_start(game, place, current)
     if current.get("state") in LIVE_STATES:
-        started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
+        started_bridge = False if current.get("launch_pending") or game.bridge_alive() is True else game.ensure_bridge()
         if started_bridge:
             refreshed = game.observer_status(place)
             if (refreshed.get("state") not in LIVE_STATES
@@ -1943,8 +2055,9 @@ def connect_locked(game, a, operation):
         joined = edit_owner.read(game, place, observer=status, for_connect=True)
         if _plugin_present(joined):
             return plugin_connection(game, place, started_bridge, lifecycle)
-        if status.get("state") == "live" and (joined.ready and joined.source == edit_owner.OBSERVER
-                                               or joined.state == "idle" and "session" not in status and status.get("scripts")):
+        legacy = (joined.source == "none" and joined.why == "observer_exit_unrecorded" and "session" not in status
+                  and type(status.get("scripts")) is int and status["scripts"] > 0)
+        if status.get("state") == "live" and (joined.ready and joined.source == edit_owner.OBSERVER or legacy):
             return {**joined.public(port=observer_port(status, game.config.get("port"))),
                     "connected": True, "bridge_started": started_bridge, "observer": summarize_observer(status),
                     "routes": connection_routes(game, joined, status, lifecycle),
@@ -1974,6 +2087,8 @@ def connect_locked(game, a, operation):
         if CALLS.gave_up() or edit_owner.waiting(status) and status.get("pid") == process.pid:
             break
         pause(delays, deadline)
+    if isinstance(game, Game) and (status.get("state") not in LIVE_STATES or status.get("pid") != process.pid):
+        record_observer_launch(game, place, process.pid)
     hold_lease(game, place)  # still joining, but this session uses it
     waited = round(time.monotonic() - started, 1)
     if edit_owner.waiting(status) and (seen := edit_owner.join_check(status)):
@@ -1999,8 +2114,11 @@ def tool_disconnect(game, a):
 
 
 def disconnect_locked(game, place, force, operation):
-    stamp = observer_stamp(game.state / f"tc-{place}.json")
+    path = game.state / f"tc-{place}.json"
+    stamp = observer_stamp(path)
     status = game.observer_status(place)
+    if status.get("launch_pending"):
+        raise edit_owner.refusal(kind=ToolError, code="observer_joining")
     missing = status.get("state") == "not-started"
     others = live_leases(game, place, exclude_self=True) if missing or not force else []
     if status.get("state") not in LIVE_STATES:
@@ -2009,27 +2127,45 @@ def disconnect_locked(game, place, force, operation):
         remaining = live_leases(game, place, release_self=True)
         return {"stopped": False, "note": "The Team Create observer is not running",
                 **({"shared": True, "users": len(remaining)} if remaining else {})}
-    if others:
+
+    def shared():
         remaining = live_leases(game, place, release_self=True)
         return {"stopped": False, "shared": True, "users": len(remaining),
                 "reason": f"{len(remaining)} other session(s) still use this observer, so it keeps running for them. "
                           "Your use is released; pass force: true only if the user asked to stop it for everyone."}
+
+    if others:
+        return shared()
     if operation.data.get("unconfirmed_receipt"):
         raise edit_owner.refusal(kind=ToolError, code="receipt_unconfirmed")
-    if "session" in status or status.get("lifetime_lock"):
+
+    def verify_observer():
         latest = game.observer_status(place, write_target=status)
+        fields = ("pid", "started", "session", "epoch", "mode", "lifetime_lock")
         if latest.get("state") not in LIVE_STATES or any(
-                latest.get(k) != status.get(k) for k in ("pid", "started", "session", "epoch", "mode")):
+                type(latest.get(k)) is not type(status.get(k)) or latest.get(k) != status.get(k) for k in fields):
             raise edit_owner.refusal(kind=ToolError, code="observer_changed")
+
+    modern = "session" in status or status.get("lifetime_lock")
+    if modern:
+        verify_observer()
         with edit_owner.PROBE:
             held = observer_save._held(game.state / f"tc-{place}.observer.lock")
         if not held or status.get("lifetime_lock") is not True:
             raise edit_owner.refusal(kind=ToolError, code="observer_lock_missing")
         if isinstance(game, Game) and read_config(game.root) != game.config:
             raise edit_owner.refusal(kind=ToolError, code="workspace_changed")
-    elif observer_stamp(game.state / f"tc-{place}.json") != stamp:
-        raise edit_owner.refusal(kind=ToolError, code="observer_changed")
+    if not force and live_leases(game, place, exclude_self=True):
+        return shared()
+    leases = _lease_stamps(game, place)
+    own = lease_directory(game, place) / f"{os.getpid()}.json"
+    if not force and leases.keys() - {own}:
+        return shared()
     operation.verify_record()
+    if observer_stamp(path) != stamp:
+        if not modern:
+            raise edit_owner.refusal(kind=ToolError, code="observer_changed")
+        verify_observer()
     if CALLS.gave_up():
         raise edit_owner.refusal(kind=ToolError, code="cancelled")
     stop = game.state / f"tc-{place}.stop"
@@ -2046,10 +2182,14 @@ def disconnect_locked(game, place, force, operation):
         pause(delays, deadline)
     result = {"stopped": not process_matches(status), "waited_seconds": round(time.monotonic() - started, 1)}
     if result["stopped"]:
-        if force:
-            clear_leases(game, place)
-        else:
-            live_leases(game, place, release_self=True)
+        if observer_stamp(path) != stamp:
+            latest = game.observer_status(place)
+            if latest.get("state") in LIVE_STATES or any(
+                    key in latest and latest[key] != status.get(key) for key in ("pid", "started", "session", "epoch")):
+                return {**result, "note": "The original observer stopped. Its replacement keeps its leases."}
+        if not force:
+            leases = {own: leases.get(own)}
+        _release_unchanged(game, place, leases)
     else:
         result["error"] = "The stop request has no confirmation after 30 s. Check status before calling disconnect again."
     return result
@@ -2092,11 +2232,19 @@ def tool_studio(game, a):
         raise ToolError("background requires open or close")
     if action in ("open", "save", "resolve_save", "close"):
         refuse_during_edits(game, place)  # before anything closes the connection that the edits use
-    if flag(a, "background"):
-        if CALLS.gave_up():
-            raise ToolError("Studio request cancelled")
+    background = flag(a, "background")
+    call = CALLS.current()
+    handover = call is not None and isinstance(game, Game) and hands_over(game, place, action)
+    if background or handover:
+        # Other places can still have an instance edit in flight on the shared proxy.
+        with studio_turn(game):
+            if CALLS.gave_up():
+                raise ToolError("Studio request cancelled")
+            game.close()
+            if handover and not background:
+                own = copy.copy(game)
+    if background:
         config = game.config
-        game.close()
 
         def task():
             with contextlib.closing(Game(game.root)) as fresh:
@@ -2104,13 +2252,7 @@ def tool_studio(game, a):
                     raise ToolError("Workspace changed before Studio operation. Check status.")
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
-    call = CALLS.current()
-    if call is not None and isinstance(game, Game) and hands_over(game, place, action):
-        if CALLS.gave_up():
-            raise ToolError("Studio request cancelled")
-        game.close()
-        own = copy.copy(game)  # after a hand-over other calls go on with `game`
-
+    if handover:
         def answered():
             with CALLS.lent(call), contextlib.closing(own), studio_operation(own, place, action):
                 return studio_locked(own, a)
@@ -3432,11 +3574,11 @@ def path_fields(fields):
     return fields
 
 
-def read_instances(game, a, operation, **fields):
+def read_instances(game, a, operation, *, pin=None, **fields):
     place = game.place(a.get("place"))
     route = {"backend": a.get("backend", "auto"), **read_target(a)}
     with explained_paths(game, place, **route):
-        return mcp_route.read(sys.modules[__name__], game, place, operation, path_fields(fields), **route)
+        return mcp_route.read(sys.modules[__name__], game, place, operation, path_fields(fields), pin=pin, **route)
 
 
 def read_target(a):
@@ -3498,13 +3640,14 @@ def tool_find_instances(game, a):
     names = a.get("properties")
     if names is not None and not (isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)):
         raise ToolError('properties must be a list of property names, such as ["Size"]')
-    found = read_instances(game, a, "find", name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
+    pin = {} if names is not None else None
+    found = read_instances(game, a, "find", pin=pin, name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
                            limit=a.get("limit"), **{"class": a.get("class")})
     if names is None:
         return found
     from . import mcp_batch
     return mcp_batch.with_properties(sys.modules[__name__], game, game.place(a.get("place")), found, names,
-                                     backend=a.get("backend", "auto"), **read_target(a))
+                                     backend=a.get("backend", "auto"), pin=pin, **read_target(a))
 
 
 DELIVERY_FIELDS = ("ok", "delivery", "local_ok", "server_confirmed", "save_confirmed", "warnings", "not_replicated",
@@ -3542,15 +3685,17 @@ def unreadable_observer_reply(writing):
 
 def observer_edit_reply(result):
     """Legacy observers answered with just the edited target or a boolean verdict."""
-    if not isinstance(result, dict) or any(type(result.get(k, False)) is not bool
-                                          for k in ("ok", "local_ok", "server_confirmed", "save_confirmed")):
+    if (not isinstance(result, dict)
+            or any(type(result.get(k, False)) is not bool for k in ("ok", "local_ok"))
+            or any(result.get(k, False) is not False for k in ("server_confirmed", "save_confirmed", "retry_safe"))
+            or result.get("ok") and (result.get("error") or result.get("local_ok") is False)):
         return False
     if "delivery" not in result:
         return "ok" in result or any(isinstance(result.get(k), str) for k in ("path", "deleted", "undone", "redone"))
     delivery = result["delivery"]
     status = delivery.get("status") if isinstance(delivery, dict) else None
     if (not isinstance(status, str) or status not in (*DELIVERY_NOTES, "not_needed")
-            or delivery.get("retry_safe", False) is not False):
+            or any(delivery.get(k, False) is not False for k in ("server_confirmed", "save_confirmed", "retry_safe"))):
         return False
     batches = delivery.get("batches", [])
     if type(batches) is int:  # older observers gave only a count
@@ -3558,7 +3703,8 @@ def observer_edit_reply(result):
     if not isinstance(batches, list):
         return False
     for batch in batches:
-        if not isinstance(batch, dict):
+        if not isinstance(batch, dict) or any(batch.get(k, False) is not False
+                                              for k in ("server_confirmed", "save_confirmed", "retry_safe")):
             return False
         if "queued" in batch or "left" in batch:
             queued, left = batch.get("queued"), batch.get("left")
@@ -3612,7 +3758,8 @@ def live_write(game, place, operation, **fields):
     return {**verdict, **{key: value for key, value in result.items() if key not in verdict}}
 
 
-EDIT_TOOLS = {"set": "set_properties", "create": "create_instance", "delete": "delete_instance", "run": "live_luau"}
+EDIT_TOOLS = {"set": "set_properties", "create": "create_instance", "clone": "clone_instance",
+              "delete": "delete_instance", "run": "live_luau"}
 EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo", *EDIT_TOOLS.values()}
 
 
@@ -3679,6 +3826,17 @@ def tool_create_instance(game, a):
         return edit_several(game, a, "create")
     return edit_instances(game, a, "create", parent=a.get("parent"), name=a.get("name"),
                           properties=a.get("properties"), source=a.get("source"), **{"class": a.get("class")})
+
+
+def tool_clone_instance(game, a):
+    from .instance_guards import check_clone
+    fields = {key: a[key] for key in ("path", "parent", "name") if key in a}
+    require_confirm(a, "Cloning creates an instance and its descendants in Edit.", **fields)
+    try:
+        check_clone(fields)
+    except ValueError as error:
+        raise ToolError(f"{error}. {mcp_route.NOT_SENT}") from error
+    return edit_instances(game, a, "clone", **fields)
 
 
 def tool_undo(game, a):
@@ -5295,11 +5453,23 @@ def studio_absent():
 
 
 @contextlib.contextmanager
-def studio_turn(game):
-    turn = mcp_route.take_turn(sys.modules[__name__], game)
+def studio_turn(game, *, read=False):
+    if read:
+        turn = mcp_route.studio_turn(game)
+        if not turn.acquire(timeout=mcp_route.STUDIO_TURN_SECONDS):
+            raise ToolError("another call is using it")
+    else:
+        turn = mcp_route.take_turn(sys.modules[__name__], game)
     try:
+        if isinstance(game, Game):
+            previous = getattr(game, "_studio_guard", None)
+            game._studio_guard = guard = threading.Lock()
         yield
     finally:
+        if isinstance(game, Game):
+            # A cancellation already copied by the reader can run after another call takes the proxy.
+            with guard:
+                game._studio_guard = previous
         turn.release()
 
 
@@ -5403,6 +5573,7 @@ def studio_window(row, sessions, diagnostic):
         row = studio_session.read_identity(row, row, studio_place_id)
     else:
         studio_session.check_identity(row, row, studio_place_id)
+        row = studio_session.session_fields(row)
     if "placeId" in row:
         studio_place_id(row["placeId"])
         if (row.get("state") == "Place is not open"
@@ -5626,7 +5797,7 @@ def remember_studio_places(game, a, args, result):
     game._studio_listing = (args["studio_id"], a.get("place"), templates, time.monotonic(), choices)
 
 
-def studio_destination(game, a, args, place_ids, sessions):
+def studio_destination(game, a, args, place_ids, before, current):
     if ("place_id" in args) == ("file_path" in args):
         raise ToolError("Choose exactly one place_id or absolute workspace file_path.")
     template = flag(a, "template")
@@ -5647,8 +5818,15 @@ def studio_destination(game, a, args, place_ids, sessions):
                 or time.monotonic() - listing[3] > 120
                 or not any(p == place and (universe is None or universe == u) for p, u in listing[4])):
             raise ToolError("Verify the exact destination with list_place on this start page first.")
-    if any("placeId" in row and studio_place_id(row["placeId"]) == place for row in sessions.values()):
-        raise ToolError("This place is already open. Inspect list_roblox_studios.")
+    for windows in (before, current):
+        for row in windows.values():
+            if row.get("responsive", True) is not True:
+                raise StudioBusy(STUDIO_BUSY)
+            if "placeId" in row:
+                if studio_place_id(row["placeId"]) == place:
+                    raise ToolError("This place is already open. Inspect list_roblox_studios.")
+            elif not studio_session.start_page(row):
+                raise NoPlaceYet(UNIDENTIFIED_WINDOW)
     if place in place_ids:
         require_no_observer(game, place)
         if not open_guard(game, studio_alias(game, place)).vacant:
@@ -5658,6 +5836,7 @@ def studio_destination(game, a, args, place_ids, sessions):
 def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugin_action, *, edit_only=False):
     if "get_studio_state" not in tools:
         raise ToolError("Studio must advertise get_studio_state to verify this action.")
+    studio_session.policy(tools["get_studio_state"])
     probe = {"studio_id": row["id"]}
     studio_session.validate(tools["get_studio_state"], probe)
     require_studio(proxy, game)
@@ -5665,7 +5844,7 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
     require_studio(proxy, game)
     studio_session.check_identity(state, row, studio_place_id)
     props, _ = studio_session.schema(tools[name])
-    requested = None
+    requested = "Edit" if name in ("save_place", "close_place") else None
     if studio_session.MODEL_FIELDS & props.keys():
         requested = args.get("datamodel_type", args.get("data_model", "Edit"))
     playing, models = studio_session.play_state(row, state, requested=requested)
@@ -5720,7 +5899,7 @@ def tool_studio_call(game, a):
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patience=0, before_send=None):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patience=0, before_send=None, on_window=None):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -5761,6 +5940,7 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patien
     if selectors - properties.keys():
         raise ToolError(f"Unsupported data model selector. Check studio_tools(tool={name!r}). No action was sent.")
     if "list_roblox_studios" in tools:
+        studio_session.policy(tools["list_roblox_studios"])
         studio_session.validate(tools["list_roblox_studios"], {})
     transition = name in studio_session.TRANSITIONS | {"save_place", "request_permission_change", "open_plugin"}
     if transition or plugin_action:
@@ -5793,11 +5973,7 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patien
             current = studio_sessions(game, proxy)
             if current.keys() != sessions.keys() or session_key(current[row["id"]]) != session_key(row):
                 raise ToolError("Studio sessions changed before opening. Check list_roblox_studios.")
-            # A busy window can still list the previous place while it opens this one.
-            if "place_id" in arguments and any(entry.get("responsive", True) is not True
-                                               for rows in (sessions, current) for entry in rows.values()):
-                raise StudioBusy(STUDIO_BUSY)
-            studio_destination(game, a, arguments, place_ids, current)
+            studio_destination(game, a, arguments, place_ids, sessions, current)
         elif name == "list_place":
             game._studio_listing = None
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
@@ -5810,6 +5986,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patien
                     edit_place = target
             studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
                              edit_only=edit_only)
+            if on_window is not None:
+                on_window(row)
             checked = True
     if edit_only and not checked:
         raise ToolError("Studio does not say whether it is in Play")
@@ -6524,6 +6702,9 @@ TOOLS = {
                         "Up to 100 edits, parents first. Check delivery and individual results as in set_properties.",
                         {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS,
                          **EDIT_ROUTE}),
+    "clone_instance": (tool_clone_instance, "Clone path and descendants in Edit. Defaults to the same parent and name. "
+                       "Requires confirm=true. Read back the returned path. Never repeat an uncertain clone.",
+                       {**PLACE, **PATH, "parent": S, "name": S, **EDIT_ROUTE, **CONFIRM}),
     "delete_instance": (tool_delete_instance, "Delete path and descendants. confirm is needed every time, including "
                         "your own creations. Up to 100 paths as they were before this call. Check each result.",
                         {**PLACE, **PATH, "paths": {**A, "items": S}, **EDIT_ROUTE, **CONFIRM}),
@@ -6704,7 +6885,8 @@ def describe(*, catalog=False):
                          "properties": fields}}
     return [{"name": name, "description": description,
              "inputSchema": {"type": "object", "properties": properties,
-                             **(isolated if name == "play_test" else {})}}
+                             **(isolated if name == "play_test" else {}),
+                             **({"required": ["path", "confirm"]} if name == "clone_instance" else {})}}
             for name, (_, description, properties) in TOOLS.items()]
 
 
@@ -6733,7 +6915,7 @@ INSTRUCTIONS = ("Load tools in one ToolSearch. In a game folder call status once
                 "steps of one run; rerun only after a change. In a Studio playtest keep Play running, leave Files/ "
                 "alone, use studio_call with arguments.studio_id and arguments.datamodel_type, and never stop Play, "
                 "save, close or reconnect. Get separate user approval to open Studio, connect, save or start a Play; "
-                "it then counts for this work and place. Ask each time, for the exact target, to delete, overwrite "
+                "it then counts for this work and place. Ask each time, for the exact target, to clone, delete, overwrite "
                 "with force, publish, restart servers, ban, message, change player data, prices, passes or badges, run "
                 "cloud code, spend Robux, take over, close Studio or stop a Play. confirm=true only for what was "
                 "approved. A subagent reports paths and states and does not save unless asked. play_test wait accepts 0–600 s. "

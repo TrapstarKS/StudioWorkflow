@@ -18,6 +18,8 @@ A `live` process can still have blocked sync. Preserve other users' work, MCP cl
 | Starts Play here or ownership becomes unclear | Leave Play running. Withhold new writes and saves for this place. Use authorized reads, mark stale observations and keep proposed changes outside the synced tree. For independent tests use a trusted disposable file and a [narrow local overlay](recording.md#overlay-selected-scripts). |
 | Closes a window manually | Reuse any valid observer. Otherwise inspect [recovery](#after-a-manual-close). A missing heartbeat, window or plugin alone cannot prove exit. |
 
+Between starting an observer and receiving its first status, `tc-PLACE.launch.json` can reserve the place. The host checks the executable, PID and process start time. While that child is running, `starting` with `launch_pending` prevents another start. This record alone cannot authorize an edit or a stop. After the process exits, the place lock holder can remove the stale reservation. Let the original join settle and check client leases before any recovery.
+
 Two games can be open at once, each in its own window with its own workspace. A place is matched by Place ID, never by which window is in front, so a call for one game never reads or edits the other. With two windows open, `studio action=close` and the save through the menu refuse when nothing proves which window has the place: the process of the plugin session, the process that StudioMCP reports, or the other windows naming other places. Wait for the plugin to connect, or close the other window by hand. When one of the two closes, only its place looks for the observer again. `auto_reconnect.state` is `waiting_other_studio` while the bridge cannot tell yet.
 
 Do not open or close Studio, start a second connection, enable takeover, force a disconnect or switch accounts to resolve a transition. Reconcile [uncertain writes](workflow.md#investigate-an-uncertain-write) by ID. Never replay them.
@@ -132,6 +134,8 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
 The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which `resolve_save` lifts once the save is settled. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+
+Before sending a save the host rechecks the observer, inventory revision, snapshot, local file stamps and lifecycle record. A change during preparation can block the request. A returned version must advance beyond the last one known here. An unrecognized refusal or a contradictory receipt leaves the result unconfirmed.
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 

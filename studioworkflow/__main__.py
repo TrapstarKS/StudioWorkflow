@@ -171,7 +171,8 @@ def live_command(args):
         if EXPECT_PLACE in os.environ:
             require_expected_place(game.config, args.place)
         result = mcp.call_tool(game, "live_luau", {
-            "code": code, "place": args.place, "read_only": args.read_only, "confirm": args.confirm,
+            "code": code, "read_only": args.read_only, "confirm": args.confirm,
+            **({"place": args.place} if args.place is not None else {}),
             "backend": args.backend, **({"timeout": args.timeout} if args.timeout is not None else {})})
     if (not args.read_only and isinstance(result, dict) and result.get("source") == "studio"
             and "result" in result and (result.get("delivery") or {}).get("status") == "returned"):
@@ -822,7 +823,7 @@ def invoke(args):
         raise ValueError(f"There is no MCP tool {name!r}. " + (f"Did you mean {' or '.join(near)}? " if near else "")
                          + "Tools: " + ", ".join(mcp.TOOLS))
     job_only_in_the_server(name, data)
-    if data.get("place") is None:
+    if data.get("place") is None and "backend" not in mcp.TOOLS[name][2] and name != "undo":
         data.pop("place", None)
     with contextlib.closing(mcp.find_target(args.root.resolve())) as game:
         run = played if name in ("play_test", "seed_assets") else lambda mcp, *call: mcp.call_tool(*call)

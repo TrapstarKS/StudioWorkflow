@@ -8,7 +8,7 @@ from . import edit_owner
 BACKENDS = ("auto", "observer", "plugin", "studio", "saved")
 TARGETS = ("Edit", "Server", "Client")
 READS = ("tree", "find", "get")
-EDITS = ("set", "create", "delete")
+EDITS = ("set", "create", "delete", "clone")
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,8 @@ def _unsupported(reason, step="Check status for the operations supported by this
 
 NO_PLUGIN = Plan(code="plugin_unavailable", reason="No ready Edit plugin negotiated instance access",
                  next="Check the plugin, the bridge and the current Edit inventory in status.")
+NO_CLONE = Plan(code="plugin_unavailable", reason="The Edit plugin did not negotiate instance_clone",
+                next="Check routes.operations.clone in status and the plugin and bridge versions.")
 
 
 def plan(view, operation, *, backend="auto", read_only=False, target="Edit", studio_id=None, conditional=False):
@@ -42,6 +44,10 @@ def plan(view, operation, *, backend="auto", read_only=False, target="Edit", stu
         return Plan(code="invalid_target", reason="Unknown DataModel", next="Choose Edit, Server or Client.")
     if operation not in (*READS, *EDITS, "run") or conditional and operation != "set":
         return _unsupported("Unsupported instance operation")
+    if type(read_only) is not bool:
+        return _unsupported("read_only requires a boolean")
+    if read_only and operation in EDITS:
+        return _unsupported("An instance edit cannot be requested as read_only")
     if target != "Edit":
         if operation not in READS or backend not in ("auto", "studio"):
             return _unsupported("A Server or Client target accepts only instance reads through Studio MCP",
@@ -69,7 +75,7 @@ def plan(view, operation, *, backend="auto", read_only=False, target="Edit", stu
     if backend == "saved":
         return _unsupported("Saved copies only support instance reads")
     if operation == "run" and read_only is True:
-        if backend not in ("auto", "observer"):
+        if studio_owner or backend not in ("auto", "observer"):
             return _unsupported("read_only needs the observer's scratch copy")
         return Plan(("observer",))
     if view is None:
@@ -81,14 +87,20 @@ def plan(view, operation, *, backend="auto", read_only=False, target="Edit", stu
     if view.ready and view.source == edit_owner.OBSERVER:
         if backend not in ("auto", "observer"):
             return Plan(**view.lacks("observer_owns_edit"))
+        if view.paused:
+            return Plan(**view.lacks("outbound_paused"))
         return Plan(("observer",))
-    if not (view.vacant or studio_owner or view.state == "offline" and view.source != edit_owner.OBSERVER):
+    if not view.studio_candidate:
         return Plan(**view.lacks())
     if backend == "observer":
         return Plan(**view.lacks("studio_owns_edit" if view.ready else None))
     if backend == "plugin" and not plugin:
         return NO_PLUGIN
+    if plugin and operation == "clone" and view.instance_clone is not True:
+        return NO_CLONE if backend == "plugin" else Plan(("studio",))
     if plugin and operation in EDITS and backend != "studio":
+        if view.paused:
+            return Plan(**view.lacks("outbound_paused"))
         return Plan(("plugin",))
     return Plan(("studio",))
 
@@ -102,8 +114,10 @@ def _studio(studio):
     if (not studio.get("studio_id") or "cached_at" in studio or type(studio.get("playing")) is not bool
             or not isinstance(studio.get("targets"), list)):
         return "check_session", ()
-    targets = tuple(target for target in TARGETS if studio["targets"].count(target) == 1)
-    if not targets or not studio["playing"] and targets != ("Edit",):
+    offered = studio["targets"]
+    targets = tuple(target for target in TARGETS if offered.count(target) == 1)
+    if (not targets or any(target not in TARGETS for target in offered)
+            or not studio["playing"] and offered != ["Edit"]):
         return "studio_unverified", ()
     return "available", targets
 
@@ -116,6 +130,20 @@ def _guard(lifecycle):
     if lifecycle.get("active") or lifecycle.get("pending"):
         return "studio_operation"
     return ""
+
+
+def _changed(view, info):
+    """The local index and the bridge reply can straddle a new inventory."""
+    if not view.ready or not info or info.get("state") != "ready":
+        return False
+    if ("last_full_snapshot" in info and len(view.identity) > 3
+            and info["last_full_snapshot"] != view.identity[3]):
+        return True
+    if "capabilities" not in info:
+        return False
+    offered = info["capabilities"]
+    return (not isinstance(offered, list) or ("instances" in offered) != view.instances
+            or ("instance_clone" in offered) != view.instance_clone)
 
 
 def _blocked(code):
@@ -152,8 +180,10 @@ def describe(view, *, info=None, observer=None, port=None, studio=None, binaries
     """A status snapshot for one place. Never start an editor, join a session, fetch a copy or run a tool."""
     observer, studio, binaries = observer or {}, studio or {}, binaries or {}
     window, targets = _studio(studio)
-    playing = window == "available" and studio["playing"]
-    synced = (view.ready and not playing and (info is None or info.get("state") == "ready")
+    # A fresh Play report still excludes edits when the available runtime targets are ambiguous.
+    playing = "cached_at" not in studio and studio.get("playing") is True
+    changed = _changed(view, info)
+    synced = (view.ready and not playing and not changed and (info is None or info.get("state") == "ready")
               and (view.source != edit_owner.OBSERVER or observer.get("bridge_error") is None))
     info = info or {}
     plugin = synced and view.source == edit_owner.PLUGIN
@@ -161,6 +191,8 @@ def describe(view, *, info=None, observer=None, port=None, studio=None, binaries
     # Even a structured read uses execute_luau, which requires the observer to have stopped.
     if team or observer.get("state") in ("live", *edit_owner.JOINING):
         window = "observer_in_use"
+    elif observer.get("state") == "unknown":
+        window = "observer_record_invalid"
     api = type(port) is int and 1 <= port <= 65535 and observer.get("state") == "live"
     local = (api and observer.get("bridge_error") is not None and observer.get("offline_reads") is True
              and view.source != edit_owner.PLUGIN)
@@ -170,7 +202,7 @@ def describe(view, *, info=None, observer=None, port=None, studio=None, binaries
     backends = {
         "observer": ("local_reads" if local else "unavailable" if not team else "api_unavailable" if not api
                      else "read_only" if view.read_only else "ready"),
-        "plugin": "unavailable" if not plugin else "ready" if view.instances else "sync_only",
+        "plugin": "unavailable" if not plugin else "ready" if view.instances is True else "sync_only",
         "studio": "execute_luau_unavailable" if window == "available" and "execute_luau" not in tools else window,
         "saved": "reader_missing" if reader is False else "check_copy",
         "play_test": "installed" if play is True else "missing" if play is False else "unknown",
@@ -179,10 +211,12 @@ def describe(view, *, info=None, observer=None, port=None, studio=None, binaries
     guard = _guard(lifecycle or {})
     if info.get("state") == "play" or playing:
         guard = guard or "play"
+    if changed:
+        guard = guard or "edit_owner_changed"
     if view.ready and not synced:
         guard = guard or "bridge_unreachable"
 
-    paused = "outbound_paused" if info.get("outbound_paused") else ""
+    paused = "outbound_paused" if view.paused or info.get("outbound_paused") else ""
     unsettled = "instance_unsettled" if info.get("instance_unsettled") else ""
 
     def operation(op, *, scratch=False, runtime=False):
@@ -228,6 +262,7 @@ def describe(view, *, info=None, observer=None, port=None, studio=None, binaries
         "operations": {
             "read": operation("get"),
             "write": write,
+            "clone": operation("clone"),
             "live_luau": operation("run"),
             "scratch": operation("run", scratch=True),
             "runtime_read": operation("get", runtime=True),
@@ -238,5 +273,6 @@ def describe(view, *, info=None, observer=None, port=None, studio=None, binaries
                                                  "check": "sync" if team else "check_session"},
         },
         "verify": {"read": "source, target and age_seconds", "write": "get_instance in the same Edit session",
+                   "clone": "get_instance at path_segments and cloned_from_segments in the same Edit session",
                    "sync": "wait_synced with paths", "save": "studio saved with version and paths or targets"},
     }

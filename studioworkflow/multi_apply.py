@@ -10,6 +10,26 @@ from .progress import Progress
 from .studio import open_place, studio_pids
 
 
+def check_confirmation(workspace, place, path, owner, requested_hash, operation, expected_instance):
+    """The editor can replace the script after the wait answered, even within one inventory."""
+    with workspace.connect() as db:
+        db.execute("BEGIN")
+        if edit_owner.read(workspace, place, db=db) != owner:
+            raise edit_owner.refusal(code="edit_owner_changed")
+        if path in workspace._pending_operations(db, place, (path,)):
+            raise ValueError("A new edit is pending for this file")
+        current = db.execute("""SELECT json_extract(s.metadata,'$.instance_id') FROM scripts s
+             WHERE s.place=? AND s.path=? AND s.hash=?
+             AND NOT coalesce(json_extract(s.metadata,'$.ambiguous'),0)
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM operations o WHERE o.id=? AND o.place=s.place AND o.path=s.path
+                 AND o.instance_id=json_extract(s.metadata,'$.instance_id') AND o.session=? AND o.epoch=?
+                 AND o.state='applied' AND o.observed=1))""",
+                             (place, path, requested_hash, operation, operation, *owner.identity[:2])).fetchone()
+        if (not current or not current[0] or expected_instance and expected_instance[0] == owner.identity[0]
+                and current[0] != expected_instance[1]):
+            raise ValueError("The confirmed script changed before the batch could proceed")
+
+
 def apply_to_places(workspace, places, path, *, wait=20, ready_timeout=120, force=False, progress=None):
     """The first place is the source. Every target still goes through queue_apply's per-place
     conflict checks and compare-and-swap, and no target file is copied before confirmation."""
@@ -84,10 +104,14 @@ def apply_to_places(workspace, places, path, *, wait=20, ready_timeout=120, forc
                              and result.get("confirmed_sha256") == requested_hash
                              and (result["state"] == "unchanged" or
                                   (result.get("observed") == 1 and result.get("source_matches_requested") is True)))
-                if confirmed and edit_owner.read(workspace, place) != owner:
-                    raise edit_owner.refusal(code="edit_owner_changed")
+                if confirmed:
+                    check_confirmation(workspace, place, path, owner, requested_hash, operation,
+                                       options.get("expected_instance"))
                 result = {**result, "place": place, "path": path, "opened": opened, "ok": confirmed}
-                if result["state"] == "applied" and not result.get("observed"):
+                if result["state"] in ("queued", "delivered", "uncertain"):
+                    result.update(confirmed=False, retryable=False,
+                                  hint=f"Read operation {operation} and the current inventory. Do not repeat apply.")
+                elif result["state"] == "applied" and not result.get("observed"):
                     result.update(confirmed=False, retryable=False,
                                   hint=f"Read operation {operation} for the source observation. Do not repeat apply.")
                 elif result["state"] in ("applied", "unchanged") and not confirmed:

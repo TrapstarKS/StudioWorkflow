@@ -121,6 +121,7 @@ class View:
     detail: str = field(default="", compare=False)
     instances: bool = field(default=False, compare=False)
     paused: bool = field(default=False, compare=False)
+    instance_clone: bool = field(default=False, compare=False)
 
     @property
     def ready(self):
@@ -130,17 +131,23 @@ class View:
     def vacant(self):
         return self.state in ("idle", "closed", "stopped")
 
+    @property
+    def studio_candidate(self):
+        """Studio MCP may check for a writable Edit window. It must still verify the session."""
+        return (self.vacant or self.ready and self.source == PLUGIN
+                or self.state == "offline" and self.source != OBSERVER)
+
     def public(self, *, bridge_ready=True, port=None):
-        ready = self.ready and bridge_ready
+        ready = self.ready and bridge_ready is True
         return {"connection": self.source if ready else "none",
                 "edit_state": "recovering" if self.ready and not ready else self.state,
-                "instance_api": ready and self.source == OBSERVER and port is not None,
+                "instance_api": ready and self.source == OBSERVER and type(port) is int and 1 <= port <= 65535,
                 **({"edit_session": self.session} if ready and self.session else {})}
 
     @property
     def session(self):
         """Names the route and the session of an editor that is ready, for an edit to expect. "" without one."""
-        if not self.ready or len(self.identity) < 2:
+        if not self.ready or self.source not in ROUTES or len(self.identity) < 2:
             return ""
         digest = hashlib.sha256(json.dumps(self.identity[:2]).encode()).hexdigest()[:12]
         return f"{ROUTES[self.source]}-{digest}"
@@ -166,9 +173,11 @@ def refusal(view=None, kind=ValueError, *, code=None, note=""):
 
 def require_expected(view, route, expected, kind, note):
     """Refuses an edit that names another route, or another session of it, than the one it would go to."""
-    if not expected or expected in (route, view.session):
+    if not expected:
         return
-    found = view.session if view.session.startswith(route) else f"{route}, without a synced session"
+    if (not view.ready or ROUTES.get(view.source) == route) and expected in (route, view.session):
+        return
+    found = view.session or f"{route}, without a synced session"
     reason, step = REASONS["editor_differs"]
     error = kind(f"{reason} [editor_differs]. Expected {expected}, found {found}. {note} Next: {step}")
     error.details = {"code": "editor_differs", "action": step}
@@ -185,7 +194,7 @@ def meanwhile(view):
     if view.ready and view.source == PLUGIN and view.instances:
         return {"works": LOCAL + ". Studio MCP has separate permission checks",
                 "blocked": "sending Files/, apply, plugin instance edits"}
-    if view.vacant or view.state == "offline" or view.ready and view.source == PLUGIN:
+    if view.studio_candidate:
         return {"works": LOCAL + ". An instance edit goes to an open Studio that shows this place",
                 "blocked": "sending Files/, apply"}
     return {"works": LOCAL, "blocked": "sending Files/, apply, instance edits, live_luau, save"}
@@ -261,7 +270,7 @@ def join_check(observer):
 def standing(ws, place, view, observer=None, *, paused=False):
     """Why this view has no Edit owner, as connect would say it now, or None when nothing is missing."""
     if view.ready:
-        return {**view.lacks("outbound_paused"), **meanwhile(view)} if paused else None
+        return {**view.lacks("outbound_paused"), **meanwhile(view)} if paused or view.paused else None
     seen = join_check(observer)
     if seen and len(view.identity) > 3 and (view.identity[3] or 0) > observer["studio_check"]["at"]:
         seen = None  # a session came after that look
@@ -457,11 +466,15 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                     or not (row["last_snapshot"] or 0) > observer["started"]):
                 return View("unverified", why=lacks)
         if row is None:
-            if held or observer and observer.get("state") in ("handed-over-to-studio", "studio-open", "unknown"):
-                state = (observer or {}).get("state")
-                return View("recovering", why=(
-                    "observer_joining" if state in JOINING else "observer_lock_held" if held
-                    else _record_lacks(ws, place) if state == "unknown" else "studio_has_place"))
+            state = (observer or {}).get("state")
+            if state in JOINING:
+                return View("recovering", why="observer_joining")
+            if held:
+                return View("recovering", why="observer_lock_held")
+            if state == "live":
+                return View("recovering", why="observer_exit_unrecorded")
+            if state in ("handed-over-to-studio", "studio-open", "unknown"):
+                return View("recovering", why=_record_lacks(ws, place) if state == "unknown" else "studio_has_place")
             if observer is None and (ws.state / f"tc-{place}.json").exists():
                 record = _record(ws, place)
                 if not record or record[2]["state"] not in _TERMINAL:
@@ -524,8 +537,10 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
         now = time.time()
         if not heartbeat or not 0 <= now - heartbeat < ws.config.get("heartbeat_timeout_seconds", 20):
             return unready("offline", "observer_silent" if team else "studio_silent")
-        if row["mode"] != "Edit":
+        if row["mode"] == "Play":
             return unready("play", "play")
+        if row["mode"] != "Edit":
+            return unready("unverified", "session_invalid")
         protocol = row["protocol_version"]
         if (not inventory or row["complete"] != 1 or not 0 < at <= now or row["plugin_transport_error"]
                 or not isinstance(snapshot, str)
@@ -541,8 +556,9 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                     lacks = "plugin_outdated"
             return unready("refreshing", lacks)
         offered = bridge.Workspace.session_capabilities(row) if not team and protocol == 3 else []
+        instances = isinstance(offered, list) and "instances" in offered
         return View("ready", source, token, team and record["mode"] == "read-only",
-                    instances=isinstance(offered, list) and "instances" in offered,
+                    instances=instances, instance_clone=instances and "instance_clone" in offered,
                     paused=for_connect and bool(row["outbound_paused"]))
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError) as error:
         if str(error) in REASONS:  # the lock probe and the record name their refusal

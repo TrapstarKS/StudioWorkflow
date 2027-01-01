@@ -326,6 +326,24 @@ class Creation(NewScriptCase):
 
 
 class Refusals(NewScriptCase):
+    def test_a_pending_edit_cannot_be_reported_as_already_in_sync_or_recreated(self):
+        first = "print(1)\n"
+        self.place.add(["ServerScriptService"], Node("Main", "Script", first, "Server"))
+        self.save(MAIN, "print(2)\n")
+        operation = self.ws.queue_apply("main", MAIN)["id"]
+        self.post("/heartbeat")
+        self.save(MAIN, first)
+        existing = self.apply(MAIN)
+        self.assertFalse(existing["ok"])
+        self.assertIn(operation, self.reason(existing, MAIN))
+        self.place.find(["ServerScriptService"])[0].children.clear()
+        self.post("/changes", deleted=[MAIN])
+        self.save(MAIN)
+        missing = self.apply(MAIN)
+        self.assertFalse(missing["ok"])
+        self.assertIn(operation, self.reason(missing, MAIN))
+        self.assertEqual(self.place.creates, [])
+
     def test_two_files_that_name_one_script_are_both_refused(self):
         both = self.save("ReplicatedStorage/A.luau"), self.save("ReplicatedStorage/A.server.luau")
         answer = self.apply(*both, self.save("ReplicatedStorage/B.luau"))
@@ -608,6 +626,31 @@ class Doubt(NewScriptCase):
             self.assertIn("its end is not known", row["reason"])
         self.assertEqual(self.place.made(), ["ReplicatedStorage.New", "ReplicatedStorage.New.X"])
 
+    def test_concurrent_calls_cannot_create_different_classes_with_the_same_name(self):
+        sibling, inner = self.save("ReplicatedStorage/A.local.luau"), []
+
+        def meanwhile(request):
+            if request["op"] == "create":
+                self.place.fault = None
+                inner.append(self.apply(sibling))
+        self.place.fault = meanwhile
+        self.apply(self.paths[0])
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A"])
+        self.assertIn("its end is not known", self.reason(inner[0], sibling))
+
+    def test_invalid_reply_after_dispatch_is_unknown_and_keeps_the_reservation(self):
+        def broken(*args, **kwargs):
+            self.late = 1000
+            raise ValueError("invalid reply")
+
+        with mock.patch.object(mcp, "live_write", side_effect=broken) as sent:
+            result = self.apply(*self.paths)
+        self.assertEqual(list(self.states(result).values()), ["unknown", "refused", "refused"])
+        sent.assert_called_once()
+        self.late = 0
+        self.assertIn("its end is not known", self.reason(self.apply(self.paths[0]), self.paths[0]))
+        self.assertEqual(self.place.creates, [])
+
     def test_a_lost_answer_is_settled_by_seeing_the_script_in_the_place(self):
         self.place.fault = lambda request: request["op"] == "create" and "cut"
         answer = self.apply(*self.paths)
@@ -696,6 +739,7 @@ class Doubt(NewScriptCase):
         self.place.fault = reconnect
         answer = self.apply(*self.paths)
         self.assertEqual(len(self.place.creates), 1)
+        self.assertEqual(self.states(answer)[self.paths[0]], "unknown")
         self.assertEqual(self.states(answer)[self.paths[1]], "refused")
 
     def test_a_new_session_between_two_scripts_gets_none_of_the_rest(self):

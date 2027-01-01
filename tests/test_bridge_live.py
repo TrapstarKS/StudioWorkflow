@@ -55,6 +55,18 @@ class LiveCase(fixtures.PluginCase):
 
 
 class Capabilities(LiveCase):
+    def test_clone_only_with_instance_transport_and_an_explicit_offer(self):
+        self.ws.instance_routes = True
+        offered = ["instances", "instance_clone"]
+        self.assertNotIn("capabilities", self.snapshot(self.record(), capabilities=["instance_clone"]))
+        self.snapshot(self.record(), capabilities=["instances"])
+        self.assertEqual(self.info()["capabilities"], ["instances"])
+        start = dict(count=0, snapshot_id="clone", capabilities=offered, request_id="offer")
+        self.assertEqual(self.post("/snapshot/start", **start)["capabilities"], offered)
+        self.ws.instance_routes = False
+        self.assertFalse(self.post("/snapshot/start", **start).get("capabilities"))
+        self.assertFalse(self.post("/snapshot/start", **{**start, "request_id": "new"}).get("capabilities"))
+
     def test_only_what_both_sides_know_is_granted_and_kept(self):
         identifier = "snapshot-1"
         start = self.post("/snapshot/start", count=0, snapshot_id=identifier, capabilities=["poll", "telepathy"])

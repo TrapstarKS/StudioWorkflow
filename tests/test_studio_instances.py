@@ -189,3 +189,95 @@ class ExecutorTests(unittest.TestCase):
         self.assertCountEqual(reply["result"]["unverified_properties"], ["IgnoredReference", "Almost"])
         reply = self.execute("set", {"path": "Workspace.Rig", "properties": {"Almost": 5}})
         self.assertFalse(reply["ok"] or reply["restored"])
+
+    def test_clone_preserves_the_tree_and_names_both_siblings_after_parenting(self):
+        leaf = {"class": "Part", "name": "Leaf", "tags": ["Marked"], "attributes": {"Count": 2}}
+        model = {"class": "Model", "name": "Model", "children": [leaf]}
+        self.TREE = {"Workspace": [{"class": "Folder", "name": "Kit", "children": [model, leaf]}]}
+        for plugin in (True, False):
+            with self.subTest(plugin=plugin):
+                reply = self.execute("clone", {"path": "Workspace.Kit", "confirm": True}, plugin=plugin, metadata=True)
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"], {
+                    "path": "Workspace.Kit~2", "path_segments": ["Workspace", "Kit~2"],
+                    "cloned_from": "Workspace.Kit~1", "cloned_from_segments": ["Workspace", "Kit~1"],
+                    "children": 2, "descendants": 3, "name": "Kit", "class": "Folder", "undo_step": True,
+                })
+                original, copy = self.children
+                self.assertEqual(original, copy)
+                self.assertEqual(copy["children"][0]["children"][0]["tags"], ["Marked"])
+                self.assertEqual(self.recordings, [{"name": "StudioWorkflow clone", "finish": "Commit"}])
+
+    def test_clone_uses_the_named_duplicate_and_reports_literal_dots_in_paths(self):
+        reply = self.execute("clone", {"path": "Workspace.Door~2", "name": "Copy", "confirm": True}, metadata=True)
+        self.assertEqual(reply["result"]["cloned_from"], "Workspace.Door~2")
+        self.assertFalse(self.children[-1]["tags"])
+        self.TREE = {"Workspace": [{"class": "Part", "name": "A.B"}, {"class": "Folder", "name": "A"}]}
+        found = self.execute("find", {"name": "A.B"})["result"]["results"][0]
+        self.assertEqual(found["path_segments"], ["Workspace", "A.B"])
+        reply = self.execute("clone", {"path": found["path_segments"], "parent": "Workspace.A",
+                                       "name": "B", "confirm": True})
+        result = reply["result"]
+        self.assertEqual(result["path"], result["cloned_from"])
+        self.assertEqual(result["path_segments"], ["Workspace", "A", "B"])
+        self.assertEqual(result["cloned_from_segments"], ["Workspace", "A.B"])
+        self.assertEqual(self.children[1]["children"][0]["name"], "B")
+
+    def test_clone_refuses_the_wrong_scope_before_touching_the_tree(self):
+        self.TREE = {"Workspace": [{"name": "Kit", "class": "Folder",
+                                    "children": [{"name": "Child", "class": "Part"}]}],
+                     "CoreGui": [{"name": "Private", "class": "Frame"}]}
+        clone = {"path": "Workspace.Kit", "confirm": True}
+        for update in ({"path": "Workspace"}, {"path": "game"}, {"path": "CoreGui.Private"}, {"parent": "game"},
+                       {"parent": "CoreGui"}, {"parent": "Workspace.Kit"}, {"parent": "Workspace.Kit.Child"},
+                       {"confirm": 1}, {"properties": {}}, {"name": ""}, {"name": "bad\0name"}, {"source": "code"}):
+            with self.subTest(update=update):
+                reply = self.execute("clone", clone | update)
+                self.assertTrue(reply["restored"], reply)
+                self.assertEqual(len(self.children), 1)
+                self.assertEqual(len(self.children[0]["children"]), 1)
+        self.assertTrue(self.execute("clone", {"batch": [clone]}, override={"confirm": True})["restored"])
+        self.assertTrue(self.execute("clone", clone, plugin=False, runtime="Server", target="Server")["restored"])
+        self.assertFalse(self.recordings)
+
+    def test_clone_refuses_any_non_archivable_descendant(self):
+        leaf = {"class": "Part", "name": "Hidden", "archivable": False}
+        for item in (leaf, {"class": "Folder", "name": "Kit", "children": [leaf]}):
+            self.TREE = {"Workspace": [item]}
+            reply = self.execute("clone", {"path": "Workspace." + item["name"], "confirm": True})
+            self.assertIn("Archivable", reply["error"])
+            self.assertTrue(reply["restored"])
+            self.assertEqual(len(self.children), 1)
+
+    def test_clone_refuses_an_unsaved_editor_or_reused_script_identity_without_exposing_source(self):
+        guid = "{12345678-1234-1234-1234-123456789abc}"
+        script = {"name": "Logic", "class": "ModuleScript", "source": "return 'private source'"}
+        # Lune's native clone keeps the ScriptGuid. The plugin lifecycle fixture also models a fresh one.
+        for extra, reason in (({"guid": guid, "editor": "private draft"}, "editor"), ({"guid": guid}, "ScriptGuid"),
+                              ({}, "ScriptGuid")):
+            self.TREE = {"Workspace": [{"class": "Folder", "name": "Kit", "children": [script | extra]}]}
+            reply = self.execute("clone", {"path": "Workspace.Kit", "confirm": True})
+            self.assertIn(reason, reply["error"])
+            self.assertNotIn("private", reply["error"])
+            self.assertNotIn(guid, reply["error"])
+            self.assertTrue(reply["restored"])
+            self.assertEqual(len(self.children), 1)
+            self.assertEqual(self.recordings[0]["finish"], "Cancel")
+
+    def test_clone_checks_children_after_parenting_and_reports_ones_that_escaped_cleanup(self):
+        self.TREE = {"Workspace": [{"name": "Kit", "class": "Folder",
+                                    "children": [{"name": "Leaf", "class": "Part"}]}]}
+        for mode, restored in (("detach", True), ("move", False)):
+            reply = self.execute("clone", {"path": "Workspace.Kit", "confirm": True}, onAttach=mode)
+            self.assertFalse(reply["ok"])
+            self.assertIs(reply["restored"], restored)
+            self.assertEqual([item["name"] for item in self.children], ["Kit"] if restored else ["Kit", "Leaf"])
+            self.assertEqual(self.recordings[0]["finish"], "Cancel")
+
+    def test_clone_cannot_report_a_path_when_the_destination_left_the_place(self):
+        self.TREE = {"Workspace": [{"name": "Kit", "class": "Folder"}, {"name": "Target", "class": "Folder"}]}
+        reply = self.execute("clone", {"path": "Workspace.Kit", "parent": "Workspace.Target", "confirm": True},
+                             onAttach="detachTarget")
+        self.assertFalse(reply["ok"] or reply["restored"])
+        self.assertIn("left the place", reply["error"])
+        self.assertEqual(self.recordings[0]["finish"], "Cancel")

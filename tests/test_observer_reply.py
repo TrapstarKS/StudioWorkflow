@@ -34,8 +34,11 @@ class ObserverReplies(test_new_scripts.NewScriptCase):
 
     def test_a_bad_answer_cannot_confirm_the_edit(self):
         for body in (b'null', b'[]', b'{}', b'{"ok":false,"ok":true}', b'{"ok":1}', b'{"ok":true,"delivery":null}',
+                     b'{"ok":true,"save_confirmed":true}', b'{"ok":true,"server_confirmed":true}',
+                     b'{"ok":true,"local_ok":false}', b'{"ok":true,"error":"write refused"}',
+                     b'{"ok":true,"delivery":{"status":"sent","retry_safe":true}}',
                      b'{"delivery":{"status":"failed","status":"unconfirmed"}}', b'{"delivery":{"status":["sent"]}}',
-                     b'{"ok":true,"value":NaN}', b'[' * 2000 + b']' * 2000):
+                     b'{"ok":true,"value":NaN}', b'{"ok":true,"value":1e999}', b'[' * 2000 + b']' * 2000):
             with self.subTest(body=body[:80]):
                 self.unknown(io.BytesIO(body))
 
@@ -50,7 +53,7 @@ class ObserverReplies(test_new_scripts.NewScriptCase):
                 self.unknown(urllib.error.HTTPError("http://127.0.0.1/", 400, "", {}, stream))
 
     def test_bad_outgoing_counts_cannot_promote_an_edit_to_sent(self):
-        for batch in (None, {"queued": 2}, {"left": 1}, {"queued": 1, "left": 2},
+        for batch in (None, {"queued": 2}, {"left": 1}, {"queued": 1, "left": 2}, {"server_confirmed": True},
                       {"queued": True, "left": 1}, {"queued": 2, "left": "0"}):
             with self.subTest(batch=batch):
                 delivery = {"status": "unconfirmed", "batches": [batch], "retry_safe": False}
@@ -79,6 +82,14 @@ class ObserverReplies(test_new_scripts.NewScriptCase):
                                  io.BytesIO(b'{"path":"ReplicatedStorage.A"}')]
         self.assertEqual(self.create(name="A")["path"], "ReplicatedStorage.A")
         self.assertEqual(self.send.call_count, 2)
+
+    def test_refusal_mixed_with_delivery_evidence_cannot_authorize_a_retry(self):
+        for code, message in ((400, "Request overlapped a Team Create save; no operation started"),
+                              (503, "Observer queue full or closed; no operation started")):
+            for extra in ({"started": True}, {"delivery": {"status": "sent"}}, {"ok": True}, {"elapsed_ms": False}):
+                with self.subTest(status=code, response=extra):
+                    body = json.dumps({"error": message, **extra}).encode()
+                    self.unknown(urllib.error.HTTPError("http://127.0.0.1/", code, "", {}, io.BytesIO(body)))
 
     def test_a_pause_between_choosing_the_observer_and_dispatch_blocks_the_write(self):
         key = self.game.key()

@@ -12,13 +12,14 @@ MAX_PENDING = 16  # per place, including the one in Studio
 MAX_SECONDS = 30
 KEEP_SECONDS = 120
 IDENTITY = ("place", "session", "epoch", "inventory_id")
-WRITES = {"set", "create", "delete"}
+WRITES = {"set", "create", "delete", "clone"}
 FIELDS = {
     "tree": {"path", "class", "depth", "limit"},
     "find": {"under", "class", "name", "exact", "limit"},
     "get": {"path", "properties"},
     "set": {"path", "properties", "cleared", "cleared_attributes"},
     "create": {"parent", "class", "name", "properties", "source", "cleared", "cleared_attributes"},
+    "clone": {"path", "parent", "name"},
     "delete": {"path"},
 }
 
@@ -28,11 +29,15 @@ def install(db):
         id TEXT PRIMARY KEY, place TEXT NOT NULL, session TEXT NOT NULL, epoch INTEGER NOT NULL,
         inventory_id TEXT NOT NULL, writes INTEGER NOT NULL, request_hash TEXT NOT NULL,
         state TEXT NOT NULL, expires REAL NOT NULL, payload TEXT, reply TEXT, error TEXT,
-        operation TEXT, created REAL, batch_size INTEGER, outcome TEXT)""")
+        operation TEXT, created REAL, batch_size INTEGER, outcome TEXT, late_until REAL)""")
     columns = {row[1] for row in db.execute("PRAGMA table_info(instance_requests)")}
-    for name, kind in (("operation", "TEXT"), ("created", "REAL"), ("batch_size", "INTEGER"), ("outcome", "TEXT")):
+    for name, kind in (("operation", "TEXT"), ("created", "REAL"), ("batch_size", "INTEGER"),
+                       ("outcome", "TEXT"), ("late_until", "REAL")):
         if name not in columns:
             db.execute(f"ALTER TABLE instance_requests ADD COLUMN {name} {kind}")
+    if "outcome" not in columns:
+        # Older receipts cannot prove what was applied. Use the same verdict for history and write guards.
+        db.execute("UPDATE instance_requests SET outcome='unknown' WHERE writes=1 AND state='completed'")
     db.execute("CREATE INDEX IF NOT EXISTS instances_pending ON instance_requests(place,state)")
     db.execute("CREATE INDEX IF NOT EXISTS instances_history ON instance_requests(place) WHERE writes=1")
     db.execute("CREATE INDEX IF NOT EXISTS instances_expiry ON instance_requests(expires) WHERE expires>0")
@@ -40,12 +45,16 @@ def install(db):
         WHERE state IN ('queued','delivered')""")
     db.execute("""CREATE INDEX IF NOT EXISTS instances_unconfirmed ON instance_requests(place,inventory_id)
         WHERE writes=1 AND (state IN ('delivered','uncertain') OR outcome='unknown')""")
+    db.execute("""CREATE INDEX IF NOT EXISTS instances_unknown_payload ON instance_requests(place,inventory_id,request_hash)
+        WHERE writes=1 AND (state='uncertain' OR outcome='unknown')""")
 
 
 def invalidate(db, place, reason):
     # Even a replacement snapshot of the same epoch can give the paths other meanings.
     db.execute("""UPDATE instance_requests SET state=CASE state WHEN 'queued' THEN 'refused' ELSE 'uncertain' END,
         error=?,payload=NULL WHERE place=? AND state IN ('queued','delivered')""", (reason, place))
+    db.execute("""UPDATE instance_requests SET late_until=NULL,payload=NULL
+        WHERE place=? AND state='uncertain' AND late_until IS NOT NULL""", (place,))
 
 
 def refuse_writes(db, place, reason):
@@ -59,8 +68,9 @@ def overdue(db, now):
 
 
 def expire(db, place, now):
-    if db.execute("""UPDATE instance_requests SET state='uncertain',error='Studio did not confirm the instance request'
-            WHERE place=? AND state='delivered' AND expires<=? AND writes=1""", (place, now)).rowcount:
+    if db.execute("""UPDATE instance_requests SET state='uncertain',late_until=expires+?,
+            error='Studio did not confirm the instance request'
+            WHERE place=? AND state='delivered' AND expires<=? AND writes=1""", (KEEP_SECONDS, place, now)).rowcount:
         refuse_writes(db, place, "An earlier edit has no confirmed outcome")
     db.execute("""UPDATE instance_requests SET state=CASE state WHEN 'queued' THEN 'refused' ELSE 'uncertain' END,
         error='Instance request timed out',payload=NULL WHERE place=? AND state IN ('queued','delivered') AND expires<=?""",
@@ -70,8 +80,12 @@ def expire(db, place, now):
 def compact(db, now):
     """Keep a small receipt for each write. An old request ID must never enqueue the same write again."""
     db.execute("""DELETE FROM instance_requests WHERE rowid IN (SELECT rowid FROM instance_requests
-        WHERE expires>0 AND expires<? AND writes=0 ORDER BY expires LIMIT 128)""", (now - KEEP_SECONDS,))
-    db.execute("""UPDATE instance_requests SET expires=0,payload=NULL,reply=NULL,
+        WHERE expires>0 AND expires<? AND writes=0 AND (state!='unknown' OR NOT EXISTS (
+            SELECT 1 FROM sessions s WHERE s.place=instance_requests.place AND s.complete=1
+            AND s.session=instance_requests.session AND s.epoch=instance_requests.epoch
+            AND s.inventory_id=instance_requests.inventory_id))
+        ORDER BY expires LIMIT 128)""", (now - KEEP_SECONDS,))
+    db.execute("""UPDATE instance_requests SET expires=0,payload=NULL,reply=NULL,late_until=NULL,
         state=CASE state WHEN 'queued' THEN 'refused' WHEN 'delivered' THEN 'uncertain' ELSE state END
         WHERE rowid IN (SELECT rowid FROM instance_requests
         WHERE expires>0 AND expires<? AND writes=1 ORDER BY expires LIMIT 128)""", (now - KEEP_SECONDS,))
@@ -107,14 +121,17 @@ def _payload(ws, body):
             or request.get("place_id") != str(ws.config["places"][body["place"]]["place_id"])):
         raise ValueError("Invalid instance operation or place")
     envelope = {"op", "place_id", "writes"}
-    if op == "delete":
+    if op in ("delete", "clone"):
         if request.get("confirm") is not True:
-            raise ValueError("Deleting instances requires confirmation")
+            raise ValueError(f"Instance {op} requires confirmation")
         envelope.add("confirm")
+    if op == "clone":
+        from .instance_guards import check_clone
+        check_clone(request)
     if "batch" in request:
         batch = request["batch"]
         fields = FIELDS[op] | {"number"} | ({"under", "rest"} if op == "create" else set())
-        if (op not in WRITES | {"get"} or set(request) - envelope - {"batch", "reply_chars"}
+        if (op not in ("set", "create", "delete", "get") or set(request) - envelope - {"batch", "reply_chars"}
                 or not isinstance(batch, list) or not 1 <= len(batch) <= (500 if op == "get" else 100)
                 or not all(isinstance(item, dict) and not set(item) - fields for item in batch)):
             raise ValueError("Invalid instance batch")
@@ -129,11 +146,12 @@ def _payload(ws, body):
     return text, hashlib.sha256(text.encode()).hexdigest()
 
 
-def _owner(ws, db, identity):
+def _owner(ws, db, identity, operation):
     from . import edit_owner
     place, session, epoch, inventory = identity
     view = edit_owner.read(ws, place, db=db)
     return (ws.instance_routes and view.ready and view.source == edit_owner.PLUGIN and view.instances
+            and (operation != "clone" or view.instance_clone)
             and view.identity[:2] == (session, epoch) and view.identity[-1] == inventory)
 
 
@@ -171,8 +189,11 @@ def studio_edit(ws, place, kind, *, transition=False):
             index = path.parent / "index.sqlite3"
             studio_lifecycle._private(index)
             if index.exists():
-                with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-                    if _available(db) and pending_write(db, place, include_queued=True):
+                with closing(sqlite3.connect(index.as_uri() + "?mode=rw", uri=True, timeout=0.1)) as db:
+                    # A reader could see an expired queue entry while the writer commits its delivery.
+                    db.execute("BEGIN IMMEDIATE")
+                    queue = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_requests'")
+                    if queue.fetchone() and pending_write(db, place, include_queued=True):
                         step = "Check history with instances=true and the current Edit inventory. Do not repeat the write."
                         error = kind(f"A plugin edit is pending or uncertain. Nothing was sent. Next: {step}")
                         error.details = {"code": "instance_unsettled", "action": step}
@@ -184,10 +205,12 @@ def studio_edit(ws, place, kind, *, transition=False):
 
 def _transition(state):
     return (state.get("code") in ("lifecycle_invalid", "lifecycle_unavailable")
-            or state["active"] and state.get("operation") in ("close", "close_place", "save", "save_place"))
+            or state.get("unconfirmed_receipt") and not state.get("needs_newer")
+            or (state["active"] or state.get("pending"))
+            and state.get("operation") in (None, "close", "close_place", "save", "save_place"))
 
 
-def _blocked(ws, db, place):
+def _blocked(ws, db, place, inventory, fingerprint):
     from . import edit_owner, studio_lifecycle
     from .observer_save import _held
     try:
@@ -197,6 +220,10 @@ def _blocked(ws, db, place):
         return "Cannot verify the Studio edit lock"
     if ws.outbound_pause(db, place)["paused"]:
         return "Outbound delivery is paused"
+    if db.execute("""SELECT 1 FROM instance_requests WHERE place=? AND inventory_id=? AND request_hash=?
+            AND writes=1 AND (state='uncertain' OR outcome='unknown') LIMIT 1""",
+            (place, inventory, fingerprint)).fetchone():
+        return "An identical edit has an unknown outcome. Check instance history and read the target before editing."
     if ws.waits_for_save(place, going=True):
         return "A previous save is unconfirmed"
     with edit_owner.PROBE:
@@ -225,6 +252,8 @@ def client(ws, path, body):
     enqueue = path == "/instance/request"
     cancel = body.get("cancel", False)
     if enqueue:
+        if "cancel" in body:
+            raise ValueError("Cancel an instance request only through /instance/status")
         text, fingerprint = _payload(ws, body)
     elif type(cancel) is not bool:
         raise ValueError("Expected a boolean cancel flag")
@@ -237,10 +266,14 @@ def client(ws, path, body):
                 raise ValueError("Instance request ID belongs to another request")
             return row
 
-        if not enqueue and not cancel:
-            row = find()
-            if not row or row["state"] not in ("queued", "delivered") or row["expires"] > time.time():
-                return _answer(identifier, row)
+        # Read a committed receipt even when another client holds the writer lock.
+        # Recheck under the lock before creating, cancelling or expiring anything.
+        row = find()
+        if row and (row["state"] not in ("queued", "delivered")
+                    or row["expires"] > time.time() and not (cancel and row["state"] == "queued")):
+            return _answer(identifier, row)
+        if not row and not enqueue and not cancel:
+            return _answer(identifier, row)
         timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
         try:
             db.execute("PRAGMA busy_timeout=50")
@@ -263,10 +296,10 @@ def client(ws, path, body):
         elif not row:
             compact(db, now)
             writes, reason = body["payload"]["writes"], None
-            if not _owner(ws, db, identity):
+            if not _owner(ws, db, identity, body["payload"]["op"]):
                 reason = "A negotiated Studio plugin in this Edit session is required"
             elif writes:
-                reason = _blocked(ws, db, place)
+                reason = _blocked(ws, db, place, body["inventory_id"], fingerprint)
             if not reason and db.execute("""SELECT count(*) FROM instance_requests
                     WHERE place=? AND state IN ('queued','delivered')""", (place,)).fetchone()[0] >= MAX_PENDING:
                 reason = "The Studio instance queue is full"
@@ -279,39 +312,49 @@ def client(ws, path, body):
         return _answer(identifier, row)
 
 
-def waiting(db, place):
+def waiting(db, place, now=None):
     return db.execute("""SELECT 1 FROM instance_requests WHERE place=?1 AND state='queued'
         AND NOT EXISTS (SELECT 1 FROM instance_requests WHERE place=?1 AND state='delivered' AND expires>?2)
-        LIMIT 1""", (place, time.time())).fetchone() is not None
+        LIMIT 1""", (place, time.time() if now is None else now)).fetchone() is not None
 
 
 def hand_out(ws, db, place, heartbeat, durable):
+    now = time.time()
     if (heartbeat.get("instances") is not True or heartbeat.get("protocol_version") != 3
             or heartbeat.get("mode") != "Edit" or "epoch" not in heartbeat or heartbeat.get("plugin_transport_error")
-            or not waiting(db, place)):
+            or not waiting(db, place, now)):
         return None
     if not durable:
         from .bridge import DeliveryNeedsSync
         raise DeliveryNeedsSync()
-    expire(db, place, time.time())
+    expire(db, place, now)
     item = db.execute("""SELECT * FROM instance_requests WHERE place=? AND state='queued' ORDER BY rowid LIMIT 1""",
                       (place,)).fetchone()
     if not item:
         return None
-    if not _owner(ws, db, tuple(item[name] for name in IDENTITY)):
+    if not _owner(ws, db, tuple(item[name] for name in IDENTITY), item["operation"]):
         invalidate(db, place, "Studio plugin or Edit inventory changed")
         return None
-    if item["writes"] and (reason := _blocked(ws, db, place)):
+    if item["operation"] == "clone" and heartbeat.get("instance_clone") is not True:
+        return None
+    if item["writes"] and (reason := _blocked(ws, db, place, item["inventory_id"], item["request_hash"])):
         refuse_writes(db, place, reason)
         return None
-    db.execute("UPDATE instance_requests SET state='delivered',payload=NULL WHERE id=?", (item["id"],))
+    if (now := time.time()) >= item["expires"]:
+        expire(db, place, now)
+        return None
+    # A clone's reply must match its requested source, destination and name, even for a late ACK.
+    db.execute("""UPDATE instance_requests SET state='delivered',
+        payload=CASE WHEN operation='clone' THEN payload END WHERE id=?""", (item["id"],))
     return {"id": item["id"], "place_id": heartbeat["place_id"], "session": item["session"], "epoch": item["epoch"],
             "expires_at": item["expires"], "payload": json.loads(item["payload"])}
 
 
-def _outcome(operation, count, reply):
+def _outcome(operation, count, reply, payload=None):
     """What the plugin confirmed in Studio. A missing or malformed item proves nothing."""
-    from .instance_guards import identified
+    from .instance_guards import accepts_clone, identified, valid_reply
+    if not valid_reply(reply):
+        return "unknown"
     if not reply["ok"]:
         return "refused" if reply.get("restored") is True else "unknown"
     if count is None or operation not in WRITES or type(reply["result"].get("undo_step", False)) is not bool:
@@ -321,11 +364,16 @@ def _outcome(operation, count, reply):
         return "unknown"
     applied, unverified = 0, False
     for item in items:
-        if not isinstance(item, dict):
+        if not valid_reply(item):
             return "unknown"
-        if item.get("ok") is False and item.get("restored") is True and isinstance(item.get("error"), str):
+        if not item["ok"] and item.get("restored") is True:
             continue
-        if item.get("ok") is not True or not identified(operation, item.get("result")):
+        if not item["ok"]:
+            return "unknown"
+        if operation == "clone":
+            if count or not payload or not accepts_clone(item["result"], json.loads(payload)):
+                return "unknown"
+        elif not identified(operation, item["result"]):
             return "unknown"
         applied += 1
         unverified |= bool(item["result"].get("unverified_properties"))
@@ -340,16 +388,18 @@ def settle(ws, db, place, current, body):
             or not isinstance(body.get("id"), str) or not isinstance(reply, dict) or type(reply.get("ok")) is not bool
             or not isinstance(reply.get("result") if reply["ok"] else reply.get("error"), dict if reply["ok"] else str)):
         raise ValueError("Invalid Studio instance result")
-    expire(db, place, time.time())
+    now = time.time()
+    expire(db, place, now)
     text = json.dumps(reply, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
     identity = tuple(current[name] for name in IDENTITY)
-    row = db.execute("""SELECT operation,batch_size,writes FROM instance_requests
-        WHERE id=? AND place=? AND session=? AND epoch=? AND inventory_id=? AND state='delivered'""",
-        (body["id"], *identity)).fetchone()
-    if not row or not _owner(ws, db, identity):
+    row = db.execute("""SELECT operation,batch_size,writes,payload FROM instance_requests
+        WHERE id=? AND place=? AND session=? AND epoch=? AND inventory_id=? AND
+        (state='delivered' OR (state='uncertain' AND late_until>?))""", (body["id"], *identity, now)).fetchone()
+    if not row or not _owner(ws, db, identity, row["operation"]):
         return {"ok": True, "ignored": True}
-    outcome = _outcome(row["operation"], row["batch_size"], reply) if row["writes"] else None
-    db.execute("UPDATE instance_requests SET state='completed',reply=?,outcome=? WHERE id=?", (text, outcome, body["id"]))
+    outcome = _outcome(row["operation"], row["batch_size"], reply, row["payload"]) if row["writes"] else None
+    db.execute("""UPDATE instance_requests SET state='completed',reply=?,outcome=?,error=NULL,late_until=NULL,payload=NULL
+        WHERE id=?""", (text, outcome, body["id"]))
     if outcome == "unknown":
         refuse_writes(db, place, "An earlier edit has no confirmed outcome")
     return {"ok": True}

@@ -136,6 +136,12 @@ TEXTS = {
         "hand. A list that is empty comes as its count alone. ambiguous names the groups in active code, and "
         "ambiguous_by_category counts the rest: full=true lists the groups with their scripts, as many as limit, and "
         "says how to read each list. An ordinal path (~2) cannot receive edits."),
+    "clone_instance": (
+        "Clone one archivable subtree in Edit after approval (confirm=true). Give path, optionally parent and name. "
+        "Omit both to duplicate beside the original. Use a distinct name to avoid changing sibling ordinals. "
+        "The observer runs a fixed clone operation and refuses scripts. Studio checks script identity and source. "
+        "Use the returned path to inspect the copy. Check delivery, undo_step in Studio and instance_request_id "
+        "for the plugin. Never retry after an uncertain reply. A local copy does not prove a save."),
     "set_properties": (
         "Choose backend=auto to follow the editor, plugin for the negotiated Studio plugin or studio for Studio MCP. "
         "For one set, if_properties checks a nonempty map of expected get_instance values in Studio. No nulls or "

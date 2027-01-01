@@ -72,6 +72,18 @@ class ReadTests(PluginCase):
                 self.call("explorer")
         self.saved.assert_not_called()
 
+    def test_a_refusal_without_an_error_string_is_still_final(self):
+        self.reply = lambda request: {"ok": False}
+        with self.assertRaisesRegex(mcp.ToolError, "refused"):
+            self.call("explorer")
+        self.owner.return_value = edit_owner.View("ready", edit_owner.OBSERVER, ("tc-a", 1))
+        self.game.live.side_effect = None
+        self.game.live.return_value = {"error": "Not allowed"}
+        with self.assertRaisesRegex(mcp.ToolError, "Not allowed"):
+            self.call("explorer")
+        self.assertEqual(self.game.window.sent, [])
+        self.saved.assert_not_called()
+
     def test_an_instance_name_cannot_make_an_observer_refusal_look_like_a_timeout(self):
         self.owner.return_value = edit_owner.View("ready", edit_owner.OBSERVER, ("tc-a", 1))
         self.game.live.side_effect = refused('game has no child named "expired request, no operation started"')
@@ -140,6 +152,141 @@ class ReadTests(PluginCase):
         self.game.live.assert_not_called()
         self.http.assert_not_called()
         self.saved.assert_not_called()
+
+    def test_find_keeps_the_same_inventory_even_when_the_session_token_did_not_change(self):
+        next_inventory = replace(VIEW, identity=(*VIEW.identity[:4], "c" * 32))
+        self.assertEqual(VIEW.session, next_inventory.session)
+        self.owner.side_effect = [VIEW, VIEW, VIEW, next_inventory]
+        self.reply = lambda request: {"ok": True, "result": {"results": [dict(PART)]}}
+        found = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertIn("edit_owner_changed", found["properties_error"])
+        self.assertEqual(len(self.posts), 1)
+
+    def test_find_cannot_move_between_windows_or_reuse_a_window_from_another_process(self):
+        window = self.game.window
+        window.playing = True
+        for changed in ({"id": "other"}, {"pid": 18}):
+            def answer(request):
+                window.rows[0].update(changed)
+                return {"ok": True, "result": {"results": [dict(PART)]}}
+
+            window.sent.clear()
+            window.rows[0].update(id="window", pid=17)
+            window.answer = answer
+            found = self.call("find_instances", target="Client", name="Part", properties=["Anchored"])
+            self.assertIn("properties_error", found)
+            self.assertEqual(len(window.sent), 1)
+            self.assertNotIn("properties", found["results"][0])
+        self.http.assert_not_called()
+        self.saved.assert_not_called()
+
+    def test_find_keeps_the_selected_window_and_uses_segments_for_names_with_dots(self):
+        window = self.game.window
+        segments = ["Workspace", "A.B", "Part"]
+        match = {**PART, "path": ".".join(segments), "path_segments": segments}
+
+        def answer(request):
+            if request["op"] == "find":
+                window.rows.append({"id": "other", "placeId": 7, "name": "Test"})
+                return {"ok": True, "result": {"results": [dict(match)]}}
+            self.assertEqual(request["batch"][0]["path"], segments)
+            return {"ok": True, "result": {"results": [{"ok": True, "result": {**match, "properties": {}}}]}}
+
+        window.answer = answer
+        found = self.call("find_instances", backend="studio", name="Part", properties=["Anchored"])
+        self.assertEqual([request["studio_id"] for request in window.sent], ["window", "window"])
+        self.assertEqual(found["results"][0]["properties"], {})
+        self.assertNotIn("window", found)
+
+    def test_find_does_not_add_properties_from_a_replaced_export(self):
+        file = self.keep("main-last.rbxl", age=60)
+
+        def query(request):
+            file.write_bytes(b"<roblox! replacement")
+            return {"matches": [dict(PART)], "truncated": False}
+
+        self.query.side_effect = query
+        with self.assertRaisesRegex(mcp.ToolError, "saved file changed"):
+            self.call("find_instances", backend="saved", name="Part", properties=["Anchored"])
+        self.query.assert_called_once()
+
+    def test_find_does_not_attach_values_from_an_identically_named_object_at_another_path(self):
+        def reply(request):
+            if request["op"] == "find":
+                return {"ok": True, "result": {"results": [dict(PART)]}}
+            other = {**PART, "path": "Workspace.Other.Part", "properties": {"Anchored": True}}
+            return {"ok": True, "result": {"results": [{"ok": True, "result": other}]}}
+
+        self.reply = reply
+        found = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertIn("changed meanwhile", found["results"][0]["error"])
+        self.assertNotIn("properties", found["results"][0])
+
+    def test_malformed_properties_do_not_turn_into_empty_or_missing_values(self):
+        for bad in ({"properties": [1]}, {"missing": [False]}, {"properties": {"A": True}, "missing": ["A"]}):
+            self.reply = lambda request: {"ok": True, "result": {**PART, **bad}}
+            with self.assertRaisesRegex(mcp.ToolError, "properties"):
+                self.call("get_instance", path=PART["path"], backend="plugin")
+        self.saved.assert_not_called()
+        self.assertEqual(self.game.window.sent, [])
+
+
+class CloneTests(PluginCase):
+    VIEW = replace(VIEW, instance_clone=True)
+    RESULT = {**PART, "cloned_from": "Workspace.Part~1", "path": "Workspace.Part~2",
+              "descendants": 0, "undo_step": True}
+
+    def test_auto_uses_studio_for_a_legacy_plugin_and_honours_native_clone_when_negotiated(self):
+        received = []
+        self.game.window.answer = self.reply = lambda payload: (
+            received.append(payload) or {"ok": True, "result": dict(self.RESULT)})
+        for view, source in ((VIEW, "studio"), (self.VIEW, "plugin")):
+            self.owner.return_value = view
+            answer = self.call("clone_instance", path=PART["path"], confirm=True, expect=view.session)
+            self.assertEqual(answer["source"], source)
+            self.assertTrue(answer["ok"] and answer["undo_step"])
+            self.assertFalse(answer["server_confirmed"] or answer["delivery"]["retry_safe"])
+        self.assertEqual(received[0], {"op": "clone", "place_id": "7", "writes": True, "path": PART["path"]})
+        self.assertEqual(received[1], {**received[0], "confirm": True})
+        self.game.live.assert_not_called()
+
+    def test_clone_needs_a_fresh_capability_at_dispatch_and_receipt(self):
+        self.owner.side_effect = [self.VIEW, VIEW]
+        with self.assertRaises(mcp.ToolError) as error:
+            self.call("clone_instance", path=PART["path"], confirm=True)
+        self.assertEqual(error.exception.details["code"], "edit_owner_changed")
+        self.http.assert_not_called()
+        self.reply = lambda request: {"ok": True, "result": dict(self.RESULT)}
+        self.owner.side_effect = [self.VIEW, self.VIEW, VIEW]
+        with self.assertRaises(mcp.ToolError) as error:
+            self.call("clone_instance", path=PART["path"], confirm=True)
+        self.assertEqual(error.exception.details["code"], "delivery_unknown")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.game.window.sent, [])
+
+    def test_clone_accepts_identical_dotted_spellings_only_with_distinct_paths(self):
+        self.owner.return_value = self.VIEW
+        result = {**PART, "path": "Workspace.A.B", "name": "B", "cloned_from": "Workspace.A.B",
+                  "path_segments": ["Workspace", "A", "B"], "cloned_from_segments": ["Workspace", "A.B"],
+                  "descendants": 0}
+        self.reply = lambda request: {"ok": True, "result": result}
+        answer = self.call("clone_instance", path=["Workspace", "A.B"], parent="Workspace.A", name="B", confirm=True)
+        self.assertEqual(answer["path_segments"], result["path_segments"])
+
+    def test_unknown_clone_receipts_do_not_trigger_another_attempt(self):
+        self.owner.return_value = self.VIEW
+        for index, change in enumerate(({"descendants": True}, {"children": 1}, {"path_segments": ["Wrong"]},
+                                        {"cloned_from": "Workspace.Other"}, {"path": "Wrong.Part~2"},
+                                        {"name": "Other"}, {"class": None}, {"descendants": -1})):
+            backend = "plugin" if index % 2 else "studio"
+            self.game.window.answer = self.reply = lambda payload: {"ok": True, "result": {**self.RESULT, **change}}
+            with self.subTest(change=change), self.assertRaises(mcp.ToolError) as error:
+                self.call("clone_instance", path=PART["path"], confirm=True, backend=backend)
+            self.assertEqual(error.exception.details["code"], "delivery_unknown")
+            if backend == "plugin":
+                self.assertEqual(error.exception.details["instance_request_id"], self.posts[-1]["id"])
+            self.assertEqual(len(self.game.window.sent) + len(self.posts), index + 1)
+        self.game.live.assert_not_called()
 
 
 class EditTests(PluginCase):
@@ -230,6 +377,38 @@ class EditTests(PluginCase):
         self.reply = lambda request: {"ok": True, "result": {"results": [{"ok": True, "result": {}}]}}
         self.unknown(edits=[EDIT])
         self.assertEqual(len(self.posts), 6)
+
+    def test_ambiguous_studio_receipts_are_not_proof_of_success_or_rollback(self):
+        receipt = mcp_route.MARK + '{"ok":true,"result":{"path":"Workspace.Part"}}'
+        for answer in (receipt + receipt, receipt.replace('"ok":true', '"ok":false,"ok":true'),
+                       receipt.replace('"path"', '"children":NaN,"path"')):
+            self.game.window.answer = lambda request: answer
+            with self.assertRaises(mcp.ToolError) as error:
+                self.call("set_properties", backend="studio", **EDIT)
+            self.assertEqual(error.exception.details["code"], "delivery_unknown")
+        self.assertEqual(len(self.game.window.sent), 3)
+        self.http.assert_not_called()
+
+    def test_plugin_cannot_report_both_confirmation_and_refusal(self):
+        for reply in ({**APPLIED, "error": "failed"}, {**APPLIED, "ok": False, "error": "failed", "restored": True},
+                      {"ok": True, "result": {"path": PART["path"], "save_confirmed": True}},
+                      {"ok": True, "result": {"path": PART["path"], "server_confirmed": True}}):
+            self.reply = lambda request: reply
+            self.unknown()
+        self.reply = lambda request: {"ok": True, "result": {"results": [{**APPLIED, "error": "failed"}]}}
+        self.unknown(edits=[EDIT])
+        self.assertEqual(len(self.posts), 5)
+
+    def test_a_refusal_claiming_a_finished_result_is_not_safe_to_repeat(self):
+        def refused(game, method, path, body, **options):
+            return {"ok": True, "id": body["id"], "state": "refused", "reply": APPLIED}
+
+        self.http.side_effect = refused
+        with self.assertRaises(mcp.ToolError) as error:
+            self.call("set_properties", **EDIT)
+        self.assertEqual(error.exception.details["code"], "delivery_unknown")
+        self.http.assert_called_once()
+        self.assertEqual(self.game.window.sent, [])
 
     def test_the_preflight_and_the_reply_belong_to_one_session(self):
         for backend in ("plugin", "studio"):

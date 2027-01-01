@@ -789,6 +789,20 @@ def _reply_shape(text):
     return f"text, {len(text)} characters on {len(text.splitlines())} lines"
 
 
+def _unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Duplicate StudioMCP field")
+    return data
+
+
+def _invalid_number(_):
+    raise ValueError("Invalid StudioMCP number")
+
+
+_MCP_JSON = _json.JSONDecoder(object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+
+
 def tool_value(name, result, *, tolerant=False):
     """One object from a tools/call result: structured content, JSON text, a result nested in the text,
     or the bulleted get_studio_state text. Anything else is refused without quoting the reply."""
@@ -810,7 +824,7 @@ def tool_value(name, result, *, tolerant=False):
                 continue
             return studio_session.read_state(value) if tolerant and name == "get_studio_state" else value
         try:
-            parsed = _json.loads(value)
+            parsed = _MCP_JSON.decode(value)
         except (ValueError, RecursionError) as error:
             if name != "get_studio_state":
                 raise RuntimeError(f"Invalid StudioMCP tool JSON for {name} ({_reply_shape(value)})") from error
@@ -954,7 +968,7 @@ class StudioMCP:
                 if total > self.MAX_BYTES:
                     raise RuntimeError("StudioMCP request response byte limit exceeded")
                 try:
-                    message = _json.loads(line.decode("utf-8"))
+                    message = _MCP_JSON.decode(line.decode("utf-8"))
                 except (ValueError, RecursionError) as error:
                     raise RuntimeError("StudioMCP sent invalid JSON") from error
                 self._remaining(deadline, method)
@@ -1136,6 +1150,9 @@ class _StudioAccess:
         self.tools = {tool["name"]: tool for tool in tools}
         if len(self.tools) != len(tools) or "list_roblox_studios" not in self.tools or not _complete_listing(catalog):
             raise _StudioBlocked("Cannot verify the StudioMCP tool list. Check Studio before retrying.")
+        for name in ("list_roblox_studios", "get_studio_state"):
+            if name in self.tools:
+                studio_session.policy(self.tools[name])
         studio_session.validate(self.tools["list_roblox_studios"], {})
         for name in ("get_studio_state", "save_place"):
             if name in self.tools and "studio_id" not in studio_session.schema(self.tools[name])[0]:
@@ -1191,7 +1208,7 @@ class _StudioAccess:
             if row.get("mode") != "Edit":
                 raise _StudioBlocked(_CHECK_PLAY)
         try:
-            playing, models = studio_session.play_state(row if probe else {}, state)
+            playing, models = studio_session.play_state(row if probe else {}, state, requested="Edit")
         except ValueError as error:
             raise _StudioBlocked(_CHECK_PLAY) from error
         if playing:
@@ -1261,6 +1278,10 @@ def mcp_save(place, place_id, notes=None, *, progress=None, before_save=None, _a
             raise RuntimeError("Unrecognized StudioMCP save response")
         if status in ("Saved", "NotNeeded"):
             studio_session.check_identity(saved, row, _cloud_id)
+            if (saved.get("receipt_confirmed", True) is not True or saved.get("unconfirmed_receipt", False) is not False
+                    or saved.get("safe_to_close", True) is not True or saved.get("proof")
+                    or saved.get("via", "studio-mcp") != "studio-mcp"):
+                raise RuntimeError("Unconfirmed Studio save receipt")
             if saved.get("version") is not None and (type(saved["version"]) is not int or saved["version"] <= 0):
                 raise RuntimeError("Invalid Studio save version")
             if status == "Saved" and saved.get("version") is None:
@@ -2529,7 +2550,8 @@ def _mac_start_page(target, mcp, client):
     mine = [row for row in rows if row.get("pid") == target.pid]
     if not mine and len(rows) == 1 and "pid" not in rows[0]:
         mine = rows
-    return len(mine) == 1 and studio_session.start_page(mine[0])
+    return (len(mine) == 1 and studio_session.start_page(mine[0])
+            and studio_session.session_fields(mine[0]).get("responsive", True) is True)
 
 
 def _wait_for_exit(workspace, place, selection, wait, report):

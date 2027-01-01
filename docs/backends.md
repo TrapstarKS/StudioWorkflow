@@ -17,6 +17,7 @@ A Studio window, a Team Create connection and an inventory are different kinds o
 | Edit tree, search or selected properties | Current observer or negotiated plugin, eligible Studio MCP, then a saved copy on transport failure | `source`, `age_seconds`, returned paths and values |
 | Inspect Play | Studio MCP with a unique target and verified window | `target`, `temporary` and pinned `studio_id`. A runtime read cannot fall back to a file |
 | Change an instance | One writable observer, plugin or verified Studio MCP Edit | Check the specific fields in the same editor. In Studio check `undo_step`. A live result cannot prove a save |
+| Copy a subtree | `routes.operations.clone` in Edit. Studio can copy verified scripts. The observer accepts trees without scripts | Inspect `path`, `cloned_from`, descendants and any script observations. Check the separate undo evidence |
 | Execute code | Observer scratch with `read_only: true`, or separately confirmed live code via observer or Studio MCP | Verify scratch isolation or inspect actual effects. Code can fail after an earlier change |
 | Deliver scripts | Bridge and a complete Edit inventory | Compare file hash, identity, operation and observation. Check conflicts before resuming |
 | Run an independent test | Headless `play_test` with a disposable `file` or authorized `source: "saved"`. Live export requires the observer | Keep the exact `run_id`, source, overlay paths, errors and assertions |
@@ -27,7 +28,7 @@ A denial by an editor ends the request. No automatic route publishes, forces a d
 
 ## A short editing session
 
-In an authorized disposable workspace, use one alias per request. Replace the example paths with current ones. The following CLI calls use the same handlers as the MCP tools. The short MCP tool `instances` uses actions `tree`, `find`, `get`, `set`, `create` and `delete`.
+In an authorized disposable workspace, use one alias per request. Replace the example paths with current ones. The following CLI calls use the same handlers as the MCP tools. The short MCP tool `instances` uses actions `tree`, `find`, `get`, `set`, `create`, `clone` and `delete` for these operations.
 
 ```sh
 studioworkflow call find_instances '{"place":"lobby","under":"Workspace.Map","class":"BasePart","name":"Door","properties":["Anchored"],"limit":6}'
@@ -41,11 +42,23 @@ studioworkflow call set_properties '{"place":"lobby","backend":"plugin","path":"
 studioworkflow call get_instance '{"place":"lobby","backend":"plugin","path":"Workspace.Map.Door","properties":["Anchored"]}'
 ```
 
-`if_properties` compares the representation returned by the Studio executor, including values rounded to three decimals. A difference, an unreadable property or an incompatible backend refuses the change. It does not protect against a replacement with identical values. Use one `set_properties` per conditional edit. For independent edits, `edits` accepts up to 100. `Name` renames, `Parent` moves, `Tags` sets the list, and `Attributes` applies named changes. Check instance references by their current paths. Resolve ambiguous siblings before editing. Use [script creation from files](workflow.md#create-scripts-from-new-files) to keep source and identity checks. There is no standalone clone operation or remote Studio undo.
+`if_properties` compares the representation returned by the Studio executor, including values rounded to three decimals. A difference, an unreadable property or an incompatible backend refuses the change. It does not protect against a replacement with identical values. Use one `set_properties` per conditional edit. For independent edits, `edits` accepts up to 100. `Name` renames, `Parent` moves, `Tags` sets the list, and `Attributes` applies named changes. Check instance references by their current paths. Resolve ambiguous siblings before editing. Use [script creation from files](workflow.md#create-scripts-from-new-files) to keep source and identity checks.
+
+### Copy a subtree
+
+Read the original and its intended parent. Check the active Edit session and obtain approval for this exact copy. For example, in a disposable place where the plugin advertises both `instances` and `instance_clone`, use this request for one approved copy.
+
+```sh
+studioworkflow call clone_instance '{"place":"lobby","backend":"plugin","path":"Workspace.Map.Door","parent":"Workspace.Map","name":"SideDoor","confirm":true}'
+```
+
+The short tool is `instances` with `action: "clone"`. Without `parent` or `name` the copy keeps the corresponding original value. Use `expect` to pin the editor or session. The call accepts a single source, with no property overrides. Leave `backend` at `auto` or choose `plugin`, `studio` or `observer`. No route can clone into Play or another place.
+
+The whole tree must be archivable. Select a destination outside that tree. Both Studio routes compare script source with editor text and require valid, unique `ScriptGuid` values. The executor refuses a copy if Studio reuses a GUID. The [observer](kiustudio-integration.md#cloning-in-edit) refuses trees containing scripts. Check [the returned paths](mcp.md#clone-an-instance) in the same editor. A new sibling with the same name can change the original path too. Inspect both trees and verify references separately.
 
 ## Plugin transport
 
-The installer includes the static `studio_instances.luau` executor inside the Studio plugin. The generated plugin and Studio MCP use the same Luau implementation. The plugin accepts only a fixed set of structured operations. It never evaluates submitted Luau. Delete requires confirmation. A Studio recording must start before a plugin edit. A failed commit cannot confirm a change. Studio MCP can operate without a distinct recording. Check `undo_step` before relying on Studio Undo. Remote `undo` is specific to the observer's shared history.
+The installer includes the static `studio_instances.luau` executor inside the Studio plugin. The generated plugin and Studio MCP use the same Luau implementation. The plugin accepts only a fixed set of structured operations. It never evaluates submitted Luau. Clone and delete each require confirmation. A Studio recording must start before a plugin edit. A failed commit cannot confirm a change. Studio MCP can operate without a distinct recording. Check `undo_step` before relying on Studio Undo. Remote `undo` is specific to the observer's shared history.
 
 ```mermaid
 sequenceDiagram
@@ -64,9 +77,10 @@ sequenceDiagram
     B-->>C: Result or delivery state
 ```
 
-- Both the listener and the inventory must offer `instances`. Old plugins keep their script protocol. The optional Rust listener also needs the matching [helper contract](../core/README.md). A listener change waits for in-flight instance writes.
+- Both the listener and the inventory must offer `instances`. Cloning also needs the session capability `instance_clone`. Old plugins keep their script protocol. The optional Rust listener also needs the matching [helper contract](../core/README.md). A listener change waits for in-flight instance writes.
 - The queue is stored in SQLite, limited to 16 pending requests per place and one handed out at a time. Workers return promptly. A long poll can wake the plugin. Only a matching Edit heartbeat can take the request. The handout is committed durably and excluded from cached heartbeat replies. Repeated heartbeats cannot replay a write.
 - The client sends a request once and polls its ID. Budgets are 10 seconds for reads and 20 for edits, with a protocol ceiling of 30. Cancelling can retire queued work. Once dispatched, an interrupted wait cannot establish rollback. Refresh, epoch change or disconnect invalidates the previous inventory's work.
+- A result delayed beyond the dispatch deadline can still settle a timed-out write for 120 seconds after expiry. The original place, session, epoch, inventory and ID must still match. An expired or replaced owner cannot confirm it. A late reply never reopens refused requests. A new ID cannot override an unknown result for an identical edit in the same inventory.
 - A per-place file lock coordinates Studio MCP Edit calls with queue admission and dispatch across clients. The bridge checks the lock again before handout. A direct Studio edit, save or close cannot overtake a pending or uncertain plugin edit in that inventory. No database transaction spans the Studio call. This does not lock a user's manual edits.
 - Queue payloads can contain script source. Keep the workspace state private. Compaction removes expired reply bodies after a grace period of 120 seconds, in bounded batches. A compact write record keeps the ID, request fingerprint, operation, state and outcome to prevent re-enqueue. The public history omits request bodies, raw replies, fingerprints and session identifiers.
 
@@ -84,7 +98,7 @@ When a plugin edit is pending or uncertain in the current inventory, status show
 Use a disposable authorized test place and a second distinct place. Keep production data, publishing, account changes and paid services outside the test.
 
 1. [Update](setup.md#update) the host, plugin and skill. Verify the installed copies with `doctor`. Check a complete inventory and the place ID. Exercise plugin reads with Studio MCP unavailable. Try an old plugin separately and verify `sync_only`.
-2. In Edit, create a disposable folder and part with `create_instance`. Read properties, attributes and tags, then change one value manually. Check that a stale `if_properties` refuses and that a fresh one applies. Check the Studio recording and the owner's Undo. With permission, verify a move, rename, reference and confirmed deletion on the fixture.
+2. In Edit, create a disposable folder and part with `create_instance`. Read properties, attributes and tags, then change one value manually. Check that a stale `if_properties` refuses and that a fresh one applies. With specific approval, clone the folder and compare both returned paths and descendant counts. Check the Studio recording and the owner's Undo. For an approved script copy, verify that a distinct GUID was assigned and both files appear in the inventory. Record a refusal if the editor reuses an ID. With permission, verify a move, rename, reference and confirmed deletion on the fixture.
 3. Open a script in the Studio editor, make overlapping edits on both sides and inspect the conflict. Check a local file delivery with `finish` and compare the editor text. Create a new script under a verified parent with `apply(create=true)`. Confirm the observed hash and RunContext.
 4. Use two MCP clients and two windows. Verify that a pinned call reaches only its Place ID. A busy or ambiguous window must refuse a mutation. Lose a reply in an isolated test harness and check the receipt and number of executions. Keep the other client's session alive.
 5. With approval start Play. List windows and DataModels. Read a known runtime-only object with `target` and `studio_id`, inspect Output and verify the same object is absent in Edit. Do not interrupt the test. After the owner ends it, wait for a fresh Edit inventory before new delivery.
@@ -110,6 +124,29 @@ Linux x86-64, Python 3.12.14, SQLite 3.53.1, folder watch disabled. Three runs p
 
 Median CPU time for a single change fell from 3.65–4.53 ms to 1.67–2.17 ms. Verify used 33.76–36.63 ms before and 10.53–11.40 ms during integration. Both inventory ranges overlap. In the last pair the first inventory was slower (5,705 ms versus 4,495 ms) and the repeat took 1,776 ms versus 1,829 ms. No consistent speedup was measured for full inventories. These are local development measurements, sensitive to machine load and storage. They do not measure Studio, network, a private engine, rendering or hundreds of thousands of instances. The [scale tests](../tests/test_bridge_scale.py) also check cache invalidation, path collisions and work per edit.
 
+### Initial inventory after the follow-up audit
+
+The plugin filters scripts one service at a time and reuses each encoded row for sizing and transmission. The bridge takes a shorter path only for a new place with absent `Files` and `Source` trees, empty script, base, identity, operation and lease tables for that place, validated paths and an open transaction. It checks those tables once, groups disk work by directory, syncs editable files and preserves history and the search index. A returning inventory reads in bounded groups. Existing files and held paths retain the normal conflict checks.
+
+The first import must never replace a file created concurrently. On Windows the initial rename fails if the file exists. On POSIX the bridge uses hard links or an exclusive rename on supported volumes. If neither is available, or if the folder changes mid-write, inspect local files and the failed inventory before continuing. A failed transaction can leave complete files on disk. The next inventory compares them before any update.
+
+A separate set of six runs compared the tree immediately before this audit (including the earlier integration above) with the audited implementation, in the same order and environment as above. These are medians of three runs per side. The repeated queries use the median of 20 calls in each run. The bridge receives synthetic records directly, so these measurements exclude plugin work, HTTP and Studio.
+
+| Local operation, ms | Before audit | After audit | Change |
+| --- | ---: | ---: | ---: |
+| First inventory, elapsed | 4,703 | 2,967 | −36.9% |
+| First inventory, CPU | 8,403 | 6,132 | −27.0% |
+| Repeated inventory, elapsed | 1,704 | 1,387 | −18.6% |
+| Repeated inventory, CPU | 2,013 | 1,775 | −11.8% |
+| First scan | 374.28 | 349.73 | −6.6% |
+| Search | 11.31 | 10.70 | −5.3% |
+| Wait with other changes | 13.63 | 12.86 | −5.6% |
+| Verify | 11.24 | 10.74 | −4.4% |
+| Idle scan | 10.49 | 10.88 | +3.7% |
+| Single change | 2.59 | 2.77 | +7.1% |
+
+The initial inventory took 4,691–4,771 ms before and 2,862–2,974 ms after. Idle scans and single updates took slightly longer in these samples. CPU time for one update was similar at 2.016 and 2.007 ms. Small differences can vary with filesystem and host load.
+
 ## Large tree check
 
-Run `python tests/turn.py -- python tests/measure_instances.py` with Lune on PATH. [The fixture](../tests/measure_instances.py) creates 400 folders with 500 children each and checks the last child's exact path, the scan count and absence of truncation. With Lune 0.10.5 the executor scanned 200,400 descendants and returned one result (167 characters in the JSON reply). The Lune process took 5,727 ms in one run. This includes building and dumping the entire simulated tree, outside the reply. Studio frame times and real network latency remain unmeasured.
+Run `python tests/turn.py -- python tests/measure_instances.py` with Lune on PATH. [The fixture](../tests/measure_instances.py) creates 400 folders with 500 children each and checks the last child's exact path, the scan count and absence of truncation. With Lune 0.10.5 the executor scanned 200,400 descendants and returned one result (167 characters in the JSON reply). The Lune process took 5,762 ms in the follow-up audit. This includes building and dumping the entire simulated tree, outside the reply. Studio frame times and real network latency remain unmeasured.

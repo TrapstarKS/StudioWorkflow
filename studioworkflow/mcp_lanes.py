@@ -88,7 +88,7 @@ READS = {"status", "search", "read_script", "read", "place_diff", "changes", "ve
          "history"}
 OBSERVER_READS = {"explorer", "get_instance", "find_instances"}
 PLACE_WRITES = {"apply", "hold", "change", "connect", "pause_sync", "set_properties", "create_instance",
-                "delete_instance"}
+                "clone_instance", "delete_instance"}
 # Any other action of these tools is a write. The first name is the default action.
 CLOUD_READS = {"game_passes": ("list", "get"), "developer_products": ("list", "get"),
                "datastore": ("list_stores", "list", "get"), "bans": ("list", "get"),
