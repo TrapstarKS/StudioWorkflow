@@ -664,7 +664,9 @@ mod observer {
         status.studio_check(&checks, StudioLook::Unknown);
         assert_eq!(status.finish_if_studio_blocks(StudioLook::Unknown), Some(5));
         let saved: Value = serde_json::from_slice(&std::fs::read(&status.file).unwrap()).unwrap();
-        assert_eq!(saved["studio_check"], told);
+        // Parse both timestamps through JSON to compare them at the same precision.
+        let expected: Value = serde_json::from_slice(&serde_json::to_vec(&told).unwrap()).unwrap();
+        assert_eq!(saved["studio_check"], expected);
         // An answer that never came is not explained by the one before it.
         status.studio_check(&checks, StudioLook::Open);
         assert!(status.value["studio_check"]["studios"].is_null());
