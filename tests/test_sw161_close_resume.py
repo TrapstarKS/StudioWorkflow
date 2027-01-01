@@ -22,6 +22,7 @@ class ResumeCase(fixtures.PluginCase):
         self.enterContext(patch.object(recovery, "_supported", return_value=True))
         self.images = {42: ("studioworkflow-tc.exe", self.now - 20)}
         self.identity = self.enterContext(patch.object(recovery, "_identity", side_effect=self.images.get))
+        self.enterContext(patch.object(mcp, "process_identity", side_effect=self.images.get))
         self.studios = self.enterContext(patch.object(recovery, "_studios", return_value=set()))
         self.verify = self.enterContext(patch.object(recovery, "_verified_observer", return_value="verified"))
         self.spawn = self.enterContext(patch.object(mcp, "spawn"))

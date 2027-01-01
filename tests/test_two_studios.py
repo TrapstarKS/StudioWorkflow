@@ -533,11 +533,14 @@ class TwoStudios(resume.ResumeCase):
         self.game()
         self.post("/disconnect")
         self.quit()
+        self.images[self.child.pid] = self.tc["exe"], self.now + 0.1
         self.tick(0.1)
+        self.assertEqual(mcp.observer_launch(self.ws, "main")["pid"], self.child.pid)
         self.open("plugin-b", 19, 1)
         self.status(pid=43, session="tc2b1234-s0", started=self.now + 0.2, state="studio-open",
                     exit_reason="studio_open", exit_code=4, ended=self.now + 1)
         self.child.returncode = self.child.poll.return_value = 4
+        self.images.pop(self.child.pid)
         self.tick(1.5)
         self.assertEqual(self.recovery.bound["main"].session, "plugin-b")
         self.at(2)
@@ -545,6 +548,7 @@ class TwoStudios(resume.ResumeCase):
         self.quit(19)
         self.tick(2.5)
         self.assertEqual(self.spawn.call_count, 2)
+        self.assertFalse((self.ws.state / "tc-main.launch.json").exists())
 
     def test_an_observer_that_left_in_doubt_ends_the_attempt_and_not_the_next_one(self):
         self.game()
