@@ -497,7 +497,7 @@ class FileSearch:
             return excerpt(text, finders, [find(path, lowered) is not None for find in finders])
 
         watch = self.local_files.watch
-        verify_hits = watch is not None and getattr(watch, "mac", False)
+        verify_hits = getattr(watch, "mac", False) is True
         identities, pool, opened = wanted(), None, 0
         try:
             while batch := list(itertools.islice(identities, 64)):
