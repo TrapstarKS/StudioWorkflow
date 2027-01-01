@@ -1295,6 +1295,9 @@ mod observer {
         let (edits, server, written) = (model.edits.take().unwrap(), model.server.clone(), model.written.clone());
         let network = std::thread::spawn(move || {
             assert!(matches!(edits.recv().unwrap(), LiveEdit::Attribute { id: 20, name, .. } if name == "Count"));
+            // Both edits must be queued before the mock disconnects with only Count written.
+            let next = edits.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(next, LiveEdit::Attribute { id: 20, name, .. } if name == "Label"));
             written.store(1, Ordering::Release);
             server.send(LiveEvent::Disconnected("closed by peer: error 1099511628036".into())).unwrap();
         });
