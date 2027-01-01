@@ -19,6 +19,7 @@ def status(value, arguments):
     if not isinstance(value.get("places"), dict):
         return value
     kept = {key: item for key, item in value.items() if key not in STATUS_EXTRAS}
+    kept["places"] = {place: brief_routes(row) for place, row in value["places"].items()}
     versions = value.get("versions") or {}
     known = {versions.get(name) for name in ("loaded", "installed", "bridge")} - {None}
     if versions.get("restart_required") is not False or len(known) > 1:
@@ -37,6 +38,17 @@ def status(value, arguments):
             kept[name] = value[name]
     omitted = [name for name in STATUS_EXTRAS if name in value and name not in kept]
     return {**kept, "more": f"mode=full: {', '.join(omitted)}"} if omitted else kept
+
+
+def brief_routes(row):
+    if not isinstance(row, dict) or not isinstance(row.get("routes"), dict):
+        return row
+    routes = row["routes"]
+    operations = routes.get("operations", {})
+    keys = ("read", "runtime_read", "write", "sync")
+    return {**row, "routes": {"authority": routes.get("authority"),
+                              "operations": {k: operations[k] for k in keys if k in operations},
+                              "more": "mode=health or full"}}
 
 
 def verify_sync(value, arguments):

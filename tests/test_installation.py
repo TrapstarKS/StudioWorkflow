@@ -29,7 +29,9 @@ class InstallationTests(unittest.TestCase):
         self.plugins = self.directory / "plugins"
         self.resources = self.directory / "resources"
         self.resources.mkdir()
-        (self.resources / "observer.luau").write_text("local config = __WORKFLOW_CONFIGURATION__\n", encoding="utf-8")
+        (self.resources / "observer.luau").write_text(
+            "local config = __WORKFLOW_CONFIGURATION__\n-- __WORKFLOW_INSTANCES__\n", encoding="utf-8")
+        (self.resources / "studio_instances.luau").write_text("return 1\n", encoding="utf-8")
         (self.resources / "skill").mkdir()
         (self.resources / "skill/SKILL.md").write_text("# StudioWorkflow\nUse the recorded command.\n", encoding="utf-8")
         (self.resources / "skill/pages").mkdir()
@@ -63,15 +65,17 @@ class InstallationTests(unittest.TestCase):
     def test_plugin_state_detects_an_outdated_plugin_and_update_refreshes_it(self):
         self.configure()
         self.assertEqual(installation.plugin_state(self.root)["current"], True)
-        (self.resources / "observer.luau").write_text("-- newer\nlocal config = __WORKFLOW_CONFIGURATION__\n", encoding="utf-8")
-        self.assertEqual(installation.plugin_state(self.root)["current"], False)
-        with patch.object(installation, "plugin_directory", return_value=self.plugins):
-            result = installation.update(self.root, restart=False)
-        self.assertTrue(result["plugin_updated"])
-        self.assertIn("Reopen", result["next"])
-        self.assertEqual(installation.plugin_state(self.root)["current"], True)
-        self.assertIn("-- newer", (self.plugins / installation._plugin_name(
-            json.loads((self.root / "studio-workflow.json").read_text())["installation_id"])).read_text())
+        for name in ("observer.luau", "studio_instances.luau"):
+            with self.subTest(name=name):
+                path = self.resources / name
+                path.write_text(f"-- newer {name}\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
+                self.assertFalse(installation.plugin_state(self.root)["current"])
+                with patch.object(installation, "plugin_directory", return_value=self.plugins):
+                    result = installation.update(self.root, restart=False)
+                self.assertTrue(result["plugin_updated"])
+                self.assertIn("Reopen", result["next"])
+                self.assertTrue(installation.plugin_state(self.root)["current"])
+                self.assertIn(f"-- newer {name}", Path(result["plugin"]).read_text(encoding="utf-8"))
 
     def test_restart_bridge_leaves_a_stopped_bridge_alone(self):
         workspace, _ = self.configure()

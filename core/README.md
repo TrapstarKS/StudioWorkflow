@@ -57,6 +57,11 @@ for external writers as well. A missed filesystem event is covered by a full sca
 The lightweight authenticated probe is `GET /health?status=0`. The complete `/health` response remains
 available. Changes to a plugin's protocol are gated by the capabilities negotiated at snapshot start.
 
+For structured instance requests, check for `instances` in both the bridge's `/health?status=0` routes
+and the current Edit session's capabilities. The listener and installed Python helper must both support
+the routes. A request wakes that place's poll. Only the first successful delivery includes the request
+in a heartbeat. After a lost answer, check the original ID through `/instance/status` and never repeat the edit.
+
 ## Default rollout
 
 Keep `DEFAULT_CORE` in `studioworkflow/supervisor.py` at `"python"` until the protocol and supervisor

@@ -1,5 +1,4 @@
-"""One instance call, whoever has the place open. A read asks the Team Create observer, then the Studio window of
-this place, then the last saved copy. A write goes to the editor that owns the place and to no other.
+"""One instance call, whoever has the place open. Only a read can try another source when a transport fails.
 
 mcp.py runs as __main__ in the server, so its functions pass their own module as `host`."""
 
@@ -17,14 +16,14 @@ import threading
 import time
 import urllib.error
 
-from . import edit_owner, instance_paths
+from . import capabilities, edit_owner, instance_paths
+from .instance_guards import check_if_properties, identified
 
 
 SCRIPT = Path(__file__).with_name("studio_instances.luau")
 MARK = "StudioWorkflow:"
-OBSERVER, STUDIO, SAVED, EXPORT = "observer", "studio", "saved_version", "last_export"
+OBSERVER, PLUGIN, STUDIO, SAVED, EXPORT = "observer", "plugin", "studio", "saved_version", "last_export"
 # The observer answers a request it could not start with an error too. Any other error is its answer.
-NOT_STARTED = "no operation started"
 NOT_WRITABLE = "has not confirmed a writable session"  # between two heartbeats, for an instant
 STUDIO_TURN_SECONDS = 10  # a read waits this long for another call that uses the same Studio connection
 
@@ -35,7 +34,9 @@ class Answered(Exception):
 
 def stamped(result, source, age, **details):
     head = {"source": source, "age_seconds": age, **details}
-    return {**head, **result} if isinstance(result, dict) else {**head, "result": result}
+    if not isinstance(result, dict):
+        return {**head, "result": result}
+    return {**head, **{key: value for key, value in result.items() if key not in head}}
 
 
 def short(error):
@@ -94,9 +95,16 @@ def whole(value, default, low, high):
     return max(low, min(high, int(value))) if type(value) in (int, float) and value == value else default
 
 
-def studio_code(operation, fields, place_id):
+def studio_request(operation, fields, place_id):
     request = studio_fields(operation, fields)
-    request.update(op=operation, place_id=str(place_id), writes=operation in ("set", "create", "delete"))
+    request.update(op=operation, place_id=str(place_id), writes=operation in capabilities.EDITS)
+    return request
+
+
+def studio_code(operation, fields, place_id, *, target="Edit"):
+    request = studio_request(operation, fields, place_id)
+    if target != "Edit":
+        request["datamodel_type"] = target
     # A JSON string is a valid Luau string once the inner text has no raw control character.
     text = json.dumps(json.dumps(request, ensure_ascii=False, allow_nan=False), ensure_ascii=False)
     return f"local REQUEST = {text}\n{SCRIPT.read_text(encoding='utf-8')}"
@@ -147,25 +155,33 @@ def studio_answer(reply):
         except (ValueError, RecursionError):
             break
         if isinstance(answer, dict) and type(answer.get("ok")) is bool:
-            if not answer["ok"]:
-                error = Answered(str(answer.get("error"))[:1000])
-                error.restored = answer.get("restored") is True
-                raise error
-            if isinstance(answer.get("result"), dict):
-                return answer["result"]
+            return unpack(answer)
     raise ValueError("Studio's answer was cut or not understood. Ask for less with path, depth or limit")
 
 
-def ask_studio(host, game, place, code, *, settle, edit_only=False):
-    """What execute_luau returned from the Edit DataModel of this place's window. Every check of studio_call applies.
+def unpack(answer):
+    if isinstance(answer, dict):
+        if answer.get("ok") is False and isinstance(answer.get("error"), str):
+            error = Answered(answer["error"][:1000])
+            error.restored = answer.get("restored") is True
+            raise error
+        if answer.get("ok") is True and isinstance(answer.get("result"), dict):
+            return answer["result"]
+    raise ValueError("Studio did not return an instance result")
+
+
+def ask_studio(host, game, place, code, *, settle, edit_only=False, target="Edit", studio_id=None, before_send=None):
+    """What execute_luau returned from this place's window. Every check of studio_call applies.
     With edit_only nothing leaves while Studio is in Play. An error that carries `sent` came after the code left."""
-    call = {"tool": "execute_luau", "place": place, "arguments": {"code": code, "datamodel_type": "Edit"}}
-    return host.dispatch_studio(game, call, settle=settle, edit_only=edit_only, reads=not edit_only)
+    call = {"tool": "execute_luau", "place": place, "arguments": {"code": code, "datamodel_type": target}}
+    if studio_id is not None:
+        call["arguments"]["studio_id"] = studio_id
+    return host.dispatch_studio(game, call, settle=settle, edit_only=edit_only, reads=not edit_only, before_send=before_send)
 
 
 def settle_seconds(view):
     """Studio can list a place late, which is worth waiting for only when its plugin was heard."""
-    return 1.5 if view.source == edit_owner.PLUGIN and view.state in ("ready", "play", "refreshing") else 0
+    return 1.5 if view and view.source == edit_owner.PLUGIN and view.state in ("ready", "play", "refreshing") else 0
 
 
 # --- reads ---
@@ -192,7 +208,7 @@ def refused_by_observer(error):
     """Its answer about what was asked, not about the observer. A 503 or a 504 is about its queue."""
     cause = error.__cause__
     return (isinstance(cause, urllib.error.HTTPError) and cause.code not in (503, 504)
-            and NOT_STARTED not in str(error).casefold())
+            and not never_started(error) and observer_refusal(error, 400) != "observer stopping. no operation started")
 
 
 def reason(error):
@@ -207,7 +223,8 @@ def ask_observer(host, game, place, operation, fields):
         try:
             return game.live(place, operation, **fields)
         except host.ToolError as error:
-            busy = getattr(error.__cause__, "code", None) == 503 or "expired request" in str(error).casefold()
+            busy = getattr(error.__cause__, "code", None) == 503 or (
+                never_started(error) and "expired request" in str(error).casefold())
             if not busy or time.monotonic() >= until or host.CALLS.gave_up():
                 raise
         time.sleep(BUSY_PAUSE)
@@ -239,69 +256,115 @@ def listed(items, paths):
                                   "call, with fewer properties if one instance is large."} if left else {})}
 
 
-def read(host, game, place, operation, fields):
-    """Every source only reads, so one that ends in the middle gives way to the next."""
+def read_observer(host, game, place, operation, fields):
     def observer(fields):
         if host.CALLS.gave_up():
             raise host.ToolError("cancelled")
         return ask_observer(host, game, place, operation, fields)
 
+    if "paths" in fields:
+        return several(fields, observer, lambda error: reason(error) if refused_by_observer(error) else None)
+    return observer(fields)
+
+
+def read_studio(host, game, place, operation, fields, view, target, studio_id):
+    if not studio_running():
+        raise host.ToolError("not running")
+    turn = studio_turn(game)
+    if not turn.acquire(timeout=STUDIO_TURN_SECONDS):
+        raise host.ToolError("another call is using it")
     try:
-        if "paths" in fields:
-            answer = several(fields, observer, lambda error: reason(error) if refused_by_observer(error) else None)
-        else:
-            answer = observer(fields)
-        return stamped(answer, OBSERVER, 0)
-    except host.ToolError as error:
-        if refused_by_observer(error) or not isinstance(game, host.Game) or host.CALLS.gave_up():
-            raise
-        absent = error
-    tried = [f"Observer: {getattr(absent, 'detail', None) or short(absent)}"]
-    if studio_running():
-        turn = studio_turn(game)
-        if not turn.acquire(timeout=STUDIO_TURN_SECONDS):
-            tried.append("Studio: another call is using it")
-        else:
-            try:
-                code = studio_code(operation, fields, game.place_id(place))
-                settle = settle_seconds(edit_owner.read(game, place))
-                with answer_within(game, READ_SECONDS):
-                    result = studio_answer(ask_studio(host, game, place, code, settle=settle))
-                return stamped(filled(result, operation, fields), STUDIO, 0)
-            except Answered as error:
-                if not str(error).startswith(OTHER_PLACE):
-                    raise host.ToolError(f"Studio: {error}") from error
-                tried.append(f"Studio: {short(error)}")
-            except (host.ToolError, RuntimeError, ValueError, OSError) as error:
-                if host.CALLS.gave_up():
-                    raise
-                tried.append(f"Studio: {short(error)}")
-            finally:
-                turn.release()
-                # Another call may use this Studio now: giving up on the saved copy must not close it.
-                host.CALLS.on_give_up(lambda: None)
-    else:
-        tried.append("Studio: not running")
-    try:
-        return read_saved(host, game, place, operation, fields, tried)
-    except Answered as error:
-        raise host.ToolError(f"Saved copy: {error}. {'. '.join(tried)}.") from error
-    except (host.ToolError, RuntimeError, ValueError, OSError, KeyError) as error:
-        tried.append(f"Saved copy: {short(error)}")
-    raise host.ToolError(f"{absent} Nothing else could answer. {'. '.join(tried[1:])}.") from absent
+        code = studio_code(operation, fields, game.place_id(place), target=target)
+        with answer_within(game, READ_SECONDS):
+            return studio_answer(ask_studio(host, game, place, code, settle=settle_seconds(view),
+                                            target=target, studio_id=studio_id))
+    finally:
+        turn.release()
+        # Another call may use this Studio now: giving up on the saved copy must not close it.
+        host.CALLS.on_give_up(lambda: None)
+
+
+def read(host, game, place, operation, fields, *, backend="auto", target="Edit", studio_id=None, session=None,
+         expected_view=None):
+    """A transport failure can give way to the next source. A refusal about the instance is final."""
+    from . import mcp_plugin
+    if operation not in capabilities.READS:
+        raise host.ToolError("Only tree, find and get can use the instance read routes.")
+    view = edit_owner.read(game, place) if isinstance(game, host.Game) else None
+    routes = capabilities.plan(view, operation, backend=backend, target=target, studio_id=studio_id).require(host.ToolError)
+    if (session and (not view or view.session != session)) or (expected_view and view != expected_view):
+        raise edit_owner.refusal(None, host.ToolError, code="edit_owner_changed")
+    tried = []
+    for route in routes:
+        if host.CALLS.gave_up():
+            raise host.ToolError("cancelled")
+        label = "Saved copy" if route == "saved" else route.capitalize()
+        try:
+            if route == OBSERVER:
+                return stamped(read_observer(host, game, place, operation, fields), OBSERVER, 0)
+            if route == "saved":
+                return read_saved(host, game, place, operation, fields, tried)
+            if route == PLUGIN:
+                payload = studio_request(operation, fields, game.place_id(place))
+                result = unpack(mcp_plugin.exchange(host, game, place, view, payload))
+            else:
+                result = read_studio(host, game, place, operation, fields, view, target, studio_id)
+            extra = {"target": target, "temporary": True} if target != "Edit" else {}
+            if route == PLUGIN:
+                extra["edit_session"] = view.session
+            if studio_id is not None:
+                extra["studio_id"] = studio_id
+            return stamped(filled(result, operation, fields), route, 0, **extra)
+        except Answered as error:
+            if route != STUDIO or not str(error).startswith(OTHER_PLACE):
+                earlier = f". {'. '.join(tried)}." if route == "saved" and tried else ""
+                raise host.ToolError(f"{label}: {error}{earlier}") from error
+            tried.append(f"{label}: {short(error)}")
+        except (host.ToolError, RuntimeError, ValueError, OSError, KeyError, mcp_plugin.Unavailable,
+                mcp_plugin.Unknown) as error:
+            if host.CALLS.gave_up():
+                raise host.ToolError("cancelled") from error
+            if route == OBSERVER and (refused_by_observer(error) or not isinstance(game, host.Game) or len(routes) == 1):
+                raise
+            if isinstance(error, host.StudioRefusal) or route == PLUGIN and isinstance(error, host.ToolError):
+                raise
+            tried.append(f"{label}: {getattr(error, 'detail', None) or short(error)}")
+    raise host.ToolError(". ".join(tried) + ".")
+
+
+def entries_of(result, operation, count):
+    """A batch can stop early on the read limit or after a write that could not be restored."""
+    entries = result.get("results")
+    if (not isinstance(entries, list) or not 1 <= len(entries) <= count
+            or type(result.get("undo_step", False)) is not bool):
+        raise ValueError("Studio's answer did not have the results")
+    for index, item in enumerate(entries):
+        if not isinstance(item, dict) or type(item.get("ok")) is not bool:
+            raise ValueError("Studio returned an invalid batch entry")
+        if item["ok"]:
+            value = item.get("result")
+            if not isinstance(value, dict) or operation != "get" and not identified(operation, value):
+                raise ValueError("Studio did not identify the instance")
+        elif not isinstance(item.get("error"), str):
+            raise ValueError("Studio did not explain the failed batch entry")
+        elif operation != "get" and item.get("restored") is not True and index + 1 != len(entries):
+            raise ValueError("Studio reported more edits after an unknown result")
+    return entries
 
 
 def filled(result, operation, fields):
     """The observer's shape: an object for no properties, and null for a name the instance does not have."""
     if "paths" in fields:
-        if not isinstance(result.get("results"), list) or not result["results"]:
-            raise ValueError("Studio's answer did not have the results")
+        entries = entries_of(result, operation, len(fields["paths"]))
         return listed([filled(entry["result"], operation, {}) if entry["ok"] else
                        {"path": path, "error": str(entry.get("error"))[:300]}
-                       for path, entry in zip(fields["paths"], result["results"])], fields["paths"])
+                       for path, entry in zip(fields["paths"], entries)], fields["paths"])
     if operation == "get":
+        result = dict(result)
         properties = result.get("properties") if isinstance(result.get("properties"), dict) else {}
         missing = result.pop("missing", None) or []
+        if not isinstance(missing, list):
+            raise ValueError("Studio returned an invalid list of missing properties")
         result["properties"] = {**properties, **{name: None for name in missing if isinstance(name, str)}}
     return result
 
@@ -554,10 +617,34 @@ def one_session(host, game):
     return own
 
 
+def observer_refusal(error, status):
+    cause = error.__cause__
+    if isinstance(cause, urllib.error.HTTPError) and cause.code == status:
+        return re.sub(r" Observer elapsed: \d+ ms\.$", "", str(error)).removesuffix(".")
+
+
+def queue_refusal(error):
+    """The two 503 replies of api::submit. A timeout after dispatch is a 504."""
+    return observer_refusal(error, 503) in (
+        "Observer queue full or closed; no operation started",
+        "Observer queue timed out",
+        "Observer queue timed out. Check the sync bridge and observer status before retrying",
+    )
+
+
 def never_started(error):
-    """The observer took the request and answered that it did nothing. A 503 is not that answer."""
-    said = str(error).casefold()
-    return (getattr(error.__cause__, "code", None) == 400 and (NOT_STARTED in said or NOT_WRITABLE in said))
+    """Match the complete refusal. An instance name can contain the same words."""
+    writable = f"This Team Create observer is read-only or the bridge {NOT_WRITABLE}"
+    return observer_refusal(error, 400) in (
+        "Expired request or changed Team Create session; no operation started",
+        "Request overlapped a Team Create save; no operation started",
+        "Team Create session unavailable; no operation started",
+        "Team Create session unavailable or request expired; no operation started",
+        "Sync bridge unavailable or refreshing. Check status and connect without take_over. No operation started",
+        "Sync bridge unavailable or refreshing. No operation started",
+        "Sync bridge refreshing. No operation started",
+        writable, writable + "; pass read_only=true to run the code on a scratch copy",
+    )
 
 
 def to_observer(host, game, place, operation, fields):
@@ -572,37 +659,59 @@ def to_observer(host, game, place, operation, fields):
         time.sleep(BUSY_PAUSE)
 
 
-def write(host, game, place, operation, fields, studio=None):
-    """The editor is chosen before the edit leaves. From then on it is neither repeated nor sent elsewhere. studio takes
-    the place of write_studio."""
-    try:
+def write_via(host, game, place, operation, backend, observer, studio, *, conditional=False, read_only=False):
+    """Game.live verifies the observer itself, including when the bridge is offline for a scratch run.
+    Only NotLive, before any edit, can leave the choice of a Studio transport open."""
+    view = edit_owner.read(game, place) if isinstance(game, host.Game) else None
+    choice = capabilities.plan(view, operation, backend=backend, conditional=conditional, read_only=read_only)
+    if view and (backend == OBSERVER or view.ready):
+        choice.require(host.ToolError)
+    window = view and view.ready and view.source == edit_owner.PLUGIN
+    if not conditional and (backend == OBSERVER or backend == "auto" and not window):
+        if view and read_only:
+            edit_owner.require_expected(view, OBSERVER, getattr(game, "expected", None), host.ToolError, NOT_SENT)
+        try:
+            return observer()
+        except host.NotLive:
+            if backend == OBSERVER or view is None:
+                raise
+    source, = choice.require(host.ToolError)
+    if source == OBSERVER:
+        if read_only:
+            raise host.ToolError(f"read_only needs the observer's scratch copy, which Studio does not have. {NOT_SENT}")
+        raise edit_owner.refusal(view, host.ToolError, code="edit_owner_changed", note=NOT_SENT)
+    edit_owner.require_expected(view, STUDIO, getattr(game, "expected", None), host.ToolError, NOT_SENT)
+    return studio(source, view)
+
+
+def write(host, game, place, operation, fields, studio=None, *, backend="auto", expected_view=None):
+    """An edit in one editor. A Studio request can outlast the caller and be handed over to its job."""
+    conditional = "if_properties" in fields
+    if conditional:
+        try:
+            check_if_properties(fields["if_properties"])
+        except ValueError as error:
+            raise host.ToolError(f"{error}. {NOT_SENT}") from error
+
+    def observer():
         result = to_observer(host, game, place, operation, fields)
         return {**result, "source": OBSERVER} if isinstance(result, dict) else result
-    except host.NotLive as error:  # raised before anything is sent
-        if not isinstance(game, host.Game) or operation not in ("set", "create", "delete", "run"):
-            raise
-        absent = error
-    return (studio or write_studio)(host, game, place, operation, fields, absent)
+
+    def window(source, view):
+        if expected_view and view != expected_view:
+            raise edit_owner.refusal(None, host.ToolError, code="edit_owner_changed", note=NOT_SENT)
+        return (studio or write_studio)(host, game, place, operation, fields, backend=source, view=view)
+
+    return write_via(host, game, place, operation, backend, observer, window, conditional=conditional,
+                     read_only=operation == "run" and fields.get("read_only") is True)
 
 
-def write_studio(host, game, place, operation, fields, absent):
-    """The edit goes to the open Studio, because `absent` says that no observer has the place."""
-    expected = getattr(game, "expected", None)
-    game = getattr(game, "shared", None) or game  # a connection opened from the copy would stay open, one for each edit
-    if operation == "run" and fields.get("read_only"):
-        raise host.ToolError(f"{absent} read_only needs the observer's scratch copy, which Studio does not have. "
-                             f"{NOT_SENT}") from absent
-    view = edit_owner.read(game, place)
-    if view.state == "play":
-        raise host.ToolError(f"{IN_PLAY}. {NOT_SENT} For a temporary change in the running test use studio_call "
-                             "execute_luau with arguments.datamodel_type.") from absent
-    if view.state in ("recovering", "unverified", "refreshing") or view.source == edit_owner.OBSERVER and view.ready:
-        raise edit_owner.refusal(view, host.ToolError, code="edit_owner_changed", note=NOT_SENT) from absent
-    edit_owner.require_expected(view, STUDIO, expected, host.ToolError, NOT_SENT)
+def send_studio(host, game, place, operation, fields, view):
+    """Only Studio MCP runs code. A lost answer after dispatch can never justify a second request."""
     if not studio_running():
         raise host.ToolError(f"No editor has this place open. {NOT_SENT} An instance edit is not kept for later, "
                              "unlike a script file. connect joins without Studio, and studio action=open opens it. "
-                             "Ask before either.") from absent
+                             "Ask before either.")
     host.refuse_while_closing(game, place)
     host.refuse_unsettled_save(game, place)
     other = None
@@ -613,49 +722,93 @@ def write_studio(host, game, place, operation, fields, absent):
             code = studio_code(operation, fields, game.place_id(place))
     except ValueError as error:
         raise host.ToolError(f"{error}. {NOT_SENT}") from error
+
+    def check_owner():
+        if host.CALLS.gave_up():
+            raise edit_owner.refusal(None, host.ToolError, code="cancelled", note=NOT_SENT)
+        latest = edit_owner.read(game, place)  # an observer can have joined while this call waited for its turn
+        if latest != view:
+            raise edit_owner.refusal(latest, host.ToolError, code="edit_owner_changed", note=NOT_SENT)
+
     turn = take_turn(host, game)
-    left = False
-    latest = edit_owner.read(game, place)  # an observer can have joined while this call waited for its turn
-    if (latest.state, latest.session) != (view.state, view.session):
-        turn.release()
-        raise edit_owner.refusal(latest, host.ToolError, code="edit_owner_changed", note=NOT_SENT) from absent
     try:
-        reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True)
-        left = True
+        check_owner()
+        try:
+            reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True,
+                               before_send=check_owner)
+        except (host.ToolError, RuntimeError, ValueError, OSError) as error:
+            if getattr(error, "sent", False):
+                raise unknown(host, game, place, error) from error
+            if getattr(error, "details", None):
+                raise
+            raise host.ToolError(f"{short(error)}. {NOT_SENT}") from error
+        if edit_owner.read(game, place) != view:
+            raise unknown(host, game, place, ValueError("The Edit session changed during the request"))
         if other and other in json.dumps(reply, default=str):
             error = Answered("this window has another place open now")
             error.restored = True
             raise error
-        result = reply if operation == "run" else studio_answer(reply)
-    except Answered as error:
-        if not getattr(error, "restored", False):
-            raise unknown(host, game, place, error) from error
-        raise host.ToolError(f"Studio: {error}. Nothing was changed.") from error
-    except (host.ToolError, RuntimeError, ValueError, OSError) as error:
-        if left or getattr(error, "sent", False):
-            raise unknown(host, game, place, error) from error
-        raise host.ToolError(f"{short(error)}. {NOT_SENT}") from error
+        return reply if operation == "run" else studio_answer(reply)
     finally:
         turn.release()
+
+
+def send_plugin(host, game, place, operation, fields, view, request_id):
+    from . import mcp_plugin
+    if operation not in capabilities.EDITS:
+        raise host.ToolError(f"The plugin does not run code. {NOT_SENT}")
+    try:
+        request = studio_request(operation, fields, game.place_id(place))
+        if operation == "delete":
+            request["confirm"] = True  # tool_delete_instance already required the caller's confirmation
+        answer = mcp_plugin.exchange(host, game, place, view, request, request_id=request_id)
+    except (ValueError, mcp_plugin.Unavailable) as error:
+        raise host.ToolError(f"Plugin: {short(error)}. {NOT_SENT}") from error
+    except mcp_plugin.Unknown as error:
+        raise unknown(host, game, place, error, request_id) from error
+    return unpack(answer)
+
+
+def write_studio(host, game, place, operation, fields, *, backend, view):
+    """Both transports run the same instance operations and leave the same undo step in Studio."""
+    game = getattr(game, "shared", None) or game  # the shared game owns the Studio MCP connection
+    request_id = secrets.token_hex(16) if backend == PLUGIN else None
+    try:
+        if request_id:
+            reply = send_plugin(host, game, place, operation, fields, view, request_id)
+            result = {**reply, "instance_request_id": request_id}
+        else:
+            result = send_studio(host, game, place, operation, fields, view)
+    except Answered as error:
+        if not getattr(error, "restored", False):
+            raise unknown(host, game, place, error, request_id) from error
+        raise host.ToolError(f"{backend.capitalize()}: {error}. Nothing was changed.") from error
+    except ValueError as error:
+        raise unknown(host, game, place, error, request_id) from error
     if "batch" in fields:
         return result
     host.LIVE_EDITS[(str(game.root), place)] = time.time()
     if operation == "run":
-        return {"result": result, "source": STUDIO,
-                "note": STUDIO_NOTE + " The undo tool does not reach what the code did there."}
+        return {"result": result, "source": STUDIO, "server_confirmed": False,
+                "delivery": {"status": "returned", "retry_safe": False},
+                "note": "Studio returned a result. Check what changed in Edit. The undo tool does not reach this code."}
+    if not identified(operation, result):
+        raise unknown(host, game, place, ValueError("Studio did not identify the changed instance"), request_id)
     unverified = result.pop("unverified_properties", None) or []
-    undo = result.pop("undo_step", None) is True
+    undo = result.get("undo_step") is True
     verdict = {"ok": not unverified, "local_ok": True, "server_confirmed": False,
+               "undo_step": undo,
                "delivery": {"status": "applied_in_studio", "retry_safe": False},
                "note": STUDIO_NOTE + (" Ctrl+Z in Studio undoes it." if undo else "")}
     if unverified:
         verdict["unverified_properties"] = unverified
         verdict["warnings"] = ["Some properties read back differently. Inspect unverified_properties."]
-    return {**verdict, **result, "source": STUDIO}
+    return {**verdict, **{key: value for key, value in result.items() if key not in verdict}, "source": backend}
 
 
-def unknown(host, game, place, cause):
+def unknown(host, game, place, cause, request_id=None):
     host.LIVE_EDITS[(str(game.root), place)] = time.time()
-    error = host.ToolError(f"{UNKNOWN} Studio: {short(cause)}.")
-    error.details = UNKNOWN_DETAILS
+    label = "Plugin" if request_id else "Studio"
+    error = host.ToolError(f"{UNKNOWN} {label}: {short(cause)}.")
+    error.details = {**UNKNOWN_DETAILS, "instance_request_id": request_id} if request_id else UNKNOWN_DETAILS
     return error

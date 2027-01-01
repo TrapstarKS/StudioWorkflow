@@ -4,7 +4,7 @@ Roblox scripts as local files, kept in sync with Roblox Studio.
 
 [Install](#install) · [Setup and configuration](docs/setup.md) · [Install on a Mac](docs/mac.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
-StudioWorkflow mirrors observed scripts as local `.luau` files. Its Python bridge works with either the Studio plugin or the [Team Create observer](docs/mcp.md#team-create-observer). **With Studio closed, the observer already joins Team Create and exchanges edits directly.** It uses the signed-in Studio account. Automatic sync can send eligible files when the bridge has a fresh Edit inventory.
+StudioWorkflow mirrors observed scripts as local `.luau` files. Its Python bridge works with either the Studio plugin or the [Team Create observer](docs/mcp.md#team-create-observer). The same [instance tools](docs/backends.md) can inspect and edit an open Studio through the updated plugin, even without Studio MCP. With Studio closed, the observer can join Team Create using the signed-in Studio account. See [compatibility before and after](docs/compatibility.md) and [engine requirements](docs/kiustudio-integration.md). Automatic sync can send eligible files when the bridge has a fresh Edit inventory.
 
 Before each file write to Studio the bridge checks that the script is still the version you edited. If two people change it, the bridge can merge or report a conflict. For an active Studio playtest, see [Which targets are available during Play?](#targets-during-play).
 
@@ -15,6 +15,11 @@ flowchart LR
     Observer <-->|same bridge protocol| Bridge
     Bridge <--> Files[studio/place/Files]
     Files <--> Editor[Editor or coding agent]
+    Agent[CLI or MCP] --> Router{Place and capability}
+    Router -->|Structured Edit requests| Bridge
+    Router -->|Team Create| Observer
+    Router -->|Verified window or runtime| StudioMCP
+    Router -->|Read only| Copy[Saved copy]
     Bridge --> State[Observed source, index and history]
 ```
 
@@ -22,7 +27,7 @@ flowchart LR
 
 | Part | What you get | Needs |
 | --- | --- | --- |
-| Studio plugin and bridge | Two-way script sync, search, bounded reads, checkout and apply, three-way merge, source history | Roblox Studio, Python 3.11+ |
+| Studio plugin and bridge | Two-way script sync, search, checkout, merge, script history and structured DataModel operations | Roblox Studio, Python 3.11+ |
 | Agent integration | A skill for Claude Code and Codex, and an MCP server with tools for status, sync, Studio control and the Studio console | Claude Code or another MCP client |
 | Open Cloud tools | Packages, publishing, server restarts, data stores, game passes, products, badges, bans, Luau on a Roblox server | An Open Cloud API key |
 | Offline tools (`tools/`) | `check_syntax` compiles scripts, `rbxl_query` reads place and model files | Matching native tools or Rust |
@@ -128,9 +133,18 @@ If the plugin did not load, see [setup](docs/setup.md#the-plugin-does-not-load).
 
 Start with `status` for your place. Use `{"mode":"health"}` where supported or CLI `studioworkflow status --mode health`. Check the [loaded schema](docs/mcp.md#cli-and-mcp-coverage), versions, bridge and active session. Use full MCP `status` for tool paths, conflicts and pending delivery. A Studio window on another place does not change who owns Edit here. Reuse a healthy observer whether Studio is running or closed.
 
+Check `places[alias].routes.operations` for the available reads and writes. An authorized `connect` reuses a verified window or a current observer. It can report access while sync still waits for Edit. Keep the current session open. `studio-open` will refuse to displace an observer.
+
+For example, inspect a door and, **only with permission to edit it**, anchor it if it still has the value you saw. These calls use the short MCP names through the CLI. The conditional write needs the updated plugin or Studio MCP. Read it back on the same live source. Saving is separate.
+
+```sh
+studioworkflow call instances '{"action":"get","place":"lobby","path":"Workspace.Door","properties":["Anchored"]}'
+studioworkflow call instances '{"action":"set","place":"lobby","path":"Workspace.Door","if_properties":{"Anchored":false},"properties":{"Anchored":true}}'
+```
+
 If the owner opens or closes this place, [follow the verified session](docs/studio.md#work-alongside-the-owner). [Automatic recovery](docs/studio.md#after-a-manual-close) requires a verified handoff and proof that the identified Studio process exited. A possible conflict with any place in the same universe stops the observer even on the first rejoin. During Play or uncertainty, preserve queues and holds, label cached reads and work outside the mirror. After a handoff or Play, require matching identity, place, session, epoch and a new complete Edit inventory. Never take over, force a disconnect or rejoin on heartbeat loss.
 
-On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` has no such limit: while an open Studio may have the place it answers `waiting` with the PID, and [joins by itself](docs/studio.md#after-a-manual-close) later. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
+On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` can identify a matching Studio MCP window even without the plugin. If the observer reports `waiting`, let it [check again](docs/studio.md#after-a-manual-close) by itself. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
 
 Read and edit the files under `studio/<alias>/Files/` with any tool. With automatic sync and a ready Edit inventory, the bridge normally sends a saved file about a second and a half later. Changes from Studio arrive in the same files.
 
@@ -185,6 +199,8 @@ Authorize the exact target and action before changing live state. Use literal `c
 ### Targets during Play
 
 **Edit may be unavailable during Play.** Leave the test running. In StudioWorkflow, use [`studio_tools` and `studio_call`](docs/mcp.md#target-a-running-studio) to check the tool schema, identify the responsive window with `list_roblox_studios` and inspect `get_studio_state`. Pin the verified `arguments.studio_id`. Stop if the session, mode or target is unclear.
+
+For a structured inspection use `get_instance`, `find_instances` or `explorer` with `target: "Server"` or `target: "Client"` and the verified `studio_id`. This needs Studio MCP and an unambiguous target. A runtime read never substitutes Edit or a file.
 
 If Studio lists only Server and Client, `multi_edit` cannot change the project. Authorized `execute_luau` experiments on an explicitly available Server or Client are temporary. Read back the same target. Keep proposed source changes outside the synced tree until the owner ends Play. Never take over the session or copy a runtime experiment into Edit automatically.
 
@@ -276,7 +292,7 @@ Logs are in `GAME_FOLDER/.studio-workflow/` (`serve.log`, `supervisor.log`, `lau
 
 The observer connects directly to the local bridge on `127.0.0.1`, bypassing proxy settings.
 
-The [Team Create observer](docs/mcp.md#team-create-observer) reports `bridge_error`, its last failed exchange with the bridge. The Studio plugin has no such field. The MCP tools `status` and `connect` show it under `observer`, and the observer records it in `.studio-workflow/tc-ALIAS.json`. CLI `status` omits `bridge_error`. The next successful exchange clears it.
+The [Team Create observer](docs/mcp.md#team-create-observer) reports `bridge_error`, its last failed exchange with the bridge. The Studio plugin has no such field. The MCP tools `status` and `connect` show it under `observer`, and the observer records it in `.studio-workflow/tc-ALIAS.json`. Plain CLI `status` omits `bridge_error`. Use `status --mode health` for observer diagnostics. The next successful exchange clears it.
 
 With `bridge_error`, a verified live observer advertising `offline_reads: true` still supports [limited session reads](docs/mcp.md#read-the-observer-during-a-bridge-error) and disposable Luau probes with `read_only: true`. Writes and exports stay blocked. A local result cannot prove bridge recovery or delivery.
 
@@ -286,6 +302,8 @@ With `bridge_error`, a verified live observer advertising `offline_reads: true` 
 If the observer has an invalid session lease, resolve it with the other sessions before reconnecting. After a `bridge_error`, wait for a fresh, complete Edit inventory: `wait-ready --place ALIAS` on the CLI, or `ready` in MCP `status`. Then check the operation, the observed source and the instance identity (CLI `operation ID`, MCP `history` with `operation`) before any `apply`. A write that expired as `not_delivered` may already have a new operation from automatic sync, listed in the file's `history`: inspect that one instead of applying again. Never resend an `uncertain` write, force it or remove history. See [observer transport](docs/workflow.md#team-create-observer-transport).
 
 ## Update
+
+For this checkout, [update the Python package, workspace plugin and agent skills](docs/setup.md#update), then reload MCP and the plugin when safe. Until a new inventory advertises instance access, script sync can work without the plugin route. **No new native release is implied by this checkout.**
 
 `studioworkflow update --binaries` previews native repair. Applying the repair requires `--confirm`.
 

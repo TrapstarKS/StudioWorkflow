@@ -21,10 +21,10 @@ def same(tool, *actions):
 
 # {short tool: (description, default action, {action: (tool, fields it sets)})}. No actions: the tool as it is.
 SHORT = {
-    "status": ("Call first. Bridge, plugin, observer, pending edits and what to do next. mode=health is the quick form.",
+    "status": ("Call first. Per-place routes, editor, sync and pending edits. mode=health is the quick form.",
                None, {}),
     "read": ("Scripts of a place, read only. action: read (default: path or paths, start, lines), search (query), "
-             "changes, diff (since), history (path or operation), syntax (paths). The files are also under "
+             "changes, diff (since), history (path, operation or instances=true), syntax (paths). The files are also under "
              "studio/<place>/Files.", "read", {
                  "read": ("read_script", {}), "search": ("search", {}), "changes": ("changes", {}),
                  "diff": ("place_diff", {}), "history": ("history", {}), "syntax": ("check_syntax", {})}),
@@ -35,13 +35,13 @@ SHORT = {
                  "apply": ("apply", {}), "pause": ("pause_sync", {"paused": True}),
                  "unpause": ("pause_sync", {"paused": False}), "checkpoint": ("checkpoint", {})}),
     "sync": ("action: wait (default: once, with every saved path in paths; only in_sync and applied are delivered), "
-             "finish (last call: syntax, delivery and proof; save=true saves once), verify (all files), connect (join Team "
-             "Create without Studio), disconnect. The last two need the user's approval.", "wait", {
+             "finish (last call: syntax, delivery and proof; save=true saves once), verify (all files), connect (reuse Studio or join "
+             "Team Create), disconnect. The last two need the user's approval.", "wait", {
                  "wait": ("wait_synced", {}), "finish": ("finish", {}), "verify": ("verify_sync", {}), "connect": ("connect", {}),
                  "disconnect": ("disconnect", {})}),
-    "instances": ("The place in the observer, Studio or closed: read source and age_seconds. action: tree (default), get "
-                  "(path, paths), find (name, class), set (path, properties or edits), create (parent, class or edits), "
-                  "delete (paths), undo, redo (every agent shares it: undo_history). Never repeat an unknown edit.",
+    "instances": ("Read source and age_seconds. Pin target and studio_id for Play reads. Actions include tree (default), "
+                  "get, find, set (properties, optional if_properties), create, delete (confirm), undo, redo and "
+                  "undo_history (shared by every agent). Never repeat an unknown edit.",
                   "tree", {
                       "tree": ("explorer", {}), "get": ("get_instance", {}), "find": ("find_instances", {}),
                       "set": ("set_properties", {}), "create": ("create_instance", {}),
@@ -209,6 +209,9 @@ _EXAMPLES = {
     "play_test": {"file": "sample.rbxl", "mode": "check", "seconds": 3, "report": "verdict"},
     "read_script": {"path": "Example.luau", "lines": 20},
     "search": {"query": "GetService", "limit": 5},
+    "get_instance": {"path": "Workspace.Door", "properties": ["Anchored"], "backend": "plugin"},
+    "set_properties": {"path": "Workspace.Door", "if_properties": {"Anchored": False}, "properties": {"Anchored": True}},
+    "find_instances": {"class": "Part", "under": "Workspace", "target": "Client", "limit": 10},
     "rbxl_query": {"file": "sample.rbxl", "action": "tree", "limit": 20},
 }
 

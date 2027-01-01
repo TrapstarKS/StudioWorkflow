@@ -20,7 +20,7 @@ pub fn retry() -> Reply {
 }
 
 fn busy(request: &Value) -> Reply {
-    if request["action"] != "/console"
+    if !matches!(request["action"].as_str(), Some("/console" | "instance_client"))
         && request["payload"]["protocol_version"].as_u64().is_some_and(|v| v >= 2) {
         retry()
     } else {

@@ -87,11 +87,46 @@ class URLContracts:
     def test_auth_and_lock(self):
         self.assertEqual(self.request("/health", authenticated=False)[0], 401)
         self.assertEqual(self.request("/changes", {}, authenticated=False)[0], 401)
+        for path in ("/instance/request", "/instance/status", "/instance/result"):
+            self.assertEqual(self.request(path, {}, authenticated=False)[0], 401)
+            self.assertEqual(self.request(path, {})[0], 409 if path == "/instance/result" else 400)
         self.assertEqual(self.request("/unknown")[0], 404)
         self.assertEqual(self.request("/wakeup")[0], 503)
         self.assertEqual(self.request("/console", {})[0], 400)
         with self.assertRaises(WorkspaceUnavailable):
             make_server(self.workspace)
+
+    def test_instance_delivery_and_receipt(self):
+        self.assertIn("instances", self.request("/health?status=0")[1]["routes"])
+        snapshot = dict(protocol=3, snapshot_id="edit")
+        start = self.post("/snapshot/start", count=0, capabilities=["instances", "poll"], **snapshot)
+        self.assertIn("instances", start["capabilities"])
+        self.post("/snapshot/finish", **snapshot)
+        with self.workspace.connect() as db:
+            inventory = db.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
+        identity = dict(place="main", session="observer-1", epoch=1, inventory_id=inventory, id="a" * 32)
+        edit = dict(op="set", path="Workspace.Door", properties={"Anchored": True}, place_id="1", writes=True)
+        request = dict(identity, payload=edit, timeout_seconds=20)
+        generation = self.post("/poll", protocol=3, generation=0, wait_seconds=0)["generation"]
+        poll = dict(protocol=3, generation=generation, wait_seconds=0)
+        self.assertFalse(self.post("/poll", **poll)["work"])
+        self.assertEqual(self.request("/instance/request", request),
+                         (200, dict(ok=True, id=identity["id"], state="queued")))
+        self.assertTrue(self.post("/poll", **poll)["work"])
+        self.assertNotIn("instance_request", self.post("/heartbeat", protocol=3))
+        fetch = dict(protocol=3, instances=True, request_id="fetch")
+        job = self.post("/heartbeat", **fetch)["instance_request"]
+        self.assertEqual((job["id"], job["payload"]), (identity["id"], edit))
+        self.assertNotIn("instance_request", self.post("/heartbeat", **fetch))
+        self.assertEqual(self.request("/instance/status", identity)[1]["state"], "delivered")
+        self.assertFalse(self.post("/poll", **poll)["work"])
+        reply = dict(ok=True, result={"path": edit["path"], "changed": ["Anchored"]})
+        result = dict(protocol=3, request_id="result", id=job["id"], reply=reply)
+        ack = self.post("/instance/result", **result)
+        self.assertEqual(self.post("/instance/result", **result), ack)
+        self.assertEqual(self.request("/instance/status", identity),
+                         (200, dict(ok=True, id=job["id"], state="completed", reply=reply)))
+        self.assertNotIn("instance_request", self.post("/heartbeat", protocol=3, instances=True))
 
     def test_negotiated_inventory_and_ordered_receipts(self):
         caps = ["manifest", "operation_batch", "poll"]
@@ -497,6 +532,24 @@ bridge.Workspace.note_busy_request = _note_busy
 bridge.Workspace.poll_probe = _probe
 bridge.Workspace.poll_closed = _closed
 """, encoding="utf-8")
+
+
+@unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
+class LegacyHelperContracts(RustServer, unittest.TestCase):
+    auto_sync = False
+    request = URLContracts.request
+
+    def test_older_python_package_cannot_offer_instance_routes(self):
+        self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        instrument_package(self.package)
+        with (self.package / "studioworkflow/__init__.py").open("a", encoding="utf-8") as init:
+            init.write('bridge.ROUTES = ["poll", "wait", "wake"]\n')
+        URLContracts.setUp(self)
+        self.assertNotIn("instances", self.request("/health?status=0")[1]["routes"])
+        start = self.post("/snapshot/start", protocol=3, snapshot_id="edit", count=0,
+                          capabilities=["poll", "instances"])
+        self.assertEqual(start["capabilities"], ["poll"])
+        self.assertEqual(self.request("/instance/request", {})[0], 409)
 
 
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")

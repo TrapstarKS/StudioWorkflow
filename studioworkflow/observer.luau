@@ -6,7 +6,9 @@ local StudioTestService = game:GetService("StudioTestService")
 local pluginVersion = "1.8.7"
 local configuration = __WORKFLOW_CONFIGURATION__
 
-local placeName = configuration.places[tostring(game.PlaceId)]
+local placeId = game.PlaceId
+local placeNumber = string.format("%.0f", placeId)
+local placeName = configuration.places[placeNumber]
 
 local CONSOLE_BATCH = 200
 local CONSOLE_BUFFER = 2000
@@ -15,8 +17,9 @@ local INVENTORY_SLICE_SECONDS = 0.005
 -- After this long an inventory stops yielding and finishes at once: at a very low frame rate the slices
 -- would otherwise delay the next heartbeat toward the bridge's stale-observer timeout.
 local INVENTORY_YIELD_LIMIT_SECONDS = 3
-local CAPABILITIES = { "operation_batch", "poll" }
+local CAPABILITIES = { "operation_batch", "poll", "instances" }
 local OPERATION_BATCH = 16
+local MAX_INSTANCE_SECONDS = 30
 local MANIFEST_BYTES = 400000
 local POLL_SECONDS = 6
 -- Checked once a second, so with a poll open a heartbeat leaves every two seconds.
@@ -270,6 +273,17 @@ local function transportCode(message)
 end
 
 local function httpRequest(endpoint, payload, requestTimeout)
+    local body
+    if endpoint == "/instance/result" then
+        local encoded, text = pcall(HttpService.JSONEncode, HttpService, payload)
+        if encoded and #text <= 768 * 1024 then
+            body = text
+        else
+            local reason = if encoded then "Instance reply exceeds 768 KiB" else "Could not encode the instance reply"
+            payload.reply = { ok = false, error = reason, restored = false }
+        end
+    end
+
     return {
         Url = configuration.endpoint .. endpoint,
         Method = "POST",
@@ -278,7 +292,7 @@ local function httpRequest(endpoint, payload, requestTimeout)
             ["Content-Type"] = "application/json",
             ["X-Studio-Workflow-Key"] = configuration.key,
         },
-        Body = HttpService:JSONEncode(payload),
+        Body = body or HttpService:JSONEncode(payload),
     }
 end
 
@@ -295,7 +309,7 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
     payload.plugin_transport_error = if reporting then reporting.code else nil
 
     local requestTimeout = if endpoint == "/snapshot/finish" then 55 else 8
-    local requestDeadline = if endpoint == "/snapshot/finish" then 120 else 55
+    local requestDeadline = if endpoint == "/snapshot/finish" then 120 elseif endpoint == "/instance/result" then 8 else 55
     local request = httpRequest(endpoint, payload, requestTimeout)
     local deadline = os.clock() + requestDeadline
     local decoded
@@ -410,6 +424,64 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
     end
 
     return decoded
+end
+
+local function executeInstances(REQUEST, checkRequest)
+    -- __WORKFLOW_INSTANCES__
+end
+
+local INSTANCE_WRITES = { tree = false, find = false, get = false, set = true, create = true, delete = true }
+local instanceAttempts = {}
+
+local function handleInstance(response, expectedEpoch)
+    local request = response.instance_request
+    if not accepted.instances or response.ok ~= true or response.complete ~= true or response.epoch ~= expectedEpoch
+        or response.restart_required or response.busy or type(request) ~= "table"
+        or type(request.id) ~= "string" or #request.id ~= 32 or not request.id:match("^[0-9a-f]+$") or instanceAttempts[request.id]
+        or request.session ~= session or request.epoch ~= expectedEpoch or request.place_id ~= placeId
+        or game.PlaceId ~= placeId then
+        return false
+    end
+
+    local now = DateTime.now().UnixTimestampMillis / 1000
+    if type(request.expires_at) ~= "number"
+        or not (now < request.expires_at and request.expires_at <= now + MAX_INSTANCE_SECONDS + 0.001) then
+        return false
+    end
+    for id, expiresAt in instanceAttempts do
+        if expiresAt <= now then
+            instanceAttempts[id] = nil
+        end
+    end
+    -- Only the answer may be retried, even if the executor raises or the result never arrives.
+    instanceAttempts[request.id] = request.expires_at
+    local payload = request.payload
+    local deadline = os.clock() + (request.expires_at - now)
+    local function checkRequest()
+        checkEpoch(expectedEpoch, true)
+        if not initialized or serverPaused or game.PlaceId ~= placeId or (payload.writes and outboundPaused)
+            or os.clock() >= deadline or DateTime.now().UnixTimestampMillis / 1000 >= request.expires_at then
+            error(obsoleteWork, 0)
+        end
+    end
+
+    local reply
+    if type(payload) ~= "table" or payload.place_id ~= placeNumber
+        or type(payload.writes) ~= "boolean" or INSTANCE_WRITES[payload.op] ~= payload.writes
+        or (payload.op == "delete" and payload.confirm ~= true) then
+        reply = { ok = false, error = "Invalid instance request or missing confirmation", restored = true }
+    elseif payload.writes and response.outbound_paused ~= false then
+        reply = { ok = false, error = "Outbound delivery is paused", restored = true }
+    else
+        checkRequest()
+        local executed, answer = pcall(executeInstances, payload, checkRequest)
+        checkRequest()
+        reply = if executed and type(answer) == "table" then answer
+            else { ok = false, error = "Instance request interrupted", restored = false }
+    end
+
+    post("/instance/result", { id = request.id, reply = reply }, expectedEpoch, true)
+    return true
 end
 
 local function pollOnce(expectedEpoch)
@@ -1686,6 +1758,7 @@ task.spawn(function()
                 local response = post("/heartbeat", {
                     operation_chunks = true,
                     package_exports = true,
+                    instances = accepted.instances,
                     operation_limit = if accepted.operation_batch then OPERATION_BATCH else nil,
                 }, expectedEpoch, true)
                 local syncWarning = table.concat(response.sync_issues or {}, "\n")
@@ -1703,6 +1776,10 @@ task.spawn(function()
                 if not outboundPaused and response.operations and #response.operations > 0 then
                     applyOperations(response.operations, expectedEpoch)
                     handled += #response.operations
+                end
+
+                if response.instance_request and handleInstance(response, expectedEpoch) then
+                    handled += 1
                 end
 
                 for _, request in response.package_exports or {} do

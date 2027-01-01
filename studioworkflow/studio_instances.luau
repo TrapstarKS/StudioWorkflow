@@ -1,15 +1,20 @@
--- Answers one instance request of the MCP server in the Edit DataModel of an open Studio, in the shape of the
--- observer API. The server puts `local REQUEST = "<json>"` in front of this file.
-local ChangeHistoryService = game:GetService("ChangeHistoryService")
+-- Studio MCP supplies a JSON string. The plugin embeds this body with a decoded REQUEST and a non-yielding guard.
 local HttpService = game:GetService("HttpService")
 
 local MARK = "StudioWorkflow:"
 local SCAN_BATCH = 20000 -- instances between yields, so that a large place does not freeze Studio
-local HIDDEN_SERVICES = { CoreGui = true, CorePackages = true, StudioData = true, PluginGuiService = true }
+local MAX_FLOAT = 3.4028234663852886e38
+local HIDDEN_SERVICES = { CoreGui = true, CorePackages = true, StudioData = true, PluginGuiService = true,
+    PluginManagementService = true }
 local HIDDEN_PROPERTIES = { Source = true, Attributes = true, AttributesSerialize = true, Tags = true,
     ScriptGuid = true, Name = true, Parent = true, ClassName = true }
 
-local request = HttpService:JSONDecode(REQUEST)
+local embedded = type(REQUEST) == "table"
+local envelope = if embedded then REQUEST else HttpService:JSONDecode(REQUEST)
+local place, placeNumber = game.PlaceId, string.format("%.0f", game.PlaceId)
+local request = envelope
+local interrupted = false
+local mayHaveChanged = false
 local segments = {}
 local unchanged = {} -- one check for each thing that this request tried to change
 local made = {} -- what each `create` of a batch made, by its number there
@@ -17,6 +22,55 @@ local touched = nil -- the instance of the last set or create
 
 local function fail(message)
     error(message, 0)
+end
+
+local function listOf(values, kind)
+    if type(values) ~= "table" then
+        return false
+    end
+    local nextIndex = 1
+    for index, value in values do
+        if index ~= nextIndex or type(value) ~= kind then
+            return false
+        end
+        nextIndex += 1
+    end
+    return true
+end
+
+local function guard()
+    if interrupted then
+        fail("Studio request interrupted")
+    end
+    interrupted = true
+    if game.PlaceId ~= place or placeNumber ~= envelope.place_id then
+        fail(`this Studio window has place {string.format("%.0f", game.PlaceId)} open, not {envelope.place_id}`)
+    end
+    local target = envelope.datamodel_type or "Edit"
+    if embedded then
+        if target ~= "Edit" then
+            fail("the Studio plugin only accepts Edit requests")
+        end
+        checkRequest()
+    else
+        local RunService = game:GetService("RunService")
+        if target == "Edit" then
+            if not RunService:IsEdit() or envelope.writes and not game:GetService("StudioTestService").EditModeActive then
+                fail("Studio is not in the required Edit state")
+            end
+        elseif envelope.writes or RunService:IsEdit() or not (
+            target == "Server" and RunService:IsServer() or target == "Client" and RunService:IsClient()
+        ) then
+            fail("Studio runtime reads need the requested Server or Client")
+        end
+    end
+    interrupted = false
+end
+
+local function yieldScan()
+    task.wait()
+    segments = {}
+    guard()
 end
 
 local function nameOf(instance)
@@ -29,6 +83,7 @@ end
 local function isHidden(service)
     local name = nameOf(service)
     return name == nil or HIDDEN_SERVICES[name] == true or name:sub(1, 6) == "Roblox"
+        or embedded and (HIDDEN_SERVICES[service.ClassName] == true or service.ClassName:sub(1, 6) == "Roblox")
 end
 
 local function isScript(instance)
@@ -40,20 +95,19 @@ local function segmentOf(instance, parent)
     local known = segments[parent]
     if not known then
         known = {}
-        local counts, ordinals = {}, {}
         for _, child in parent:GetChildren() do
             local name = nameOf(child)
             if name then
-                counts[name] = (counts[name] or 0) + 1
-                ordinals[child] = { name, counts[name] }
+                local group = known[name] or {}
+                known[name] = group
+                table.insert(group, child)
+                known[child] = #group
             end
-        end
-        for child, entry in ordinals do
-            known[child] = if counts[entry[1]] > 1 or entry[1]:match("~%d+$") then `{entry[1]}~{entry[2]}` else entry[1]
         end
         segments[parent] = known
     end
-    return known[instance] or nameOf(instance) or "?"
+    local name = nameOf(instance) or "?"
+    return if known[instance] and (#known[name] > 1 or name:match("~%d+$")) then `{name}~{known[instance]}` else name
 end
 
 local function pathOf(instance)
@@ -75,7 +129,7 @@ local function resolve(path, start)
         if text ~= "" then
             names = text:split(".")
         end
-    elseif type(path) == "table" then
+    elseif listOf(path, "string") then
         names = path
     elseif path ~= nil then
         fail("path must be a dotted string or a list of names")
@@ -83,22 +137,30 @@ local function resolve(path, start)
 
     local current = start or game
     for index, segment in names do
-        segment = tostring(segment)
         local name, ordinal = segment:match("^(.*)~(%d+)$")
         local wanted = math.max(tonumber(ordinal) or 1, 1)
         local seen, found = 0, nil
-        for _, child in current:GetChildren() do
-            if nameOf(child) == (name or segment) then
-                seen += 1
-                if seen == wanted then
-                    found = child
-                    break
+        local known = segments[current]
+        if known then
+            local group = known[name or segment]
+            found = group and group[wanted]
+        else
+            for _, child in current:GetChildren() do
+                if nameOf(child) == (name or segment) then
+                    seen += 1
+                    if seen == wanted then
+                        found = child
+                        break
+                    end
                 end
             end
         end
         if not found then
             local parent = if index > 1 then table.concat(names, ".", 1, index - 1) else pathOf(current)
             fail(`{parent} has no child named "{name or segment}"`)
+        end
+        if embedded and (found == script or current == game and isHidden(found)) then
+            fail("the Studio plugin cannot access internal services or its own script")
         end
         current = found
     end
@@ -109,7 +171,7 @@ local function summary(instance)
     return {
         name = nameOf(instance),
         class = instance.ClassName,
-        path = pathOf(instance),
+        path = if envelope.batch and envelope.writes then nil else pathOf(instance),
         children = #instance:GetChildren(),
     }
 end
@@ -163,6 +225,10 @@ local function toJson(value)
     return tostring(value):sub(1, 200)
 end
 
+local function finite(value)
+    return type(value) == "number" and math.abs(value) < math.huge
+end
+
 local function numbers(value, count, shape)
     local list = {}
     if type(value) == "table" then
@@ -176,7 +242,7 @@ local function numbers(value, count, shape)
         end
     end
     for index = 1, count do
-        if type(list[index]) ~= "number" then
+        if not finite(list[index]) or math.abs(list[index]) > MAX_FLOAT then
             fail(`expected {shape}`)
         end
     end
@@ -246,7 +312,7 @@ end
 local function fromJson(current, value)
     local kind = typeof(current)
     if kind == "string" or kind == "boolean" or kind == "number" then
-        if type(value) ~= kind then
+        if type(value) ~= kind or kind == "number" and not finite(value) then
             fail(`expected a {kind}`)
         end
         return value
@@ -305,34 +371,54 @@ local function partsOf(value)
     return nil
 end
 
--- A clamped number is not the one that was asked for. Only what a 32-bit float loses is let through.
-local function sameValue(left, right, loose)
-    if typeof(left) ~= typeof(right) then
+-- A rounded float can verify a write, never a rollback or a precondition.
+local float = buffer.create(4)
+local function sameValue(left, right, mode)
+    if typeof(left) ~= typeof(right) or mode == "expected" and type(right) == "number" and not (math.abs(right) < 2 ^ 53) then
+        return false
+    end
+    if left == right then
+        return true
+    end
+    if typeof(left) == "table" then
+        for key, value in left do
+            if not sameValue(value, right[key], mode) then
+                return false
+            end
+        end
+        for key in right do
+            if left[key] == nil then
+                return false
+            end
+        end
+        return true
+    end
+    if mode ~= "applied" then
         return false
     end
     local kind, mine, theirs = typeof(left), partsOf(left), partsOf(right)
     if not mine or not theirs then
-        return left == right or kind ~= "string" and tostring(left) == tostring(right)
+        return false
     end
     for index, number in mine do
         local other, slack = theirs[index], 0
-        if loose and kind == "Color3" then
+        if kind == "Color3" then
             slack = 0.004 -- a part keeps 8 bits of each channel
-        elseif loose and kind == "CFrame" and index > 3 then
+        elseif kind == "CFrame" and index > 3 then
             slack = 0.002 -- the caller has a rotation with 3 decimals, and Studio makes its axes perpendicular again
         end
-        slack = math.max(slack, 0.00001 * math.max(1, math.abs(other)))
-        local both = number == other or number ~= number and other ~= other
-        if not both and not (math.abs(number - other) <= slack) then
+        if not finite(number) or not finite(other) then
+            return false
+        end
+        if math.abs(number - other) <= slack then
+            continue
+        end
+        buffer.writef32(float, 0, other)
+        if other % 1 == 0 or buffer.readf32(float, 0) ~= number then
             return false
         end
     end
     return true
-end
-
--- What Studio made of a value that was asked for.
-local function holdsValue(value, asked)
-    return sameValue(value, asked, true)
 end
 
 -- Reads
@@ -340,28 +426,35 @@ end
 local operations = {}
 
 function operations.tree()
+    if not finite(request.depth) or request.depth < 1 or request.depth > 6
+        or not finite(request.limit) or request.limit < 1 or request.limit > 2000 then
+        fail("invalid tree depth or limit")
+    end
     local start = resolve(request.path)
     local limit = request.limit
-    local count, truncated = 0, false
+    local count, scanned, truncated = 0, 0, false
 
     local function walk(parent, depth)
         local items = {}
+        -- Matching descendants also need a slot for every ancestor still on the stack.
+        local reserved = request.depth - depth
         for _, child in parent:GetChildren() do
-            if count >= limit then
+            if count + reserved >= limit then
                 truncated = true
                 break
             end
-            if parent == game and isHidden(child) then
+            if parent == game and isHidden(child) or embedded and child == script then
                 continue
             end
-            local node = summary(child)
-            if depth > 1 and node.children > 0 then
-                local nested = walk(child, depth - 1)
-                if #nested > 0 then
-                    node.items = nested
-                end
+            scanned += 1
+            if scanned % SCAN_BATCH == 0 then
+                yieldScan()
             end
-            if node.items or not request.class or child:IsA(request.class) then
+            local nested = if depth > 1 then walk(child, depth - 1) else nil
+            local hasMatches = nested and #nested > 0
+            if hasMatches or not request.class or child:IsA(request.class) then
+                local node = summary(child)
+                node.items = if hasMatches then nested else nil
                 count += 1
                 table.insert(items, node)
             end
@@ -374,6 +467,9 @@ function operations.tree()
 end
 
 function operations.find()
+    if not (request.name or request.class) or not finite(request.limit) or request.limit < 1 or request.limit > 500 then
+        fail("find needs a name or class and a limit up to 500")
+    end
     local start = resolve(request.under)
     local wanted = if request.name then request.name:lower() else nil
     local results, scanned = {}, 0
@@ -384,15 +480,13 @@ function operations.find()
             continue
         end
         local candidates = root:GetDescendants()
-        if start == game then
-            table.insert(candidates, 1, root)
-        end
-        for _, instance in candidates do
+        for index = if start == game then 0 else 1, #candidates do
+            local instance = if index == 0 then root else candidates[index]
             scanned += 1
             if scanned % SCAN_BATCH == 0 then
-                task.wait()
+                yieldScan()
             end
-            if request.class and not instance:IsA(request.class) then
+            if embedded and instance == script or request.class and not instance:IsA(request.class) then
                 continue
             end
             local name = nameOf(instance)
@@ -429,7 +523,11 @@ local function readProperty(instance, name)
     return if ok and value ~= nil then toJson(value) else nil
 end
 
+local propertiesByClass = {}
 local function savedProperties(class)
+    if propertiesByClass[class] then
+        return propertiesByClass[class], true
+    end
     local ok, listed = pcall(function()
         return game:GetService("ReflectionService"):GetPropertiesOfClass(class)
     end)
@@ -442,6 +540,7 @@ local function savedProperties(class)
             table.insert(names, property.Name)
         end
     end
+    propertiesByClass[class] = names
     return names, true
 end
 
@@ -449,8 +548,10 @@ function operations.get()
     local instance = resolve(request.path)
     local result = summary(instance)
     local names, listed = request.properties, true
-    if not names then
+    if names == nil then
         names, listed = savedProperties(instance.ClassName)
+    elseif not listOf(names, "string") then
+        fail("properties must be a list of names")
     end
 
     local properties, missing = {}, {}
@@ -468,7 +569,7 @@ function operations.get()
         result.note = "This Studio does not list the properties of a class. Name the ones to read in properties."
     end
 
-    local attributes, tags = readProperty(instance, "Attributes"), instance:GetTags()
+    local attributes, tags = properties.Attributes or readProperty(instance, "Attributes"), properties.Tags or instance:GetTags()
     if next(attributes) ~= nil then
         result.attributes = attributes
     end
@@ -476,8 +577,12 @@ function operations.get()
         result.tags = tags
     end
     if isScript(instance) then
-        local source = readProperty(instance, "Source")
-        result.source_lines = if source and source ~= "" then #source:split("\n") else 0
+        local source = properties.Source or readProperty(instance, "Source") or ""
+        local lines = if source == "" then 0 else 1
+        for _ in source:gmatch("\n") do
+            lines += 1
+        end
+        result.source_lines = lines
     end
     if instance.Parent then
         result.parent = pathOf(instance.Parent)
@@ -493,12 +598,29 @@ end
 
 local function attributeValue(value)
     if type(value) ~= "table" then
+        if type(value) == "number" and not finite(value) then
+            fail("attribute numbers must be finite")
+        end
         return value
     end
     return Vector3.new(table.unpack(numbers(value, 3, "a string, number, boolean or [x, y, z]")))
 end
 
+local function checkProperty(name)
+    if type(name) ~= "string" or name == "" or name:find("%z") then
+        fail("expected a property name")
+    end
+    local lower = name:lower()
+    if lower == "source" or lower == "scriptguid" or lower == "linkedsource" then
+        fail("edit the script file instead (studio/<place>/Files); it syncs with conflict checks")
+    end
+    if lower == "parent" and name ~= "Parent" or lower == "name" and name ~= "Name" then
+        fail("use the exact property name, Parent or Name")
+    end
+end
+
 local function planProperty(instance, name, value, cleared)
+    checkProperty(name)
     local ok, current = pcall(function()
         return instance[name]
     end)
@@ -513,51 +635,50 @@ local function planProperty(instance, name, value, cleared)
         end
         planned = result
     end
+    local oldPath = if name == "Parent" then pathOf(instance) else nil
     return {
         name = name,
         apply = function()
+            guard()
             instance[name] = planned
         end,
         revert = function()
+            guard()
             instance[name] = current
         end,
         restored = function()
-            return instance[name] == current or sameValue(instance[name], current)
+            return sameValue(instance[name], current) and (not oldPath or pathOf(instance) == oldPath)
         end,
         holds = function()
-            return holdsValue(instance[name], planned)
+            return sameValue(instance[name], planned, "applied")
         end,
-    }
-end
-
-local function sameTable(left, right)
-    for key, value in left do
-        if not sameValue(value, right[key]) then
-            return false
-        end
-    end
-    for key in right do
-        if left[key] == nil then
-            return false
-        end
-    end
-    return true
+    }, planned
 end
 
 local function planAttributes(instance, values, cleared)
     if type(values) ~= "table" then
         fail("Attributes must be an object")
     end
-    local before, planned = instance:GetAttributes(), {}
+    local before = instance:GetAttributes()
+    local planned, keys = table.clone(before), {}
+    local function validate(key)
+        if type(key) ~= "string" or #key > 100 or key:sub(1, 3) == "RBX" or not key:match("^[%w_./%-]+$") then
+            fail("invalid attribute name")
+        end
+        keys[key] = true
+    end
     for key, value in values do
+        validate(key)
         planned[key] = attributeValue(value)
     end
+    for _, key in cleared do
+        validate(key)
+        planned[key] = nil
+    end
     local function put(from)
-        for key in values do
+        for key in keys do
+            guard()
             instance:SetAttribute(key, from[key])
-        end
-        for _, key in cleared do
-            instance:SetAttribute(key, if from == planned then nil else from[key])
         end
     end
     return {
@@ -569,69 +690,64 @@ local function planAttributes(instance, values, cleared)
             put(before)
         end,
         restored = function()
-            return sameTable(instance:GetAttributes(), before)
+            return sameValue(instance:GetAttributes(), before)
         end,
         holds = function()
-            for key, value in planned do
-                if not holdsValue(instance:GetAttribute(key), value) then
-                    return false
-                end
-            end
-            return true
+            return sameValue(instance:GetAttributes(), planned, "applied")
         end,
     }
 end
 
 local function planTags(instance, tags)
-    if type(tags) ~= "table" then
-        fail("Tags must be a list")
+    if not listOf(tags, "string") then
+        fail("Tags must be a list of strings")
     end
-    for _, tag in tags do
-        if type(tag) ~= "string" then
-            fail("Each tag must be a string")
+    local function asSet(list)
+        local set = {}
+        for _, tag in list do
+            set[tag] = true
         end
+        return set
     end
-    local before = instance:GetTags()
+    local before, planned = asSet(instance:GetTags()), asSet(tags)
     local function put(wanted)
-        for _, tag in instance:GetTags() do
-            if not table.find(wanted, tag) then
+        local current = asSet(instance:GetTags())
+        for tag in current do
+            if not wanted[tag] then
+                guard()
                 instance:RemoveTag(tag)
             end
         end
-        for _, tag in wanted do
-            instance:AddTag(tag)
+        for tag in wanted do
+            if not current[tag] then
+                guard()
+                instance:AddTag(tag)
+            end
         end
     end
     return {
         name = "Tags",
         apply = function()
-            put(tags)
+            put(planned)
         end,
         revert = function()
             put(before)
         end,
         restored = function()
-            local now = instance:GetTags()
-            table.sort(now)
-            table.sort(before)
-            return sameTable(now, before)
+            return sameValue(asSet(instance:GetTags()), before)
         end,
         holds = function()
-            for _, tag in tags do
-                if not instance:HasTag(tag) then
-                    return false
-                end
-            end
-            return true
+            return sameValue(asSet(instance:GetTags()), planned)
         end,
     }
 end
 
 local function planProperties(instance, creating)
     local plan, move = {}, nil
-    local properties = request.properties or {}
-    if properties.Source ~= nil then
-        fail("edit the script file instead (studio/<place>/Files); it syncs with conflict checks")
+    local properties = request.properties
+    if type(properties) ~= "table" or not listOf(request.cleared, "string")
+        or not listOf(request.cleared_attributes, "string") then
+        fail("invalid property list")
     end
     if creating and (properties.Parent ~= nil or table.find(request.cleared, "Parent")) then
         fail("use parent instead of properties.Parent when creating an instance")
@@ -642,6 +758,9 @@ local function planProperties(instance, creating)
     if table.find(request.cleared, "Parent") then
         fail("Parent needs the path of an instance. Use delete_instance to remove one")
     end
+    if table.find(request.cleared, "Name") then
+        fail("Name must be a string")
+    end
 
     for name, value in properties do
         if name == "Attributes" then
@@ -649,9 +768,8 @@ local function planProperties(instance, creating)
         elseif name == "Tags" then
             table.insert(plan, planTags(instance, value))
         else
-            local step = planProperty(instance, name, value, false)
+            local step, parent = planProperty(instance, name, value, false)
             if name == "Parent" then
-                local parent = resolve(value)
                 if parent == instance or parent:IsDescendantOf(instance) then
                     fail("cannot parent an instance to itself or a descendant")
                 end
@@ -662,7 +780,7 @@ local function planProperties(instance, creating)
         end
     end
     for _, name in request.cleared do
-        table.insert(plan, planProperty(instance, name, nil, true))
+        table.insert(plan, (planProperty(instance, name, nil, true)))
     end
     -- Last, because moving back would put the instance after its siblings and change their ~numbers.
     if move then
@@ -672,21 +790,23 @@ local function planProperties(instance, creating)
 end
 
 local function applyPlan(plan)
-    local done, changed, unverified = {}, {}, {}
-    for _, step in plan do
+    for index, step in plan do
         -- A step that fails may have made a part of its change.
-        table.insert(done, step)
         table.insert(unchanged, step.restored)
         local ok, message = pcall(step.apply)
         if not ok then
-            for index = #done, 1, -1 do
-                pcall(done[index].revert)
+            for previous = index, 1, -1 do
+                pcall(plan[previous].revert)
             end
             segments = {}
             fail(`{step.name}: {message}`)
         end
     end
     segments = {}
+end
+
+local function verifyPlan(plan)
+    local changed, unverified = {}, {}
     for _, step in plan do
         local ok, holds = pcall(step.holds)
         table.insert(if ok and holds then changed else unverified, step.name)
@@ -694,17 +814,51 @@ local function applyPlan(plan)
     return changed, unverified
 end
 
+-- Also checked after cancelling a recording, which can take back changes by itself.
+local function isRestored()
+    segments = {}
+    for _, check in unchanged do
+        local read, same = pcall(check)
+        if not read or not same then
+            return false
+        end
+    end
+    return true
+end
+
 function operations.set()
     local instance = resolve(request.path)
     if instance == game then
         fail("path must name one instance, such as Workspace.Map.Door")
     end
-    local changed, unverified = applyPlan(planProperties(instance, false))
+    local plan = planProperties(instance, false)
+    if request.if_properties ~= nil then
+        if type(request.if_properties) ~= "table" or not next(request.if_properties) then
+            fail("if_properties must be a nonempty object")
+        end
+        for name, expected in request.if_properties do
+            checkProperty(name)
+            if not sameValue(readProperty(instance, name), expected, "expected") then
+                fail(`if_properties: {name} differs or could not be read. Read the instance again`)
+            end
+        end
+    end
+    applyPlan(plan)
+    local changed, unverified = verifyPlan(plan)
+    local applied = not isRestored()
     touched = instance
-    return { path = pathOf(instance), changed = changed, unverified_properties = unverified }
+    return {
+        path = if envelope.batch then nil else pathOf(instance),
+        changed = changed,
+        unverified_properties = if #unverified > 0 then unverified else nil,
+    }, applied
 end
 
 function operations.create()
+    if type(request.class) ~= "string" or request.name ~= nil and type(request.name) ~= "string"
+        or request.source ~= nil and type(request.source) ~= "string" then
+        fail("class, name and source must be strings")
+    end
     local parent
     if request.under then
         if not made[request.under] then
@@ -717,30 +871,50 @@ function operations.create()
     if parent == game then
         fail("create under a service, not directly under game")
     end
+    guard()
     local ok, instance = pcall(Instance.new, request.class)
     if not ok then
         fail(`{request.class} is not a creatable class`)
     end
     local done, result = pcall(function()
+        guard()
         instance.Name = request.name or request.class
         if isScript(instance) then
-            (instance :: any).Source = request.source or ""
+            guard()
+            instance.Source = request.source or ""
+            if instance.Source ~= (request.source or "") then
+                fail("script source could not be verified")
+            end
+        elseif request.source ~= nil then
+            fail("source is only for a script")
         end
-        local _, unverified = applyPlan(planProperties(instance, true))
+        local plan = planProperties(instance, true)
+        applyPlan(plan)
+        guard()
         instance.Parent = parent
         segments = {}
+        if instance.Parent ~= parent then
+            fail("Studio did not keep the new parent")
+        end
+        local _, unverified = verifyPlan(plan)
+        if isScript(instance) and instance.Source ~= (request.source or "") then
+            table.insert(unverified, "Source")
+        end
         local created: any = summary(instance)
-        created.unverified_properties = unverified
+        created.unverified_properties = if #unverified > 0 then unverified else nil
         return created
     end)
+    -- All properties disappear with the new instance.
+    unchanged = { function()
+        return instance.Parent == nil
+    end }
     if not done then
-        pcall(instance.Destroy, instance)
-        -- What was set on it goes away with it.
-        unchanged = {
-            function()
-                return instance.Parent == nil
-            end,
-        }
+        pcall(function()
+            if instance.Parent then
+                guard()
+            end
+            instance:Destroy()
+        end)
         fail(result)
     end
     if request.number then
@@ -758,23 +932,15 @@ function operations.delete()
     local path, descendants = pathOf(instance), #instance:GetDescendants()
     local parent = instance.Parent
     table.insert(unchanged, function()
-        return instance.Parent == parent
+        return instance.Parent == parent and pathOf(instance) == path
     end)
     -- Destroy would lock Parent, and Studio's undo could not bring the instance back.
+    guard()
     instance.Parent = nil
-    return { deleted = path, descendants = descendants }
-end
-
--- Read after a cancelled recording took its own changes back.
-local function isRestored()
-    segments = {}
-    for _, check in unchanged do
-        local read, same = pcall(check)
-        if not read or not same then
-            return false
-        end
+    if instance.Parent then
+        fail("Studio did not remove the instance")
     end
-    return true
+    return { deleted = path, descendants = descendants }
 end
 
 -- JSONEncode refuses text that is not valid UTF-8, which a name or a tag can hold.
@@ -803,11 +969,15 @@ local function runBatch(operation)
     local entries, size, changed = {}, 0, false
     local instances = {}
     for _, item in request.batch do
+        guard()
         request, unchanged, touched = item, {}, nil
         if writes then
             segments = {}
         end
-        local ok, result = pcall(operation)
+        local ok, result, applied = pcall(operation)
+        if interrupted then
+            fail(result)
+        end
         local entry: any = if ok then { ok = true, result = result } else { ok = false, error = tostring(result) }
         if not writes then
             size += #HttpService:JSONEncode(clean(entry))
@@ -819,17 +989,14 @@ local function runBatch(operation)
         end
         table.insert(entries, entry)
         instances[entry] = if ok then touched else nil
-        if writes and (ok or not entry.restored) then
+        if writes and (if ok then applied ~= false else not entry.restored) then
             changed = true
+            mayHaveChanged = true
             if not ok then
                 break
             end
         end
     end
-    -- From here on nobody can say that nothing changed.
-    unchanged = if changed then { function()
-        return false
-    end } else {}
     -- A later rename or move can change the ~number of an earlier path.
     segments = {}
     for entry, instance in instances do
@@ -839,45 +1006,80 @@ local function runBatch(operation)
 end
 
 local function answer()
-    if game.PlaceId ~= tonumber(request.place_id) then
-        fail(`this Studio window has place {string.format("%d", game.PlaceId)} open, not {request.place_id}`)
-    end
     local op, operation = request.op, operations[request.op]
-    if request.batch then
+    local writes = op == "set" or op == "create" or op == "delete"
+    if not operation or request.writes ~= writes or embedded and op == "delete" and request.confirm ~= true then
+        fail("invalid instance operation or missing confirmation")
+    end
+    if request.if_properties ~= nil and (op ~= "set" or request.batch ~= nil) then
+        fail("if_properties requires a single set")
+    end
+    guard()
+    if request.batch ~= nil then
+        local batch = request.batch
+        if not (writes or op == "get") or not listOf(batch, "table") or #batch == 0
+            or #batch > (if writes then 100 else 500) then
+            fail("invalid instance batch")
+        end
+        for _, item in batch do
+            if item.if_properties ~= nil or item.batch ~= nil then
+                fail("invalid instance in batch, if_properties requires a single set")
+            end
+        end
         local single = operation
         operation = function()
             return runBatch(single)
         end
     end
-    if not request.writes then
+    if not writes then
         return (operation())
     end
 
-    -- No recording means that another one is open. The edit is still made, without a step of its own.
+    -- Studio MCP can already own a recording. The plugin must get one of its own.
+    local ChangeHistoryService = game:GetService("ChangeHistoryService")
     local started, recording = pcall(function()
         return ChangeHistoryService:TryBeginRecording(`StudioWorkflow {op}`)
     end)
-    local ok, result, changed = pcall(operation)
-    if started and recording then
+    local recordingOpen = started and type(recording) == "string" and recording ~= ""
+    if embedded and not recordingOpen then
+        fail("Studio could not start an undo recording")
+    end
+    local ok, result, changed = pcall(function()
+        guard()
+        local answer, applied = operation()
+        guard()
+        return answer, applied
+    end)
+    if recordingOpen then
         local kind = if ok and changed ~= false then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
-        pcall(function()
+        local finished = pcall(function()
             ChangeHistoryService:FinishRecording(recording, kind)
         end)
+        if not finished then
+            if ok and changed ~= false then
+                mayHaveChanged = true
+                fail("Studio could not finish the undo recording. Read the changes back")
+            end
+            fail("Studio could not cancel the undo recording")
+        end
     end
     if not ok then
         fail(result)
     end
-    result.undo_step = started and recording ~= nil and changed ~= false
+    result.undo_step = recordingOpen and changed ~= false
     return result
 end
 
 local ok, result = pcall(answer)
 local reply: any = if ok then { ok = true, result = result }
-    else { ok = false, error = tostring(result), restored = isRestored() }
+    else { ok = false, error = tostring(result), restored = not mayHaveChanged and isRestored() }
+if embedded then
+    return clean(reply)
+end
 local encoded, text = pcall(function()
     return HttpService:JSONEncode(clean(reply))
 end)
 if not encoded then
-    text = HttpService:JSONEncode({ ok = false, error = "the answer could not be encoded", restored = isRestored() })
+    text = HttpService:JSONEncode({ ok = false, error = "the answer could not be encoded", restored = false })
 end
 return MARK .. text

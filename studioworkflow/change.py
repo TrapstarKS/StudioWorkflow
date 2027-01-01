@@ -201,7 +201,7 @@ def writer(ws):
 
 
 @contextlib.contextmanager
-def held(ws, db, place, edits):
+def held(ws, db, place, edits, report):
     """Holds every file of a batch in a transaction of its own and frees them with the last file, so a process that
     dies between two files leaves a batch that the bridge does not send."""
     if len(edits) < 2:
@@ -221,8 +221,12 @@ def held(ws, db, place, edits):
         ws._begin(db)
         free()
         yield
-    except Exception:  # the files are back as they were
+    except Exception:
         db.rollback()
+        if report["delivery"] == "unknown":
+            # A partial batch could leave on the next autosync scan.
+            report["held"] = [edit.path for edit in edits]
+            raise
         ws._begin(db)
         free()
         db.commit()
@@ -232,7 +236,7 @@ def held(ws, db, place, edits):
 def commit(ws, place, edits, report, cancelled):
     # The bridge takes the same SQLite writer lock before enqueueing any automatic delivery.
     written = []
-    with writer(ws) as db, held(ws, db, place, edits):
+    with writer(ws) as db, held(ws, db, place, edits, report):
         verify(ws, db, place, edits, changed=False)
         try:
             for edit in edits:
@@ -272,7 +276,10 @@ def rollback_unsent(ws, place, edits):
                           (place, edit.path, edit.after, *edit.identity[:2])).fetchone():
                 return None
         result = restore(ws, place, edits)
+        partial = len(edits) > 1 and "preserved_conflict" in result.values()
         for edit in edits:
+            if partial:
+                ws._hold(db, place, edit.path)
             if result[edit.path] == "restored":
                 ws.event(db, place, edit.path, "local_saved", {"hash": bridge.digest(edit.local)})
         db.commit()
@@ -458,6 +465,8 @@ def run(game, args, *, wait, save, proof, cancelled):
                         report["rollback"] = rollback
                         if set(rollback.values()) == {"restored"}:
                             report["delivery"] = "no_dispatch_observed"
+                        elif len(edits) > 1:
+                            report["held"] = paths
             if report.get("save_via") == observer_save.VIA:
                 if report["phase"] == "save":
                     return {**report, **mcp_health.issue("Team Create save not confirmed.", "save",
@@ -467,4 +476,6 @@ def run(game, args, *, wait, save, proof, cancelled):
                                                     code="saved_content_unverified"),
                         "action": "Inspect studio action=saved with paths and the receipt version. Do not resend."}
             return {**report, **mcp_health.issue(error, report["phase"], code="change_failed"),
-                    "action": "Inspect changes, history and saved content. Do not repeat writes or close Studio."}
+                    "action": ("The batch stays on hold. Review changes and history before releasing any file. "
+                               "Do not repeat the batch." if report.get("held") else
+                               "Inspect changes, history and saved content. Do not repeat writes or close Studio.")}

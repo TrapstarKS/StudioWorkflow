@@ -21,7 +21,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 
 `search` matches word prefixes across the path and source, with all query terms required. It searches registered current files in path order, capped at 50 results and 500 characters per excerpt. `--observed` uses the ranked Studio source index. Neither search mutates sync state. `--full` adds diagnostic information; use it when the compact state is insufficient.
 
-The index keeps the size, time and SHA-256 of each file the bridge read. A search opens only the files that changed since then, so an edit made in any editor is found at once, also before it is synced. A file that is in use by another program or is not valid UTF-8 does not end the search: `unread` in the answer gives how many there are and the first paths. `verify` always reads every file.
+The index records the size, modification time, SHA-256 and either the change time (POSIX) or file ID (Windows) of each file the bridge reads. Search includes unsent edits. If another program locks a file or its text is invalid UTF-8, `unread` gives the count and first paths. `verify` checks every script, using recorded hashes for unchanged files and opening files whose records cannot establish a match. On Windows it opens them all without a working folder watch.
 
 `read` defaults to 60 lines and 16,000 source characters; maximums are 200 lines and 64,000 characters. `next_line` identifies remaining text. `partial_line` means the last line was cut by the character cap; increase the cap or read that line with local tools. The observed hash refers to Studio's indexed version, not the current local file.
 
@@ -406,6 +406,12 @@ For overlapping edits, write your reviewed resolution into `Files/PATH` (or keep
 
 ## Investigate an uncertain write
 
+For a plugin instance edit, use `operation ID` with the `instance_request_id` or `history --instances --place ALIAS --limit 10`. Follow [recovery by receipt](backends.md#recover-a-lost-reply). The following file checks concern script operations.
+
+On removal, the bridge checks the file it actually moved out of `Files/`. If an editor has already saved another version or a crash interrupted the move, look for `.workflow-remove-*/saved` beside the script. Keep both versions until you have compared them to the current mirror and history. That temporary file has no script extension. The bridge cannot detect every write through a descriptor kept open after the final check.
+
+A multi-place `apply` pins the source and checks each target separately. Preserve the operation ID on timeout, an owner change or a missing reply. `applied` with `observed: 0` still needs a matching observation. A rename cannot make that pending delivery disappear. Review the old and new path, current identity and local history before editing. For a partial rollback, keep the holds protecting unresolved files and inspect their current contents. A new local edit can have superseded the attempted change.
+
 `delivered` means the bridge handed out an operation. A timeout or inventory reset can leave it `uncertain`. Inspect `operation ID`, the observed source and the current session. Never resend an uncertain write, force it or resume delivery under uncertainty. Preserve history and database rows.
 
 - **Same session.** The bridge can accept a result for that operation from the active session at its current epoch. A fresh observation can also confirm `applied` when the place, path, unambiguous instance ID and requested source all match.
@@ -424,7 +430,7 @@ The Studio plugin and the [Team Create observer](mcp.md#team-create-observer) se
 
 During a `bridge_error`, [limited local reads](mcp.md#read-the-observer-during-a-bridge-error) require a verified live observer with `offline_reads: true`. Its Team Create session can survive loss of the bridge session. The local view and undo labels cannot confirm sync, operation history or a save. Writes and exports stay blocked.
 
-The observer's `bridge_error` describes its last failed exchange with the bridge. Check `places[ALIAS].observer.bridge_error` in MCP `status` while the observer is live, or `observer.bridge_error` in an MCP `connect` response that includes the observer. CLI `status` omits this field. The next successful exchange clears it. After a failure the observer gives up the bridge session, waits and sends a complete snapshot in a new bridge session. The place is not ready until that snapshot is complete. Read the message to tell two cases apart:
+The observer's `bridge_error` describes its last failed exchange with the bridge. Check `places[ALIAS].observer.bridge_error` in MCP `status` while the observer is live, or `observer.bridge_error` in an MCP `connect` response that includes the observer. Plain CLI `status` omits this field. Use `status --mode health` for observer diagnostics. The next successful exchange clears it. After a failure the observer gives up the bridge session, waits and sends a complete snapshot in a new bridge session. The place is not ready until that snapshot is complete. Read the message to tell two cases apart:
 
 - It names a script and the 16 MB limit. The refusal came before the first request, so the bridge received nothing of that snapshot or flush. `Files/` and `Source/` keep the last complete inventory. It repeats until that script is split or shortened in Studio.
 - Anything else can fall between requests the bridge had already accepted. Those stay applied, and the next complete snapshot reconciles the inventory. Do not expect files written by an accepted request to be put back.

@@ -170,8 +170,12 @@ def live_command(args):
     with contextlib.closing(mcp.Game(args.root)) as game:
         if EXPECT_PLACE in os.environ:
             require_expected_place(game.config, args.place)
-        result = mcp.tool_live_luau(game, {"code": code, "place": args.place, "timeout": args.timeout,
-                                           "read_only": args.read_only, "confirm": args.confirm})
+        result = mcp.call_tool(game, "live_luau", {
+            "code": code, "place": args.place, "read_only": args.read_only, "confirm": args.confirm,
+            "backend": args.backend, **({"timeout": args.timeout} if args.timeout is not None else {})})
+    if (not args.read_only and isinstance(result, dict) and result.get("source") == "studio"
+            and "result" in result and (result.get("delivery") or {}).get("status") == "returned"):
+        return result
     if not isinstance(result, dict) or type(result.get("ok")) is not bool:
         raise RuntimeError("Incomplete live_luau reply. Inspect the observer before repeating any change.")
     if args.read_only and result.get("read_only") is not True:
@@ -339,7 +343,8 @@ def parser():
     for module in PLAY_COMMANDS.values():
         module.register(commands)
     live = commands.add_parser("live-luau", aliases=["live_luau"], allow_abbrev=False,
-                               help="use an already connected Team Create observer, with the live_luau safeguards")
+                               help="run on the current observer or Studio MCP session")
+    live.add_argument("--backend", choices=("auto", "observer", "studio"), default="auto")
     live.add_argument("--place", help=PLACE_HELP)
     live.add_argument("--timeout", type=float, help="0.5 to 15 seconds (default 10)")
     code = live.add_mutually_exclusive_group(required=True)
@@ -481,7 +486,11 @@ def parser():
     rbxl.add_argument("--out", type=Path, help="export: .rbxm (or .rbxmx) file to write")
     history = commands.add_parser("history")
     history.add_argument("--place", help=PLACE_HELP)
-    history.add_argument("--path", required=True)
+    selection = history.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--path")
+    selection.add_argument("--instances", action="store_true", help="recent Studio plugin write receipts")
+    history.add_argument("--before", help="next_before from an earlier --instances page")
+    history.add_argument("--limit", type=int)
     export = commands.add_parser("export-version")
     export.add_argument("hash")
     export.add_argument("--output", required=True, type=Path)
@@ -1014,6 +1023,12 @@ def workspace_command(args, resources, read_only, waiting):
         return workspace.resume_outbound(args.place, args.reason, args.send)
     if args.command == "operation":
         return workspace.operation(args.id)
+    if args.command == "history":
+        if args.instances:
+            from . import bridge_instances
+            return bridge_instances.history(workspace, args.place, args.before, 20 if args.limit is None else args.limit)
+        if args.before is not None or args.limit is not None:
+            raise ValueError("--before and --limit require --instances")
     if args.command == "verify":
         return workspace.verify(args.place, max(1, args.limit))
     if args.command == "console":
@@ -1087,7 +1102,7 @@ def workspace_command(args, resources, read_only, waiting):
             return workspace.defer_apply(args.place, args.path)
         if not owner.ready or owner.read_only:
             raise edit_owner.refusal(owner)
-        result = workspace.queue_apply(args.place, args.path, force=args.force)
+        result = workspace.queue_apply(args.place, args.path, force=args.force, expected_owner=owner)
         if result["state"] in ("queued", "delivered", "applied") and result.get("id") is not None:
             try:
                 result = workspace.wait_operation(result["id"], args.wait)
@@ -1146,7 +1161,9 @@ def main(argv=None):
             return 1
         if args.command == "update" and args.binaries and result.get("ok") is not True:
             return 1
-        if args.command in ("play-test", "seed-assets", "seed_assets", "live-luau", "live_luau") and result.get("ok") is not True:
+        if args.command in ("play-test", "seed-assets", "seed_assets") and result.get("ok") is not True:
+            return 1
+        if args.command in ("live-luau", "live_luau") and result.get("ok") is False:
             return 1
         if (args.command == "studio-saved" and (args.all_scripts or args.path is not None or args.targets is not None)
                 and result.get("ok") is not True):

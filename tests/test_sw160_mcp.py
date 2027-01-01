@@ -582,6 +582,7 @@ class RestTests(unittest.TestCase):
 
     def popen(self, *_, **__):
         self.workers.append(Pipe(lambda: self.closing()))
+        self.addCleanup(self.workers[-1].close)
         return self.workers[-1]
 
     def run_proxy(self):

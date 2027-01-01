@@ -697,8 +697,9 @@ def run(job, command, request, text, deadline, environment):
                 _fallback(job, "studio preparation failed")
                 return False
             raise
+        # Only the exact reply from an unused Studio start callback permits a fresh process.
         if (studio and type(frame.get("seq")) is int and frame["seq"] == worker.count
-                and frame.get("retire") is True and frame.get("retry_fresh") is True and "result" not in frame):
+                and frame.get("retire") is True and frame.get("retry_fresh") is True and len(frame) == 3):
             _fallback(job, "studio requested fresh process")
             return False
         if studio and "prepared" in frame:
@@ -711,7 +712,8 @@ def run(job, command, request, text, deadline, environment):
         elif studio and not (isinstance(frame.get("result"), dict) and isinstance(frame["result"].get("error"), str)):
             raise play_process.MissingReport("Invalid play_test preparation.", worker.process.poll())
         report = frame.get("result")
-        if (type(frame.get("seq")) is not int or frame["seq"] != worker.count or
+        if ("prepared" in frame or "retry_fresh" in frame or
+                type(frame.get("seq")) is not int or frame["seq"] != worker.count or
                 type(frame.get("retire")) is not bool or not isinstance(report, dict) or
                 type(report.get("ok")) is not bool and not isinstance(report.get("error"), str)):
             raise play_process.MissingReport("Invalid play_test worker frame.", worker.process.poll())

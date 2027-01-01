@@ -248,6 +248,48 @@ class ChangeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
             self.assertEqual({row["state"] for row in db.execute("SELECT state FROM autosync WHERE path LIKE '%Part%'")}, {"held"})
 
+    def test_a_partial_batch_that_could_not_roll_back_stays_on_hold(self):
+        edits, original = self.ten(), bridge.atomic_write
+        first, second = (self.ws.work_file("main", edit["path"]) for edit in edits[:2])
+
+        def write(file, source, *args, **kwargs):
+            if file == second or file == first and source == self.before:
+                raise PermissionError("File in use")
+            return original(file, source, *args, **kwargs)
+
+        with mock.patch.object(bridge, "atomic_write", side_effect=write):
+            report = self.invoke(edits=edits, save=True, confirm=True)
+        self.assertEqual(report["rollback"], {edits[0]["path"]: "preserved_conflict"})
+        self.assertEqual(bridge.read_text(first), self.after)
+        for later in (0, 60):
+            self.ws.auto_sync(time.time() + later)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], len(edits))
+        self.assertEqual(report["held"], [edit["path"] for edit in edits])
+        self.wait.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_timeout_cannot_release_a_batch_that_only_partly_rolled_back(self):
+        edits, original = self.ten(), bridge.atomic_write
+        first = self.ws.work_file("main", edits[0]["path"])
+
+        def write(file, source, *args, **kwargs):
+            if file == first and source == self.before:
+                raise PermissionError("File in use")
+            return original(file, source, *args, **kwargs)
+
+        with mock.patch.object(bridge, "atomic_write", side_effect=write):
+            report = self.invoke(edits=edits)
+        self.wait.assert_called_once()
+        self.assertEqual(report["held"], [edit["path"] for edit in edits])
+        self.assertEqual(bridge.read_text(first), self.after)
+        for later in (0, 60):
+            self.ws.auto_sync(time.time() + later)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], len(edits))
+
     def test_a_file_with_other_line_endings_is_the_same_script(self):
         self.file.write_bytes(self.before.replace("\n", "\r\n").encode())
         report = self.invoke(edits=[{"path": self.path, "old": "{\r\n  Delay = 10", "new": "{\r\n  Delay = 12"}])

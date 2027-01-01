@@ -789,6 +789,22 @@ class OrphanBridge(unittest.TestCase):
         self.assertEqual(self.end(started_by={}, parents=[]), [])
 
 
+def child_exited(pid):
+    try:
+        os.kill(pid, 0)
+        if sys.platform == "linux":
+            # A container without an init can keep an exited child's PID indefinitely.
+            # Field 3 follows the command in parentheses, which can itself contain ')'.
+            status = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
+            return status[0] in (b"Z", b"X")
+    except ProcessLookupError:
+        return True
+    except FileNotFoundError:
+        # The PID may have gone away between the two probes.
+        return False
+    return False
+
+
 @unittest.skipIf(os.name == "nt", "POSIX parents")
 class OrphanBridgeProcess(unittest.TestCase):
     def test_killing_the_supervisor_ends_the_bridge(self):
@@ -802,12 +818,10 @@ class OrphanBridgeProcess(unittest.TestCase):
         root = Path(play_process.__file__).resolve().parents[1]
         with subprocess.Popen([sys.executable, "-c", host], cwd=root, stdout=subprocess.PIPE) as server:
             child = int(server.stdout.readline())
-            os.kill(child, 0)
+            self.assertFalse(child_exited(child))
             server.kill()
         for _ in range(600):
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
+            if child_exited(child):
                 return
             time.sleep(0.05)
         os.kill(child, signal.SIGKILL)
@@ -826,12 +840,10 @@ class PlayGuardProcess(unittest.TestCase):
         root = Path(play_process.__file__).resolve().parents[1]
         with subprocess.Popen([sys.executable, "-c", host], cwd=root, stdout=subprocess.PIPE) as server:
             child = int(server.stdout.readline())
-            os.kill(child, 0)
+            self.assertFalse(child_exited(child))
             server.kill()
         for _ in range(600):
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
+            if child_exited(child):
                 return
             time.sleep(0.05)
         os.kill(child, 9)

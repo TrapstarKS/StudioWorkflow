@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+from . import edit_owner
 from .bridge import digest, read_text, safe_relative
 from .progress import Progress
 from .studio import open_place, studio_pids
@@ -29,9 +30,11 @@ def apply_to_places(workspace, places, path, *, wait=20, ready_timeout=120, forc
         # swap a newer target for a cached edit.
         connection.execute("BEGIN")
         placeholders = ",".join("?" for _ in places)
-        initial_hashes = dict(connection.execute(
-            f"SELECT place,hash FROM scripts WHERE path=? AND place IN ({placeholders})", [path, *places]))
-        if source_place not in initial_hashes:
+        initial = {row["place"]: row for row in connection.execute(f"""
+            SELECT s.place, s.hash, c.session, json_extract(s.metadata,'$.instance_id') AS instance_id
+            FROM scripts s LEFT JOIN sessions c USING(place)
+            WHERE s.path=? AND s.place IN ({placeholders})""", [path, *places])}
+        if source_place not in initial:
             raise ValueError("Source script not found in the observed inventory")
         source = read_text(workspace.work_file(source_place, path))
         if source is None:
@@ -46,6 +49,7 @@ def apply_to_places(workspace, places, path, *, wait=20, ready_timeout=120, forc
                                 "reason": "The source place did not confirm the pinned source"})
                 continue
             opened = False
+            operation = None
             report.update("preparing_place", target_place=place, completed_places=index, total_places=len(places))
             try:
                 status = workspace.status(place, compact=True)[place]
@@ -57,25 +61,36 @@ def apply_to_places(workspace, places, path, *, wait=20, ready_timeout=120, forc
                     opened = True
                 report.update("waiting_for_ready", target_place=place, timeout_seconds=ready_timeout)
                 workspace.wait_ready(place, ready_timeout, progress=progress)
-                options = {"source": source, "force": force}
-                if place in initial_hashes and (index == 0 or not force):
-                    options["expected_studio_hash"] = initial_hashes[place]
+                owner = edit_owner.read(workspace, place)
+                if not owner.ready or owner.read_only:
+                    raise edit_owner.refusal(owner)
+                options = {"source": source, "force": force, "expected_owner": owner}
+                if place in initial and (index == 0 or not force):
+                    previous = initial[place]
+                    options["expected_studio_hash"] = previous["hash"]
+                    options["expected_instance"] = previous["session"], previous["instance_id"]
                 if index == 0:
                     # The opening snapshot may refresh a stale clean local file; that old
                     # copy must not become a batch overwrite.
                     options["expected_hash"] = requested_hash
                 report.update("applying", target_place=place, requested_sha256=requested_hash)
                 result = workspace.queue_apply(place, path, **options)
-                if result.get("id"):
-                    report.update("waiting_for_confirmation", target_place=place, operation_id=result["id"],
+                operation = result.get("id")
+                if operation:
+                    report.update("waiting_for_confirmation", target_place=place, operation_id=operation,
                                   timeout_seconds=wait)
-                    result = workspace.wait_operation(result["id"], wait)
+                    result = workspace.wait_operation(operation, wait)
                 confirmed = (result["state"] in ("applied", "unchanged")
                              and result.get("confirmed_sha256") == requested_hash
                              and (result["state"] == "unchanged" or
                                   (result.get("observed") == 1 and result.get("source_matches_requested") is True)))
+                if confirmed and edit_owner.read(workspace, place) != owner:
+                    raise edit_owner.refusal(code="edit_owner_changed")
                 result = {**result, "place": place, "path": path, "opened": opened, "ok": confirmed}
-                if result["state"] in ("applied", "unchanged") and not confirmed:
+                if result["state"] == "applied" and not result.get("observed"):
+                    result.update(confirmed=False, retryable=False,
+                                  hint=f"Read operation {operation} for the source observation. Do not repeat apply.")
+                elif result["state"] in ("applied", "unchanged") and not confirmed:
                     result = {**result, "state": "failed", "operation_state": result["state"],
                               "error": "Studio did not confirm the requested source hash"}
                 if index == 0:
@@ -83,6 +98,9 @@ def apply_to_places(workspace, places, path, *, wait=20, ready_timeout=120, forc
             except Exception as error:
                 result = {"place": place, "path": path, "state": "failed", "opened": opened,
                           "ok": False, "error": str(error), "type": type(error).__name__}
+                if operation:
+                    result.update(id=operation, state="uncertain", confirmed=False, retryable=False,
+                                  hint=f"Read operation {operation} and the current inventory. Do not repeat apply.")
                 if getattr(error, "details", None):
                     result["details"] = error.details
             results.append(result)

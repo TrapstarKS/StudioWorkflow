@@ -15,7 +15,6 @@ use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at, Instant};
 
 const MAX_BODY: usize = 768 * 1024;
-const ROUTES: [&str; 3] = ["poll", "wait", "wake"];
 
 pub struct App {
     pub key: String,
@@ -53,9 +52,11 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         return error(401, "Authentication required");
     }
     let path = head.uri.path();
+    let instance_client = matches!(path, "/instance/request" | "/instance/status");
+    let instances = app.init["instance_routes"] == true;
     let limit = capacity(path, &app.slots, &app.waits);
     let Ok(_permit) = limit.try_acquire() else {
-        return if head.method == Method::POST && !matches!(path, "/console" | "/wait" | "/wake") {
+        return if head.method == Method::POST && !instance_client && !matches!(path, "/console" | "/wait" | "/wake") {
             retry()
         } else {
             error(503, "Bridge busy")
@@ -67,9 +68,13 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
             .find(|(k, _)| *k == key).map(|(_, v)| v);
         return match path {
             "/health" => {
+                let mut routes = vec!["poll", "wait", "wake"];
+                if instances {
+                    routes.push("instances");
+                }
                 let mut health = json!({
                     "ok":true, "wakeup":{"available":false,"connections":0},
-                    "code":app.init["code"], "routes":ROUTES, "core":"rust"
+                    "code":app.init["code"], "routes":routes, "core":"rust"
                 });
                 if field("status") != Some("0") {
                     let (code, status) = app.client.call(json!({"action":"status"})).await;
@@ -98,7 +103,7 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
     }
     let length = head.headers.get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let open = matches!(path, "/console" | "/wait" | "/wake" | "/poll");
+    let open = instance_client || matches!(path, "/console" | "/wait" | "/wake" | "/poll");
     if !(1..=MAX_BODY).contains(&length) {
         return error(if open { 400 } else { 413 }, "Batch must be between 1 and 768 KiB");
     }
@@ -110,6 +115,16 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         return error(validation, "Expected an object payload");
     };
     match path {
+        _ if !instances && (instance_client || path == "/instance/result") => error(409, "Unknown endpoint"),
+        _ if instance_client => {
+            let reply = app.client.call(json!({"action":"instance_client","path":path,"payload":payload})).await;
+            if path == "/instance/request" && reply.1["state"] == "queued" {
+                if let Some(place) = payload["place"].as_str() {
+                    app.events.wake(place);
+                }
+            }
+            reply
+        }
         "/wait" => wait(app, payload).await,
         "/poll" => poll(app, payload).await,
         "/wake" => {
@@ -120,11 +135,15 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         }
         "/console" | "/snapshot/start" | "/snapshot/batch" | "/snapshot/finish" |
         "/snapshot/manifest" | "/record/chunk" | "/changes" | "/heartbeat" | "/disconnect" |
-        "/operation/result" | "/operation/results" | "/operation/chunk" | "/package/chunk" => {
+        "/operation/result" | "/operation/results" | "/operation/chunk" | "/package/chunk" | "/instance/result" => {
             let result = app.client.call(json!({
                 "action":path, "payload":payload, "peer":[peer.ip().to_string(), peer.port()]
             })).await;
-            if path != "/console" {
+            if path == "/instance/result" {
+                if let Some(place) = alias(&app.init, &payload["place_id"]) {
+                    app.events.wake(place);
+                }
+            } else if path != "/console" {
                 app.events.refresh();
             }
             result

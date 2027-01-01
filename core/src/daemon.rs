@@ -107,6 +107,7 @@ pub fn recovering(state: &Path, installation: &str, started: Option<f64>) -> boo
 struct Daemon {
     key: Vec<u8>,
     fingerprint: String,
+    instance_routes: bool,
     opts: Options,
     pool: Pool,
     workspaces: Arc<AtomicUsize>,
@@ -138,6 +139,7 @@ impl Daemon {
         }
         options.root = root;
         options.stop_on_eof = false;
+        data["init"]["instance_routes"] = json!(self.instance_routes);
         let (ready, waiting) = oneshot::channel();
         let registration = Registration {
             init: data["init"].take(), ready, shutdown: self.shutdown.subscribe(),
@@ -264,6 +266,7 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     publish(&port, &socket.local_addr()?.port().to_string())?;
     let daemon = Arc::new(Daemon {
+        instance_routes: identity["instance_routes"] == true,
         key, opts, pool, fingerprint, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
         shutdown: watch::channel(false).0,
     });

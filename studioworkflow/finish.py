@@ -219,9 +219,11 @@ def different(compared, playing):
 def receipt_confirmed(receipt, place):
     if receipt.get("via") == observer_save.VIA:
         return observer_save.confirmed(receipt, place)
+    version = receipt.get("version")
     return (receipt.get("via") == "studio-mcp" and receipt.get("state") in ("saved", "nothing_new")
             and receipt.get("proof") != CLOUD_VERSION_PROOF and receipt.get("receipt_confirmed", True) is True
-            and (receipt["state"] == "nothing_new" or type(receipt.get("version")) is int)
+            and receipt.get("read_only", False) is False
+            and (receipt["state"] == "nothing_new" and version is None or type(version) is int and version > 0)
             and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
 
 
@@ -276,7 +278,8 @@ def save(core, game, a, place, paths, report, edited):
         return {**unknown, "note": "The save gave no answer that says what it did."}
     state, confirmed = receipt["state"], receipt_confirmed(receipt, place)
     stand_in = receipt.get("via") == "autosave" and state == "saved"  # the read of a version in place of a save
-    version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
+    version = next((receipt[key] for key in ("version", "observed_version")
+                    if type(receipt.get(key)) is int and receipt[key] > 0), None)
     said = "not_asked" if stand_in else "unconfirmed" if state in ("saved", "nothing_new") and not confirmed else state
     report = {**report, "save": said, "receipt_confirmed": confirmed, "instance_edits_verified": False,
               **observer_save.sync_fields(receipt),
@@ -285,6 +288,10 @@ def save(core, game, a, place, paths, report, edited):
     if receipt.get("code") == EARLIER:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
+        if state not in ("failed", "blocked", "busy", "not_open", "needs_user_action", "waiting_for_autosave",
+                          "unverified", "not_saved"):
+            return {**unknown, "note": "The save returned an unknown state.",
+                    "next": SETTLE if receipt.get("via") in (observer_save.VIA, observer_save.STUDIO) else COMPARE}
         return {**report, "ok": False, "verdict": "not_saved",
                 "next": next((receipt[key] for key in ("next", "action", "note", "message") if receipt.get(key)),
                              "status says what to do.")}
@@ -341,7 +348,11 @@ def saved_content(core, game, place, paths, version, confirmed):
             query = {"paths": group, **({"version": version} if version else {})}
             answer = core.saved_proof(game, place, query)
             version = answer["version"]
-            rows += answer["scripts"]
+            compared = answer["scripts"]
+            if ([row.get("path") for row in compared] != group
+                    or answer.get("ok") is not True and all(row.get("contained") is True for row in compared)):
+                raise ValueError("The saved comparison did not confirm the requested list of files.")
+            rows += compared
     except (core.ToolError, KeyError, *SKIPPED) as error:
         return {"ok": False, "verdict": "saved_not_compared" if confirmed else "save_unknown", "saved_content": "not_compared",
                 **({"version": version} if version else {}), "note": str(error)[:300],

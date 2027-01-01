@@ -6,6 +6,8 @@ These instructions describe the Windows and macOS paths in this checkout. Native
 
 ## Work alongside the owner
 
+The [backend guide](backends.md) shows how to use structured instance operations without starting another editor. During Play, select an explicit Server or Client for inspection via Studio MCP. Recheck the Edit inventory once the owner finishes the test.
+
 **Keep the current Edit session for the configured place.** Check `status` and `changes` for that alias, including inventory age, `bridge_running`, `bridge_error`, holds and pending operations.
 A `live` process can still have blocked sync. Preserve other users' work, MCP clients, leases, holds, history and queued operations.
 
@@ -29,14 +31,15 @@ An open Studio does not make `connect` fail. What it does depends on that Studio
 | Studio | `connect` |
 | --- | --- |
 | Has this place, and its plugin calls in | Uses the plugin at once. During Play or a refresh `connected` is true and `edit_refusal` says what the writes wait for |
-| Is on its start page, in a local file, or in another place, also one of the same experience | Joins |
-| Had this place and left it | Joins |
-| Has this place without a working plugin | Answers `waiting`. The observer stays and joins by itself once that Studio closes or leaves the place |
+| Is on its start page, in a local file or in another place | Joins only if the observer can exclude a conflicting place or experience and the previous session has settled |
+| Had this place and left it | Check the exit, locks, pending edits and leases before another join |
+| Has this place without a working plugin, with verifiable Studio MCP | Returns `connection: "studio-mcp"` with the available targets. This gives no file inventory. Inspect [routes](backends.md) for specific operations |
+| Has this place without either transport | The observer can report `waiting` and check again when Studio leaves. Ambiguous or busy Studio MCP sessions can instead refuse access |
 | Does not say which place it has | The same, until it can be told apart |
 
 While it waits, `status` shows `join_stage: "waiting_studio"` and [what ties that Studio to the place](mcp.md#health-and-recovery), with its PID. `last_error` is `studio_place_or_universe_conflict` or `studio_unidentified`. Local files, search, syntax checks and `play_test` with `source="saved"` keep working. There is nothing to repeat: a second `connect` joins the same wait, and `disconnect` ends it.
 
-The observer looks at every open Studio before it joins and again before it sends the ticket, because a second session of one account ends the first. It joins only on a clear answer about all of them, never on a missing one. If the plugin of this place starts to call in, the observer leaves with exit code 4 (`studio_open`) and Studio is the editor. When that Studio closes, the bridge starts the observer again.
+The observer looks at every open Studio before it joins and again before it sends the ticket, because a second session of one account ends the first. It joins only on a clear answer about all of them, never on a missing one. If the plugin of this place starts to call in, the observer leaves with exit code 4 (`studio_open`) and Studio is the editor. After that Studio closes, automatic recovery can start the observer again if enabled and verified. An uncertain plugin receipt for this inventory blocks the handoff with `instance_delivery_unknown`. Check [instance history](backends.md#recover-a-lost-reply).
 
 A new attempt requires a verified exit of the last observer and a free observer lock. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery. Observers up to 1.8.6 do not wait: they leave with code 4, or with code 5 (`studio_unidentified`) after 20 seconds of doubt.
 
@@ -100,7 +103,7 @@ The catalog observed on December 17, 2026 included `list_plugin_actions`, `list_
 
 ## Open, save and close
 
-These commands and the StudioWorkflow `studio` actions manage configured places. They are separate from `studio_call` requests to Studio's own place tools. In particular, `studio` action `open` disconnects the shared observer and `close` can save and quit Studio. Leave both alone during Play.
+These commands and the StudioWorkflow `studio` actions manage configured places. They are separate from `studio_call` requests to Studio's own place tools. Managed `open` reuses an identified Studio or refuses an active observer. Never use a launch to evict someone. The `close` action can save and quit Studio. Leave both alone during Play.
 
 Managed open, save, close and connect share a per-place lock and a recorded operation state. A `connect` while another one runs waits for that one and answers with its state. Check `places[alias].lifecycle` in [health](mcp.md#health-and-recovery). An active or pending request can outlast the call that started it. Inspect the original operation before repeating anything. Use MCP [background open or close](mcp.md#monitor-an-approved-studio-operation) only if the schema supports jobs and `wait`. Poll with the returned `job_id`.
 

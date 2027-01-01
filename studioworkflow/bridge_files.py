@@ -62,20 +62,32 @@ class Known(NamedTuple):
         return self[:3]
 
     @property
+    def written(self):
+        return self.mtime if os.name == "nt" else max(self.mtime, self.stamp)
+
+    @property
     def settled(self):
         """Whether the file was old enough when it was read for its time to tell a later write."""
-        written = self.mtime if os.name == "nt" else max(self.mtime, self.stamp)
-        return self.checked - written > RACY_NS
+        return self.checked - self.written > RACY_NS
 
 
 class Shelf(NamedTuple):
     """The scripts of a place, in order, by what its files hold against the index."""
-    version: int
-    records: int
+    version: int | None
+    records: int | None
     seen: dict
     paths: dict
     stale: set  # only the file tells
     uneven: set  # the index has the text, and its words may be split in another way
+
+
+class Comparison(NamedTuple):
+    """A read transaction's comparison of scripts, file bases and identities, without any source texts."""
+    version: int | None
+    session: str | None
+    based: dict  # hash when the base and the script are identical, None otherwise
+    unbased: list
+    replaced: set
 
 
 def record(connection, place, path, seen, text, hashed, checked):
@@ -96,14 +108,17 @@ def listing(root):
                 for entry in entries:
                     script = entry.name.endswith(".luau")
                     try:
-                        info = entry.stat(follow_symlinks=False)
+                        if os.name != "nt" and not script and not entry.is_dir(follow_symlinks=False):
+                            continue
+                        info = (os.stat(entry.path, follow_symlinks=False) if script and os.name != "nt"
+                                else entry.stat(follow_symlinks=False))
                         if _is_link(info):
                             continue
                         if stat.S_ISDIR(info.st_mode):
                             folders.append((prefix + entry.name + "/", entry.path))
                         elif script:
                             # On Windows the entry can still show the time of the previous write.
-                            found[prefix + entry.name] = seen_file(os.stat(entry.path))
+                            found[prefix + entry.name] = seen_file(os.stat(entry.path) if os.name == "nt" else info)
                     except FileNotFoundError:
                         continue
                     except OSError:
@@ -161,8 +176,14 @@ class LocalFiles:
                 seen = self._revise(place, seen, names)
             if seen is None:
                 seen = listing(self.folder(place))
-                if names:
+                # A missed Windows notification can hide a write that kept the file ID, size and time.
+                if os.name == "nt" and watch is not None and watch.active:
+                    self.touch(place, seen)
+                elif names:
                     self.touch(place, (name.replace("\\", "/") for name in names if name.endswith(".luau")))
+                previous = self.places.get(place)
+                if previous == seen:
+                    return previous
             self.places[place] = seen
             return seen
 
@@ -270,27 +291,77 @@ def expression(terms):
 class FileSearch:
     """Mixed into Workspace."""
 
-    def known_files(self, connection, place):
-        """{path: Known}. Empty when nothing was recorded, also in an index that no bridge of this release opened."""
+    @staticmethod
+    def _file_version(connection, place):
+        try:
+            row = connection.execute("SELECT version FROM local_file_versions WHERE place=?", (place,)).fetchone()
+            return row[0] if row else None
+        except sqlite3.OperationalError as error:
+            if "no such table" not in str(error):
+                raise
+            return None
+
+    def known_files(self, connection, place, *, version=None):
+        """{path: Known}. Pass a version only in a read transaction. A writer can still roll back."""
+        kept = self.file_records.get(place)
+        if version is not None and kept and kept[0] == version:
+            return kept[1]
         try:
             rows = connection.execute("SELECT path,mtime,size,stamp,hash,words,checked FROM local_files WHERE place=?",
                                       (place,))
-            return {row[0]: Known(*row[1:]) for row in rows}
+            known = {row[0]: Known(*row[1:]) for row in rows}
         except sqlite3.OperationalError as error:
             if "no such table" not in str(error):
                 raise
             return {}
+        if version is not None:
+            self.file_records[place] = version, known
+        return known
 
-    def _shelf(self, connection, place, seen, version):
-        """What the index knows about the files of this place, kept until the place or one of its files changes."""
-        records = self.file_records
-        kept = self.shelves.get(place)
-        if kept and version is not None and (kept.version, kept.records) == (version, records) and kept.seen is seen:
+    def _comparison(self, connection, place):
+        """Base and identity checks shared by changes, /wait and full scans. Only inside read transactions."""
+        version = self._inventory_versions(connection).get(place)
+        row = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+        session = row[0] if row else None
+        kept = self.comparisons.get(place)
+        if version is not None and kept and kept.version == version and kept.session == session:
             return kept
-        known = self.known_files(connection, place)
-        paths, stale, uneven = {}, set(), set()
-        for path, hashed in connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,)):
-            paths[path] = None
+        based, unbased, replaced = {}, [], set()
+        for path, has_base, same, changed in connection.execute("""
+                SELECT s.path,b.path IS NOT NULL,CASE WHEN b.source=s.source THEN s.hash END,
+                       i.session<>?1 OR i.instance_id<>COALESCE(json_extract(s.metadata,'$.instance_id'),'')
+                FROM scripts s LEFT JOIN file_bases b ON b.place=s.place AND b.path=s.path
+                LEFT JOIN file_identities i ON i.place=s.place AND i.path=s.path
+                WHERE s.place=?2 ORDER BY s.path""", (session, place)):
+            if changed and session is not None:
+                replaced.add(path)
+            if has_base:
+                based[path] = same
+            else:
+                unbased.append(path)
+        removed = connection.execute("""SELECT b.path FROM file_bases b WHERE b.place=?
+            AND NOT EXISTS (SELECT 1 FROM scripts s WHERE s.place=b.place AND s.path=b.path)""", (place,)).fetchall()
+        if removed:
+            based.update((row[0], None) for row in removed)
+            based = dict(sorted(based.items()))
+        comparison = Comparison(version, session, based, unbased, replaced)
+        if version is not None:
+            self.comparisons[place] = comparison
+        return comparison
+
+    def _shelf(self, connection, place, seen, version, paths=None):
+        """What the index knows about the files of this place, kept until the place or one of its files changes."""
+        records = self._file_version(connection, place)
+        kept = self.shelves.get(place)
+        if (kept and version is not None and records is not None and kept.seen is seen
+                and (kept.version, kept.records) == (version, records)):
+            return kept
+        known = self.known_files(connection, place, version=records)
+        if paths is None:
+            paths = (kept.paths if kept and version is not None and kept.version == version else
+                     dict(connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,))))
+        stale, uneven = set(), set()
+        for path, hashed in paths.items():
             now, file = seen.get(path), known.get(path)
             if now is None or file is None or file.seen != now or file.hash != hashed or not file.settled:
                 stale.add(path)

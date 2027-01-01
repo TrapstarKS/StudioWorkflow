@@ -177,7 +177,8 @@ class ObserverCase(unittest.TestCase):
     def finish(self):
         with (patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}),
               patch.object(mcp_bridge, "routes", return_value=[]),
-              patch.object(mcp, "saved_proof", return_value={"version": 17, "scripts": [{"path": self.path, "contained": True}]})):
+              patch.object(mcp, "saved_proof", return_value={"ok": True, "version": 17,
+                                                             "scripts": [{"path": self.path, "contained": True}]})):
             return mcp.call_tool(self.game, "finish", dict(paths=[self.path], place="main", save=True, confirm=True))
 
     def assert_blocked(self, result):

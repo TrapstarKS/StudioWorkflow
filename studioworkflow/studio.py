@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache, wraps
@@ -244,15 +244,19 @@ def _new_plugin(workspace, place, previous, launched):
     return "ready" if row["complete"] else "plugin_ready"
 
 
-def _opening_session(workspace, place):
+def _opening_session(workspace, place, *, before_launch=False):
     if not hasattr(workspace, "database"):
-        return None
+        return None, None
     from . import mcp
     try:
-        game = mcp.Game(workspace.root)
-        if game.config != workspace.config:
-            raise ValueError("Workspace configuration changed.")
-        return mcp.open_guard(game, place)
+        with closing(mcp.Game(workspace.root)) as game:
+            if game.config != workspace.config:
+                raise ValueError("Workspace configuration changed.")
+            owner = mcp.open_guard(game, place)
+            existing = mcp.existing_studio(game, place, owner) if before_launch else None
+            if before_launch and not existing and owner.vacant:
+                owner = mcp.open_guard(game, place)
+            return owner, existing
     except mcp.ToolError as error:
         refused = ValueError(str(error))
         refused.details = getattr(error, "details", None)
@@ -265,7 +269,7 @@ def open_place(workspace, place, *, progress=None):
     place_id = workspace.config["places"][place]["place_id"]
     try:
         studio_lifecycle.phase(workspace, place, "locating_studio")
-        owner = _opening_session(workspace, place)
+        owner, _ = _opening_session(workspace, place)
         if owner and owner.ready:
             return {"place": place, "place_id": place_id, "pids": [], "state": "already_open", **owner.public()}
         if platform.system() == "Linux" and not plugin_connected(workspace, place):
@@ -315,7 +319,9 @@ def _launch_place(workspace, place, place_id, progress, *, title=None, owner=Non
         if guard or owner is not None:
             if studio_pids(place_id, title):
                 return {**result, "state": "already_open"}
-        current = _opening_session(workspace, place)
+        current, opened = _opening_session(workspace, place, before_launch=True)
+        if opened:
+            return opened
         if current and current.ready:
             return {**result, "state": "already_open", **current.public()}
         if current != owner:

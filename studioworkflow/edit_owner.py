@@ -81,7 +81,9 @@ REASONS = {
     "studio_may_have_place": ("An open Roblox Studio may have this place",
                               "Leave that Studio alone and call connect again after it closes."),
     "studio_unverified": ("Cannot tell which place the open Roblox Studio has",
-                          "Leave that Studio alone and call connect again after it shows its place or closes."),
+                          "Leave Studio running. Check list_roblox_studios and get_studio_state for this place."),
+    "studio_mcp_only": ("StudioMCP verified the open place without a complete plugin inventory",
+                        "Use the listed Studio tools with this studio_id. Check status before sending files."),
     "receipt_unconfirmed": ("The last save of this place has no confirmed receipt",
                             "Do not save or close again. studio action=resolve_save reads the saved versions and settles it."),
     # The index.
@@ -117,6 +119,8 @@ class View:
     # The proof that is missing, as a key of REASONS. Not compared: two views of one owner stay equal.
     why: str = field(default="", compare=False)
     detail: str = field(default="", compare=False)
+    instances: bool = field(default=False, compare=False)
+    paused: bool = field(default=False, compare=False)
 
     @property
     def ready(self):
@@ -178,6 +182,9 @@ LOCAL = ("read, search, check_syntax, changes, place_diff, rbxl_query, play_test
 
 def meanwhile(view):
     """What works and what does not while a place has no Edit owner that can write."""
+    if view.ready and view.source == PLUGIN and view.instances:
+        return {"works": LOCAL + ". Studio MCP has separate permission checks",
+                "blocked": "sending Files/, apply, plugin instance edits"}
     if view.vacant or view.state == "offline" or view.ready and view.source == PLUGIN:
         return {"works": LOCAL + ". An instance edit goes to an open Studio that shows this place",
                 "blocked": "sending Files/, apply"}
@@ -226,7 +233,7 @@ def join_check(observer):
         step = "Call status: work in that Studio if it still has the place, or call connect once after it left."
     elif has_place:
         code, source = "studio_may_have_place", _SOURCES.get(row.get("from"), "the open Studios")
-        step = "Ask the user to close that Studio, then call connect once."
+        step = "Ask the user which session has the place. Use it if verified. Do not close that Studio to connect."
         if showing in ("no_place", "another_place") and row.get("matched") == "place":
             why = f"{name} had this place ({source}) and nothing proves that its session ended"
         else:
@@ -241,7 +248,7 @@ def join_check(observer):
         step = "Call connect once more in a minute."
     else:
         code, why = "studio_unverified", f"Nothing tells which place {name} has"
-        step = "Ask the user to open another place in it or to close it, then call connect once."
+        step = "Leave Studio running. Check list_roblox_studios when it responds. Do not open another place to connect."
     if pid and bridge._observer_pid_absent(pid):
         step = "That Studio has closed since. Call connect once, when authorized."
     if waiting(observer):
@@ -279,12 +286,13 @@ def generation(row):
     return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) else None
 
 
-def _session(ws, place, db, retry=False):
+def _session(ws, place, db, for_connect=False):
     if db is not None:
-        if retry:
+        if for_connect:
             # A fresh inventory can reconcile an uncertain delivery. Only the session must be retired.
             return db.execute("""SELECT s.*,
-                EXISTS(SELECT 1 FROM retired_sessions r WHERE r.place=s.place AND r.session=s.session) AS retired
+                EXISTS(SELECT 1 FROM retired_sessions r WHERE r.place=s.place AND r.session=s.session) AS retired,
+                EXISTS(SELECT 1 FROM outbound_control WHERE scope IN ('',s.place) AND paused=1) AS outbound_paused
                 FROM sessions s WHERE s.place=?""", (place,)).fetchone()
         return db.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
     path = ws.state / "index.sqlite3"
@@ -296,7 +304,7 @@ def _session(ws, place, db, retry=False):
         return None
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as index:
         index.row_factory = sqlite3.Row
-        return _session(ws, place, index, retry)
+        return _session(ws, place, index, for_connect)
 
 
 def _record_lacks(ws, place):
@@ -432,7 +440,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
         return View("unverified", why="state_unreadable")
     try:
         retry = for_connect and observer is not None and observer.get("exit_code") in (4, 5)
-        row = _session(ws, place, db, retry)
+        row = _session(ws, place, db, for_connect)
         with PROBE:
             held = _held(ws.state / f"tc-{place}.observer.lock")
         if retry and not held and (row is None or not row["heartbeat"]):
@@ -532,7 +540,10 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                 elif isinstance(snapshot, str) and protocol < ws.config.get("minimum_observer_protocol", 1):
                     lacks = "plugin_outdated"
             return unready("refreshing", lacks)
-        return View("ready", source, token, team and record["mode"] == "read-only")
+        offered = bridge.Workspace.session_capabilities(row) if not team and protocol == 3 else []
+        return View("ready", source, token, team and record["mode"] == "read-only",
+                    instances=isinstance(offered, list) and "instances" in offered,
+                    paused=for_connect and bool(row["outbound_paused"]))
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError) as error:
         if str(error) in REASONS:  # the lock probe and the record name their refusal
             return View("unverified", why=str(error))
@@ -545,4 +556,8 @@ def studio_route(ws, place, *, closing=False):
     if (view.state != "idle" and not (view.ready and view.source == PLUGIN)
             and not (closing and view.state == "closed")):
         raise refusal(view, code="observer_owns_edit" if view.ready else None)
-    return view
+    # A save or close owns the lifecycle lock. An edit already in Studio or in the plugin
+    # queue must finish first. New edits see the active transition at their own dispatch.
+    from . import bridge_instances
+    with bridge_instances.studio_edit(ws, place, ValueError, transition=True):
+        return view

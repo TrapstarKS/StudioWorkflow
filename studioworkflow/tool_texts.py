@@ -15,7 +15,9 @@ TEXTS = {
         "confirmation returns a confirmation_required error. Omit restart. After explicit approval use binaries=true "
         "and confirm=true. This can download or build executables and leaves the plugin, skills and bridge alone."),
     "status": (
-        "Start here. place is an alias of studio-workflow.json, or project/alias in a catalog. Per place: connection "
+        "Start here. place is an alias of studio-workflow.json, or project/alias in a catalog. "
+        "routes shows available operations, checks still needed and safe read alternatives. "
+        "Per place: connection "
         "(Team Create observer / Studio plugin / none), sync state, collaborators with the script and line each is "
         "editing, last write, sync issues. connection requires a matching Edit inventory. observer reports the "
         "process, which can be live while the sync is offline: next then says which of the two it is and what to "
@@ -30,7 +32,8 @@ TEXTS = {
         "always shown. mode=full adds versions, supervisor, binaries (stale executables), encoder (local FFmpeg "
         "discovery) and startup (login launcher). mode=health provides one compact, read-only diagnostic."),
     "connect": (
-        "Reuse the place's Edit owner. Studio plugin syncs scripts without an observer instance API. Team Create "
+        "Reuse the current editor. A compatible Studio plugin handles script sync and structured instances. "
+        "A verified Studio MCP window alone supports its advertised tools without a file inventory. Team Create "
         "observer works without Studio. Restores a stopped bridge without replacing a live observer "
         "(bridge_started). Uses the account signed in to Studio. Never use take_over. Leave active Play running. For "
         'separate work without connect use play_test source="saved" or rbxl_query on a file. Waits up to timeout s '
@@ -134,6 +137,9 @@ TEXTS = {
         "ambiguous_by_category counts the rest: full=true lists the groups with their scripts, as many as limit, and "
         "says how to read each list. An ordinal path (~2) cannot receive edits."),
     "set_properties": (
+        "Choose backend=auto to follow the editor, plugin for the negotiated Studio plugin or studio for Studio MCP. "
+        "For one set, if_properties checks a nonempty map of expected get_instance values in Studio. No nulls or "
+        "observer fallback. Pin expect to the edit_session from status. "
         "Change live instance properties, replicated to collaborators. It goes to the editor that has the place, the "
         "observer or an open Studio (source), once: an answer that does not come back is reported as unknown and "
         'never repeated. Values: numbers, strings, booleans, [x,y,z], [r,g,b] or "#rrggbb", UDim2 [xs,xo,ys,yo], '

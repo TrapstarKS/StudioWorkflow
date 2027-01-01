@@ -261,6 +261,14 @@ class StudioSessionTests(unittest.TestCase):
         self.rows = [PROJECT]
         self.blocked("open_place", args, confirm=True)
 
+    def test_open_is_not_sent_while_another_window_may_be_changing_places(self):
+        other = dict(PROJECT, id="other", placeId=8, name="Other")
+        lists = []
+        self.proxy.call_tool.side_effect = lambda *args: {"studios": lists.pop(0)}
+        for busy in (0, 1):
+            lists[:] = [[HOME, dict(other, responsive=i != busy)] for i in range(2)]
+            self.assertIn(mcp.STUDIO_BUSY, self.blocked("open_place", {"studio_id": "home", "place_id": 7}, confirm=True))
+
     def test_another_game_may_change_while_a_place_opens_but_not_the_windows(self):
         args = {"studio_id": "home", "place_id": 7}
         other = dict(PROJECT, id="other", placeId=8, name="Other")

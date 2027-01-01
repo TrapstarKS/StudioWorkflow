@@ -31,6 +31,9 @@ def send(body):
 
 
 class Workspace(bridge.Workspace):
+    # Only a listener with these endpoints embeds this adapter.
+    instance_routes = "instances" in getattr(bridge, "ROUTES", ())
+
     def __init__(self, folder):
         path = folder / ".studio-workflow" / "core-helper.lock"
         if bridge.is_link(path):
@@ -360,6 +363,7 @@ def dispatch(ws, request):
     action = request["action"]
     if action == "init":
         return {"code": code_identity(), "port": ws.config["port"],
+                "instance_routes": ws.instance_routes,
                 "installation_id": ws.config["installation_id"],
                 "minimum_observer_protocol": ws.config["minimum_observer_protocol"],
                 "timeout": ws.config["heartbeat_timeout_seconds"],
@@ -377,6 +381,9 @@ def dispatch(ws, request):
             bridge.atomic_write(path, json.dumps(report))
     elif action == "status":
         return ws.status(request.get("place"), compact=request.get("compact", False))
+    elif action == "instance_client":
+        from studioworkflow import bridge_instances
+        return bridge_instances.client(ws, request["path"], request["payload"])
     elif action == "scan":
         ws.schedule(map(tuple, request["paths"]), request["full"], request.get("rehash", False))
     elif action == "probe":
@@ -483,7 +490,7 @@ def handle(packet):
     root, request = packet["root"], packet["request"]
     action = request["action"]
     if action == "identity":
-        return code_identity()
+        return dict(code_identity(), instance_routes=Workspace.instance_routes)
     if action == "studio":
         return studio.request(request)
     if action == "idle":
@@ -527,7 +534,7 @@ def respond(packet):
     except PackageChanged:
         send({"id": packet["id"], "status": 410, "body": {"error": "Bridge package changed"}})
     except (ValueError, TypeError, KeyError) as exc:
-        status = 400 if packet["request"]["action"] in ("probe", "poll_probe") else 409
+        status = 400 if packet["request"]["action"] in ("probe", "poll_probe", "instance_client") else 409
         send({"id": packet["id"], "status": status, "body": {"error": str(exc)}})
     except Exception:
         send({"id": packet["id"], "status": 500, "body": {"error": "Workspace operation failed"}})

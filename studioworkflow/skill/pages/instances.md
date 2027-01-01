@@ -1,22 +1,21 @@
 # Instances, Team Create observer, packages and cloud
 
-## Reads and writes in any state
+## Read and edit
 
-- `observer` and `studio` in `source` are the place now. `saved_version` and `last_export` are a file: `age_seconds` says how old it is, and `live` why no editor answered. In a file a class matches its exact name, except bases such as `BasePart` and `GuiObject`, and a path with `~2` is refused.
-- `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place. Without an editor, in Play or during a handoff nothing is sent and the error says so: do not look for another way in.
-- Read `delivery.status`, not `ok`: `sent` (observer) or `applied_in_studio` left whole, `partial` names what did not, `failed` changed nothing. `session_ended` and the code `delivery_unknown` are unknown: read the instance back, never repeat it and never send it through another tool. `unconfirmed` is still leaving: do not repeat it.
-- Up to 100 changes go in one call: `edits` in `set_properties` and `create_instance`, `paths` in `delete_instance` (always with `confirm: true`). Each result has its own status. Send again only what says `refused` or `not_sent`, under the `parent` of its result when it has one, and find a result with `path_changed` again before using its path. `get_instance` with `paths` and `find_instances` with `properties` read many at once. In `live_luau` an error in the middle keeps what already ran.
-- `read_only: true` runs on a scratch copy. Check `read_only: true` in the answer. On `scratch_confirmed: false` stop: the place may have changed.
-- `undo` works on one list of steps that every agent and session of the place shares. When the answer of your edit names an undo of that call, use that one. Else `undo(action="history")` names the next step: go one at a time, and only while it is yours. In Studio an edit is one undo step there. Nothing is saved until the place is.
-- A saved script file becomes a script with `apply` and `create: true`, not with `create_instance`: do not paste its source again.
+- Check `routes.operations`. Keep `backend` automatic, or pin `plugin`, `studio` (Studio MCP), `observer` or `saved` (reads only). A refusal is final. Use `expect` with the `edit_session` from status to pin edits.
+- `source` identifies the editor. `saved_version` and `last_export` are files. Check `age_seconds` and `live`. A file refuses `~2` and usually matches exact classes.
+- Use `find_instances` with `properties` or `get_instance` with `paths`. For a single Studio `set_properties` pass `if_properties` with expected values just read. A mismatch stops the edit.
+- Batch up to 100 changes in `edits` for `set_properties` or `create_instance`, or `paths` for `delete_instance` (always with `confirm: true`). Inspect every result. Only `refused` or `not_sent` can go again. Use the returned `parent` and look up any `path_changed` first.
+- Check `delivery.status`. `sent` or `applied_in_studio` still need readback. `partial` may have changed some values. `failed` changed nothing. For `unconfirmed`, `session_ended` or `delivery_unknown`, do not repeat or switch tools. Read the instance and `history(operation=ID)` for a plugin `instance_request_id`. For a lost ID use `history(instances=true, place=ALIAS)`.
+- `live_luau` needs an observer or Studio MCP. An error can leave changes. Only the observer has a `read_only: true` scratch copy. Stop if unconfirmed.
+- `undo` shares the observer history with every agent. Check `undo(action="history")` and undo only your own step. In Studio check `undo_step` and leave undo to the owner. Saving is separate.
+- Use `apply` with `create: true` for new script files.
 
-## The observer
+## Connect
 
-- `connect(place=ALIAS)` joins without Studio with the account signed in to it, and starts the bridge. It needs approval, reuses a live owner and sends the files that wait. `already_running` with `joining` or `reconnecting` goes on by itself.
-- `observer.copy.still_s` in `status` replaces a fixed wait after a join. Only a new `session` proves that the server kept a change. `observer.last_end` says why one ended.
-- A refusal keeps its reason until something changes: see [refused connect](recovery.md#refused-connect). Never use `take_over`, force a disconnect or open Studio to get the place back.
-- After Studio closes, the bridge joins again by itself once the end of Edit is proven, or after about 20 seconds without it. `auto_reconnect` in `status` gives `state` and `reason`. With `waiting_for_edit` it waits for an Edit inventory after a Play, and `unverified` keeps everything as it is.
-- `disconnect` releases the place. Ask first when others use it.
+- With permission, `connect` reuses Studio or the observer, or joins with the Studio account. Pending files can go out. `connected` can coexist with `edit_refusal`. Studio MCP alone has no file sync.
+- Wait through `joining` or `reconnecting`. Check `observer.copy.still_s` and `observer.last_end`. Only a fresh session shows what the server kept.
+- After Studio closes, check `auto_reconnect`. `waiting_for_edit` needs an Edit inventory after Play. Leave `unverified` alone. See [refused connect](recovery.md#refused-connect). Never use `take_over` or force a disconnect. `disconnect` releases your use.
 
 ## Packages and cloud
 

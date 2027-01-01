@@ -15,6 +15,7 @@ import sys
 import time
 
 from . import detached
+from . import bridge_instances
 from .bridge import _observer_record, closed_after, is_link, lock_file
 from .config import read_config
 
@@ -192,7 +193,7 @@ def _session(ws, place, connection=None):
         with ws.connect() as db:
             return _session(ws, place, db)
     return connection.execute("""SELECT session,epoch,mode,heartbeat,complete,last_snapshot,unloaded,
-        expected,snapshot_id,inventory_id,client_pid,client_started
+        expected,snapshot_id,inventory_id,client_pid,client_started,plugin_transport_error
         FROM sessions WHERE place=? AND protocol_version=3""", (place,)).fetchone()
 
 
@@ -236,6 +237,8 @@ def operation_pending(db, place):
 def _blocked(ws, db, place):
     if ws.outbound_pause(db, place)["paused"]:
         return "paused"
+    if bridge_instances.pending_write(db, place):
+        return "instance_delivery_unknown"
     if operation_pending(db, place):
         return "operation_pending"
     if ws._sync_issues(db, place, limit=1):
@@ -283,6 +286,7 @@ class _Bound:
     gone_at: float | None = None
     next_check: float = 0
     identify_by: float | None = None
+    edit_generation: tuple | None = None
 
     def save(self, db, place, *, decision=None, deadline=None):
         """Only the current plugin can consume its attempt. A fresh snapshot can replace the sessions row."""
@@ -732,6 +736,23 @@ class Recovery:
                 self._report(place, "monitoring")
             else:
                 ws.reconnect_status.pop(place, None)
+        generation = row["epoch"], row["inventory_id"], row["last_snapshot"]
+        if (row["mode"] != "Edit" or not row["last_snapshot"] or not row["inventory_id"]
+                or row["plugin_transport_error"] or row["heartbeat"] and not row["complete"]):
+            bound.edit_generation = None
+            return self._wait(place, "monitoring", "waiting_for_edit")
+        if not row["heartbeat"] and bound.edit_generation != generation:
+            # A goodbye clears complete, even when the last inventory never finished.
+            with ws.connect() as db:
+                receipt = db.execute("""SELECT 1 FROM request_results WHERE place=? AND session=? AND epoch=?
+                    AND endpoint='/snapshot/finish' AND created>=? AND json_type(response,'$.ok')='true'
+                    AND json_extract(response,'$._inventory_id')=? LIMIT 1""",
+                    (place, session, row["epoch"], row["last_snapshot"], row["inventory_id"])).fetchone()
+            if not receipt:
+                return self._drop(place, bound, "unverified_refresh")
+        bound.edit_generation = generation
+        if ws.reconnect_status.get(place, {}).get("reason") == "waiting_for_edit":
+            self._wait(place, "monitoring")
         if row["heartbeat"] and now - row["heartbeat"] < 3:
             if bound.silent is not None or bound.gone is not None or bound.identify_by is not None:
                 bound.deadline(ws, place, None)
@@ -771,7 +792,7 @@ class Recovery:
         # Gone, even when its PID already belongs to another process.
         if bound.gone is None:
             bound.gone, bound.gone_at = time.monotonic(), now
-        waiting = self._rejoin(place, bound)
+        waiting = self._rejoin(place, bound, row)
         if waiting:
             delay = min(30, 0.5 + (time.monotonic() - bound.gone) / 4)
             if waiting[1] in ("unidentified_studio", "unreadable_studio"):
@@ -859,7 +880,7 @@ class Recovery:
             return None, "no_previous_observer"
         return record, None
 
-    def _rejoin(self, place, bound):
+    def _rejoin(self, place, bound, sampled):
         """Start the observer again. Returns (state, reason) while something still has to change first."""
         from . import mcp, studio, studio_lifecycle
         ws = self.workspace
@@ -871,7 +892,7 @@ class Recovery:
         failed = status.get("state") in ("still_open", "not_saved", "dialog_open", "error", "interrupted")
         active = status.get("active") or status.get("pending")
         if (closed_after(ws.state, place, bound.contact)
-                or not active and recent and (action == "disconnect"
+                or not active and recent and (action == "disconnect" and status.get("state") != "shared"
                                               or action in ("close", "close_place") and not failed)):
             self._drop(place, bound)
             return self._report(place, "managed_close")
@@ -912,10 +933,11 @@ class Recovery:
                 except BlockingIOError:
                     return "verifying_exit", "observer_active"
                 db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
-                if not row or (row["session"], row["client_pid"], row["client_started"]) != (
-                        bound.session, bound.pid, bound.started):
+                if _session(ws, place, db) != sampled:
                     return "verifying_exit", "session_changed"
+                row = db.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
+                if _leases(ws, place) != leases:
+                    return "verifying_exit", "leases_changed"
                 config = read_config(ws.root)
                 if config.get("auto_reconnect", True) is not True:
                     return self._drop(place, bound, "disabled", db=db)
@@ -932,6 +954,11 @@ class Recovery:
                     return "waiting_other_studio", reason
                 if bound.identify_by is not None and time.monotonic() >= bound.identify_by:
                     return self._drop(place, bound, "studio_identification_timeout", db=db)
+                identity = _identity(bound.pid)
+                if identity is not None and (not identity[1] or identity[1] == bound.started):
+                    return "verifying_exit", "unreadable_studio" if not identity[1] else "studio_running"
+                if bridge_instances.pending_write(db, place):
+                    return self._drop(place, bound, "instance_delivery_unknown", db=db)
                 if row["heartbeat"]:
                     # A crashed Studio never said goodbye, and its session would refuse the observer.
                     ws._end_session(db, place, row)

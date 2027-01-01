@@ -36,6 +36,7 @@ PACKAGE_SOURCES = (
     *(f"studioworkflow/{name}" for name in PACKAGE_DATA),
 )
 SDIST_GUIDES = (
+    "docs/backends.md", "docs/compatibility.md", "docs/kiustudio-integration.md",
     "CHANGELOG.md", "CONTRIBUTING.md", "docs/setup.md", "docs/prebuilt.md", "docs/workflow.md",
     "docs/studio.md", "docs/mcp.md", "docs/play-test.md", "docs/play-control.md", "docs/mac.md", "docs/api-diagnostics.md",
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
@@ -45,7 +46,7 @@ SDIST_GUIDES = (
 )
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
-    "setup.ps1", "setup.sh", "tests/measure_play.py", "tests/prepare_prebuilt.py", "tests/run.py", "tests/impact.py",
+    "setup.ps1", "setup.sh", "tests/measure_bridge.py", "tests/measure_play.py", "tests/prepare_prebuilt.py", "tests/run.py", "tests/impact.py",
     "tests/turn.py", "tests/observer_lifecycle.luau", "tests/operation_chunks.luau", "tests/studio_instances.luau",
     "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
     "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",

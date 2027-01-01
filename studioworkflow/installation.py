@@ -130,6 +130,10 @@ def _plugin_metadata(config, source):
 
 def _plugin_xml(config, key):
     source = (PACKAGE_ROOT / "observer.luau").read_text(encoding="utf-8")
+    if source.count("-- __WORKFLOW_INSTANCES__") != 1:
+        raise ValueError("Observer template must contain exactly one instance executor token")
+    executor = (PACKAGE_ROOT / "studio_instances.luau").read_text(encoding="utf-8")
+    source = source.replace("-- __WORKFLOW_INSTANCES__", executor)
     if source.count("__WORKFLOW_CONFIGURATION__") != 1:
         raise ValueError("Observer template must contain exactly one configuration token")
     embedded = {

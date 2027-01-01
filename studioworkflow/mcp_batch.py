@@ -9,7 +9,7 @@ import json
 import re
 import time
 
-from . import instance_paths, mcp_route, undo_steps
+from . import instance_guards, instance_paths, mcp_route, undo_steps
 from .new_scripts import outcome
 
 
@@ -87,6 +87,10 @@ def check_target(host, edit, called=""):
     if moves and not (valid_path(properties["Parent"]) and any(names_of(properties["Parent"]))):
         refuse("properties.Parent must name one instance, such as Workspace.Map. delete_instance removes one.")
     for name, value in properties.items() if isinstance(properties, dict) else ():
+        try:
+            instance_guards.check_name(name)
+        except ValueError as error:
+            refuse(f"properties: {error}.")
         # An editor would leave out the names it does not know and call an unchanged CFrame done.
         if isinstance(value, dict) and name != "Attributes" and not (
                 value and value.keys() <= {"position", "rotation"} or
@@ -242,6 +246,8 @@ def edits_of(host, a, operation):
     def refuse(message):
         raise host.ToolError(f"{message} {mcp_route.NOT_SENT}")
 
+    if "if_properties" in a:
+        refuse("if_properties only applies to a single set_properties edit.")
     edits, fields = a["edits"], FIELDS[operation]
     if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS or not all(isinstance(e, dict) for e in edits):
         refuse(f"edits must be a list of 1 to {MAX_EDITS} objects with {', '.join(fields)}.")
@@ -250,6 +256,8 @@ def edits_of(host, a, operation):
         refuse(f"{', '.join(sorted(inside))} goes inside each of edits.")
     checked = []
     for index, edit in enumerate(edits):
+        if "if_properties" in edit:
+            refuse(f"edits[{index}].if_properties only applies to a single set_properties edit.")
         edit = {**beside, **{name: value for name, value in edit.items() if value is not None}}
         check_target(host, edit, f"edits[{index}]: ")
         if isinstance(edit.get("properties", {}), dict):
@@ -312,16 +320,19 @@ def small_enough(refuse, items):
 
 # --- reads ---
 
-def with_properties(host, game, place, found, names):
+def with_properties(host, game, place, found, names, *, backend="auto", target="Edit", studio_id=None):
     """The matches of a find with these properties, read from the same source right after it."""
     matches = found.get("results") if isinstance(found, dict) else None
     if not matches:
         return found
+    if backend == "auto":
+        backend = "saved" if found["source"] in (mcp_route.SAVED, mcp_route.EXPORT) else found["source"]
     asked = {"paths": [match["path"] for match in matches], "properties": names}
     try:
-        read = mcp_route.read(host, game, place, "get", asked)
+        read = mcp_route.read(host, game, place, "get", asked, backend=backend, target=target, studio_id=studio_id,
+                              session=found.get("edit_session"))
     except host.ToolError as error:
-        return {**found, "properties_error": mcp_route.short(error)}
+        return {**found, "properties_error": f"{mcp_route.short(error)}. Another source was not used."}
     if (read["source"], read.get("version")) != (found["source"], found.get("version")):
         return {**found, "properties_error": "Another source answers now. Call it again."}
     for match, item in zip(matches, read["results"]):
@@ -340,27 +351,30 @@ def with_properties(host, game, place, found, names):
 
 # --- the edits ---
 
-def write(host, game, place, operation, edits):
+def write(host, game, place, operation, edits, *, backend="auto"):
     """The results keep the order of `edits`. So do the edits, except deletions, whose order keeps every path true."""
     order = deletion_order([edit["path"] for edit in edits]) if operation == "delete" else list(range(len(edits)))
     under = parents_made_here(edits) if operation == "create" else {}
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]
-    source = mcp_route.OBSERVER
-    try:
+
+    def observer():
         stopped = to_observer(host, game, place, operation, edits, order, under, results)
-    except host.NotLive as error:  # raised before anything is sent
-        if not isinstance(game, host.Game):
-            raise
-        source = mcp_route.STUDIO
-        stopped, one_step = to_studio(host, game, place, operation, edits, order, under, results, error)
-        undo = None, STUDIO_UNDO if one_step else ""
-    else:
-        undo = undo_steps.offer(host, game, place, results)
+        return mcp_route.OBSERVER, stopped, undo_steps.offer(host, game, place, results), None, None
+
+    def studio(source, view):
+        stopped, one_step, request = to_studio(host, game, place, operation, edits, order, under, results, source, view)
+        return source, stopped, (None, STUDIO_UNDO if one_step else ""), request, one_step
+
+    source, stopped, undo, request, one_step = mcp_route.write_via(
+        host, game, place, operation, backend, observer, studio)
     if operation == "create":
         name_parents(edits, under, results)
     else:
         mark_changed_paths(operation, edits, order, results, source)
-    return verdict(results, source, stopped, undo)
+    answer = verdict(results, source, stopped, undo, request)
+    if one_step is not None:
+        answer["undo_step"] = one_step
+    return answer
 
 
 def where(operation, edit):
@@ -437,7 +451,7 @@ def kept(answer, path):
     return {**item, "warnings": warnings} if warnings else item
 
 
-def to_studio(host, game, place, operation, edits, order, under, results, absent):
+def to_studio(host, game, place, operation, edits, order, under, results, source, view):
     """All of them in one script. Without a valid answer all of them are unknown, which is raised."""
     batch = []
     for index in order:
@@ -445,12 +459,12 @@ def to_studio(host, game, place, operation, edits, order, under, results, absent
         if index in under:
             item["under"], item["rest"] = under[index]
         batch.append(item)
-    answer = mcp_route.write_studio(host, game, place, operation, {"batch": batch}, absent)
-    entries = answer.get("results")
-    if (not isinstance(entries, list) or not 1 <= len(entries) <= len(order) or not all(
-            isinstance(entry, dict) and (isinstance(entry.get("result"), dict) if entry.get("ok") is True else
-                                         entry.get("ok") is False) for entry in entries)):
-        raise mcp_route.unknown(host, game, place, ValueError("its answer did not have the results"))
+    answer = mcp_route.write_studio(host, game, place, operation, {"batch": batch}, backend=source, view=view)
+    request = answer.get("instance_request_id") if source == mcp_route.PLUGIN else None
+    try:
+        entries = mcp_route.entries_of(answer, operation, len(order))
+    except ValueError as error:
+        raise mcp_route.unknown(host, game, place, error, request) from error
     stopped = None
     for index, entry in zip(order, entries):
         if entry["ok"]:
@@ -462,17 +476,17 @@ def to_studio(host, game, place, operation, edits, order, under, results, absent
             results[index].update(status="unknown", error=str(entry.get("error"))[:300])
             stopped = f"The result of {results[index]['path']} is unknown."
     if len(entries) < len(order) and stopped is None:
-        raise mcp_route.unknown(host, game, place, ValueError("its answer did not have every result"))
+        raise mcp_route.unknown(host, game, place, ValueError("its answer did not have every result"), request)
     if any(result["status"] in ("applied_in_studio", "unknown") for result in results):
         host.LIVE_EDITS[(str(game.root), place)] = time.time()
-    return stopped, answer.get("undo_step") is True
+    return stopped, answer.get("undo_step") is True, request
 
 
-def verdict(results, source, stopped, undo=(None, "")):
+def verdict(results, source, stopped, undo=(None, ""), request=None):
     """`undo` is the id and the steps of this call in the observer, or None, and what the note says of taking it back."""
     counts = collections.Counter(result["status"] for result in results)
     unverified = any("unverified_properties" in result for result in results)
-    whole = "applied_in_studio" if source == mcp_route.STUDIO else "sent"
+    whole = "sent" if source == mcp_route.OBSERVER else "applied_in_studio"
     if counts["unknown"]:
         status, note = "unknown", UNKNOWN_NOTE + MIXED_NOTE
     elif counts["session_ended"]:
@@ -480,7 +494,7 @@ def verdict(results, source, stopped, undo=(None, "")):
     elif set(counts) == {"not_needed"}:
         status, note = "not_needed", SAME_NOTE
     elif set(counts) <= {whole, "not_needed"}:
-        status, note = whole, mcp_route.STUDIO_NOTE if source == mcp_route.STUDIO else SENT_NOTE
+        status, note = whole, SENT_NOTE if source == mcp_route.OBSERVER else mcp_route.STUDIO_NOTE
     elif any(counts[name] for name in MADE):
         status, note = "partial", MIXED_NOTE
     else:
@@ -502,7 +516,8 @@ def verdict(results, source, stopped, undo=(None, "")):
         note += " Some properties read back differently: see unverified_properties."
     answer = {"ok": status in ("applied_in_studio", "not_needed") and not unverified, "source": source,
               "delivery": {"status": status, "retry_safe": False}, "server_confirmed": False,
-              "counts": dict(counts), **({"stopped": stopped} if stopped else {}),
+              "counts": dict(counts), **({"instance_request_id": request} if request else {}),
+              **({"stopped": stopped} if stopped else {}),
               **({"undo": undo[0]} if undo[0] else {}), "note": note.strip()}
     if status == "unknown":
         answer.update(mcp_route.UNKNOWN_DETAILS)
