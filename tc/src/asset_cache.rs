@@ -191,7 +191,17 @@ impl Directory {
             Mode::Create => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         };
         // SAFETY: one NUL-terminated component and a borrowed directory descriptor.
-        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_int) };
+        let open = || unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_int) };
+        let fd = open();
+        // Concurrent first opens of a lock on APFS can report ENOENT despite O_CREAT.
+        #[cfg(target_os = "macos")]
+        let fd = if fd < 0 && matches!(mode, Mode::Lock)
+            && std::io::Error::last_os_error().kind() == ErrorKind::NotFound
+        {
+            open()
+        } else {
+            fd
+        };
         if fd < 0 {
             return Err(IO);
         }
