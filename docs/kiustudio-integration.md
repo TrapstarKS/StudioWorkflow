@@ -6,8 +6,8 @@ and the Play processes. Studio's plugin and Studio MCP are separate routes.
 
 ## Compatibility
 
-[Cargo.toml](../tc/Cargo.toml) and [Cargo.lock](../tc/Cargo.lock) pin `studioworkflow-tc` 1.8.7 to kiustudio
-`8d46eeb098cc8533dbb758200d6da14d9d3bbcfb`. This is the only revision targeted here. Keep the following together
+[Cargo.toml](../tc/Cargo.toml) and [Cargo.lock](../tc/Cargo.lock) pin `studioworkflow-tc` 1.8.8 to kiustudio
+`976c120c08b7ba28d6891b6e454d1cd414cae128`. This is the only revision targeted here. Keep the following together
 when testing a replacement.
 
 | Dependency | What to exercise |

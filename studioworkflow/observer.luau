@@ -3,7 +3,7 @@ local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local StudioTestService = game:GetService("StudioTestService")
 
-local pluginVersion = "1.8.7"
+local pluginVersion = "1.8.8"
 local configuration = __WORKFLOW_CONFIGURATION__
 
 local placeId = game.PlaceId
