@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching Python host and native Play from this revision. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). The [1.8.7 release notes](release-1.8.7.md) cover that release only. Check the loaded host and executable versions if an option is missing, especially before relying on `create_folders`.
+Use a matching Python host and native Play from this revision. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). The [1.8.8 release notes](release-1.8.8.md) cover that release only. Check the loaded host and executable versions if an option is missing, especially before relying on `create_folders`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.8
+
+See [what 1.8.8 changes](docs/release-1.8.8.md).
+
+- Reuse an open Edit session for instance operations and clone a subtree with confirmation.
+- Batch initial script inventory work and track writes across lost replies.
+- Play uses the updated KiuStudio scheduler and releases cancelled task arguments earlier.
+
 ## 1.8.7 · Windows x64, Linux x64 and experimental macOS arm64
 
 See [what 1.8.7 changes](docs/release-1.8.7.md).

@@ -18,7 +18,7 @@ PLAY = "play_test"
 OBSERVER = "studioworkflow-tc"
 # A release changes these two. Copy the digest from the reviewed ZIP, never from prebuilt.py.
 CURRENT_VERSION = "1.8.8"
-CURRENT_ZIP_SHA256 = "b83a263716dfdee6cdf239ea3ccd7638cb159864c1b1f9accb471d784165c518"
+CURRENT_ZIP_SHA256 = "b1eec5a01ece42066dd5480125bdaacd4d188c2b75e076a4aa98d41eac17ab85"
 
 
 class NativeToolsTest(unittest.TestCase):
