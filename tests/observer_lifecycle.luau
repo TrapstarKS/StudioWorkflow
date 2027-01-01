@@ -3,7 +3,13 @@ local process = require("@lune/process")
 local luau = require("@lune/luau")
 local serde = require("@lune/serde")
 
-local observer = fs.readFile(process.args[1] or "studioworkflow/observer.luau")
+local path = process.args[1] or "studioworkflow/observer.luau"
+local observer = fs.readFile(path)
+local first, last = observer:find("-- __WORKFLOW_INSTANCES__", 1, true)
+if first then
+    local executor = fs.readFile((path:gsub("observer%.luau$", "studio_instances.luau")))
+    observer = observer:sub(1, first - 1) .. executor .. observer:sub(last + 1)
+end
 luau.compile(observer)
 
 local loadObserver = luau.load([[
@@ -12,10 +18,12 @@ local game = fixture.game
 local task = fixture.task
 local Instance = fixture.Instance
 local plugin = fixture.plugin
+local script = fixture.pluginScript
 local _G = fixture.globals
 local os = { clock = function() return fixture.now end }
+local DateTime = { now = function() return { UnixTimestampMillis = fixture.now * 1000 } end }
 local warn = function(message) table.insert(fixture.warnings, message) end
-local Enum = { HashAlgorithm = { Sha256 = "sha256" } }
+local Enum = { HashAlgorithm = { Sha256 = "sha256" }, FinishRecordingOperation = { Commit = "commit", Cancel = "cancel" } }
 local __WORKFLOW_CONFIGURATION__ = fixture.configuration
 ]] .. observer)
 
@@ -35,6 +43,10 @@ local function newFixture()
         requestResponses = {},
         warnings = {},
         operations = {},
+        instanceRequests = {},
+        replies = {},
+        recordings = {},
+        clones = 0,
         operationChunks = {},
         history = {},
         results = {},
@@ -51,9 +63,10 @@ local function newFixture()
         childScans = 0,
         sourceReads = 0,
         metadataEncodes = 0,
+        recordEncodes = 0,
         frameYields = 0,
         readCost = 0,
-        configuration = { endpoint = "http://fixture", key = "fixture-only", places = { ["1"] = "main" }, websocket_wakeup = false },
+        configuration = { endpoint = "http://localhost:12001", key = "fixture-only", places = { ["1"] = "main" } },
     }
 
     local function schedule(thread, delay, arguments)
@@ -183,6 +196,7 @@ local function newFixture()
         local instance = {
             ClassName = className,
             Name = name,
+            Archivable = true,
             Parent = parent,
             Source = source or "",
             children = {},
@@ -194,6 +208,38 @@ local function newFixture()
 
         function instance:IsA(expected)
             return self.ClassName == expected or (expected == "LuaSourceContainer" and self.ClassName == "ModuleScript")
+        end
+
+        function instance:IsDescendantOf(ancestor)
+            local parent = self.Parent
+            while parent do
+                if parent == ancestor then
+                    return true
+                end
+                parent = parent.Parent
+            end
+            return false
+        end
+
+        function instance:Clone()
+            fixture.clones += 1
+            local copy = node(self.ClassName, self.Name, nil, self.Source)
+            copy.ScriptGuid = fixture.cloneGuid
+            return setmetatable(copy, {
+                __newindex = function(child, key, value)
+                    rawset(child, key, value)
+                    if key == "Parent" and value then
+                        table.insert(value.children, child)
+                        fixture.game.DescendantAdded:Fire(child)
+                    end
+                end,
+            })
+        end
+
+        function instance:Destroy()
+            if self.Parent then
+                fixture:remove(self)
+            end
         end
 
         function instance:GetChildren()
@@ -229,6 +275,10 @@ local function newFixture()
             return table.clone(self.attributes)
         end
 
+        function instance:GetAttribute(key)
+            return self.attributes[key]
+        end
+
         function instance:SetAttribute(name, value)
             self.attributes[name] = value
             self.AttributeChanged:Fire(name)
@@ -259,6 +309,11 @@ local function newFixture()
 
     fixture.game = node("DataModel", "game")
     fixture.game.PlaceId = 1
+    fixture.placeChanged = signal()
+    function fixture.game:GetPropertyChangedSignal(property)
+        assert(property == "PlaceId")
+        return fixture.placeChanged
+    end
     fixture.game.DescendantAdded = signal()
     fixture.game.DescendantRemoving = signal()
     fixture.root = node("ReplicatedStorage", "ReplicatedStorage", fixture.game)
@@ -375,8 +430,19 @@ local function newFixture()
     function http:JSONEncode(value)
         assertUtf8(value)
 
+        if fixture.failReply and type(value) == "table" and value.reply and value.reply.ok then
+            error("Invalid instance data")
+        end
+
         if type(value) == "table" and value.class ~= nil then
             fixture.metadataEncodes += 1
+        end
+        if type(value) == "table" then
+            if value.metadata then
+                fixture.recordEncodes += 1
+            elseif value.entries or value.scripts then
+                fixture.recordEncodes += #(value.entries or value.scripts)
+            end
         end
 
         return serde.encode("json", value)
@@ -396,6 +462,13 @@ local function newFixture()
         if endpoint == "/snapshot/start" then
             fixture.complete = false
             fixture.staging = {}
+            response.script_guids = fixture.scriptGuids
+            if fixture.capabilities then
+                for _, name in fixture.capabilities do
+                    assert(table.find(payload.capabilities, name))
+                end
+                response.capabilities = fixture.capabilities
+            end
         elseif endpoint == "/snapshot/manifest" then
             response.missing = {}
 
@@ -432,6 +505,7 @@ local function newFixture()
             response.complete = fixture.complete
             response.outbound_paused = fixture.outboundPaused
             response.operations = {}
+            response.instance_request = table.remove(fixture.instanceRequests, 1)
 
             if fixture.complete and payload.mode == "Edit" and not fixture.outboundPaused then
                 if fixture.singleDelivery then
@@ -442,6 +516,8 @@ local function newFixture()
                     fixture.operations = {}
                 end
             end
+        elseif endpoint == "/instance/result" then
+            fixture.replies[payload.id] = payload.reply
         elseif endpoint == "/operation/chunk" then
             response = table.clone(assert(fixture.operationChunks[payload.id])[payload.position])
         elseif endpoint == "/operation/result" then
@@ -463,6 +539,8 @@ local function newFixture()
     end
 
     function http:RequestAsync(request)
+        assert(request.Headers["X-Studio-Workflow-Key"] == fixture.configuration.key)
+        assert(request.Url:sub(1, #fixture.configuration.endpoint) == fixture.configuration.endpoint)
         local endpoint = string.sub(request.Url, #fixture.configuration.endpoint + 1)
         local maxTimeout = if endpoint == "/snapshot/finish" then 55 else 8
         assert(request.Timeout >= 1 and request.Timeout <= maxTimeout and request.Timeout % 1 == 0, "Invalid native timeout")
@@ -555,6 +633,20 @@ local function newFixture()
 
     local services = {
         HttpService = http,
+        ChangeHistoryService = {
+            TryBeginRecording = function(_, label)
+                if fixture.beforeRecording then
+                    fixture.beforeRecording()
+                end
+                return label
+            end,
+            FinishRecording = function(_, label, operation)
+                table.insert(fixture.recordings, { label = label, operation = operation })
+                if fixture.failFinish then
+                    error("Could not finish the recording")
+                end
+            end,
+        },
         EncodingService = {
             ComputeStringHash = function(_, input, algorithm)
                 assert(algorithm == "sha256")
@@ -633,6 +725,19 @@ local function newFixture()
         return operation
     end
 
+    function fixture:instance(payload)
+        local request = {
+            id = string.format("%032x", #self.requests + #self.instanceRequests),
+            session = self.controller.session,
+            epoch = self.requests[#self.requests].payload.epoch,
+            place_id = self.game.PlaceId,
+            expires_at = self.now + 10,
+            payload = payload,
+        }
+        table.insert(self.instanceRequests, request)
+        return request
+    end
+
     function fixture:count(endpoint)
         local total = 0
 
@@ -646,7 +751,7 @@ local function newFixture()
     end
 
     function fixture:close()
-        self.globals.StudioWorkflow.stop()
+        self.controller.stop()
         self:advance(0)
 
         if self.held then
@@ -678,6 +783,35 @@ test("normal inventory and exact-base application", function(fixture)
     fixture:advance(1)
     assert(fixture.writes == 1 and fixture.results[operation.id].outcome == "applied")
     assert(fixture.mirror[operation.path].source == "return 'local'")
+end)
+
+test("snapshot records and manifest rows are encoded only once per transfer", function(fixture)
+    fixture.capabilities = { "manifest" }
+    local source = 'return "\\n,}] %"\r\n-- café'
+    for index = 1, 20 do
+        fixture:add("Script" .. index, source)
+    end
+    fixture:start()
+    assert(fixture.recordEncodes == 42 and fixture.sourceReads == 21)
+    assert(fixture.mirror["ReplicatedStorage/Script20.luau"].source == source)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setMode(true)
+    fixture:advance(1)
+    assert(fixture.recordEncodes == 63 and fixture:count("/snapshot/batch") == 1)
+end)
+
+test("an incomplete finish acknowledgement cannot enable writes", function(fixture)
+    fixture.responseHook = function(endpoint, _, response)
+        if endpoint == "/snapshot/finish" then
+            response.complete = nil
+            fixture.responseHook = nil
+        end
+    end
+    fixture:start()
+    assert(fixture:count("/heartbeat") == 0)
+    fixture:advance(2)
+    assert(fixture:count("/snapshot/start") == 2)
 end)
 
 test("dirty edit during a suspended changes request survives its ACK", function(fixture)
@@ -817,6 +951,7 @@ test("server pause retry hint is bounded and resumes inventory", function(fixtur
         if endpoint == "/snapshot/start" and not intercepted then
             intercepted = true
             response.paused = true
+            response.snapshot_id = nil
             response.retry_after_seconds = 3
         end
     end
@@ -862,10 +997,10 @@ for _, endpoint in { "/snapshot/start", "/snapshot/batch", "/snapshot/finish", "
         fixture.holdRoute = endpoint
         fixture:start()
         local count = #fixture.requests
-        fixture.globals.StudioWorkflow.stop()
+        fixture.controller.stop()
         fixture:release()
         fixture:advance(10)
-        fixture.globals.StudioWorkflow.stop()
+        fixture.controller.stop()
         assert(#fixture.requests == count and fixture.writes == 0)
     end)
 end
@@ -873,9 +1008,9 @@ end
 test("stop interrupts network backoff and is idempotent", function(fixture)
     fixture.beforeRequest = function() error("VPN unavailable") end
     fixture:start()
-    fixture.globals.StudioWorkflow.stop()
+    fixture.controller.stop()
     fixture:advance(10)
-    fixture.globals.StudioWorkflow.stop()
+    fixture.controller.stop()
     assert(#fixture.requests == 1)
 end)
 
@@ -899,6 +1034,22 @@ test("identity is rechecked inside UpdateSourceAsync", function(fixture)
     fixture:advance(1)
     assert(fixture.writes == 0 and fixture.script.Source == "return 'base'")
     assert(fixture.results[operation.id].outcome == "rejected")
+end)
+
+test("a changed PlaceId fences the callback and retires the controller", function(fixture)
+    fixture:start()
+    fixture:operation("return 'not here'")
+    fixture.beforeWrite = function()
+        fixture.game.PlaceId = 2
+    end
+    fixture:advance(1)
+    assert(fixture.writes == 0 and fixture.script.Source == "return 'base'")
+    fixture.placeChanged:Fire()
+    fixture:advance(1)
+    assert(fixture.connected == 0)
+    for _, request in fixture.requests do
+        assert(request.payload.place_id == 1)
+    end
 end)
 
 test("rapid callback mode change reports no-write transient result", function(fixture)
@@ -1530,10 +1681,328 @@ test("a poll that outlives its epoch cannot start work for the new one", functio
     assert(fixture:count("/snapshot/start") == 2 and fixture.poll)
 end)
 
+test("an old poll refusal cannot cancel a newly negotiated poll", function(fixture)
+    polled(fixture)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setMode(true)
+    fixture:advance(1)
+    local polls = fixture:count("/poll")
+    fixture:answerPoll("refused")
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/start") == 2 and fixture:count("/poll") == polls + 1 and fixture.poll)
+end)
+
 test("a bridge that does not offer the poll never receives one", function(fixture)
     fixture:start()
     fixture:advance(5)
     assert(fixture:count("/poll") == 0 and fixture:count("/heartbeat") >= 5)
+end)
+
+local function setOwner(fixture)
+    return fixture:instance({
+        op = "set", writes = true, place_id = "1", path = "ReplicatedStorage.Example",
+        properties = { Attributes = { Owner = "team" } }, cleared = {}, cleared_attributes = {},
+    })
+end
+
+local function cloneExample(fixture)
+    return fixture:instance({
+        op = "clone", writes = true, confirm = true, place_id = "1", path = "ReplicatedStorage.Example",
+    })
+end
+
+local firstGuid = "{12345678-1234-5678-9ABC-123456789ABC}"
+local secondGuid = "ABCDEF12-3456-789A-BCDE-123456789ABC"
+local firstId = "12345678123456789abc123456789abc"
+local secondId = "abcdef123456789abcde123456789abc"
+
+test("clone needs both capabilities in the current inventory and confirmation for one path", function(fixture)
+    fixture.capabilities = { "instances", "instance_clone" }
+    fixture:start()
+    cloneExample(fixture).payload.confirm = 1
+    cloneExample(fixture).payload.batch = { { path = "ReplicatedStorage.Example" } }
+    cloneExample(fixture).payload.path = nil
+    fixture:advance(1)
+    assert(fixture.requests[#fixture.requests].payload.instance_clone == true)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture.capabilities = { "instances" }
+    fixture:setMode(true)
+    fixture:advance(1)
+    cloneExample(fixture)
+    fixture:advance(1)
+    local heartbeat = fixture.requests[#fixture.requests].payload
+    assert(heartbeat.instances and heartbeat.instance_clone == nil)
+    assert(fixture:count("/instance/result") == 4 and #fixture.recordings == 0 and fixture.clones == 0)
+    for _, reply in fixture.replies do
+        assert(reply.ok == false and reply.restored == true)
+    end
+end)
+
+test("a same-name clone updates both script identities before the next heartbeat", function(fixture)
+    fixture.capabilities = { "instances", "instance_clone" }
+    fixture.scriptGuids = true
+    fixture.script.ScriptGuid, fixture.cloneGuid = firstGuid, secondGuid
+    fixture:start()
+    local edit = cloneExample(fixture)
+    table.insert(fixture.instanceRequests, edit)
+    fixture:advance(1)
+    local answer = assert(fixture.replies[edit.id])
+    assert(answer.ok and answer.result.path == "ReplicatedStorage.Example~2", answer.error)
+    assert(answer.result.cloned_from == "ReplicatedStorage.Example~1" and fixture.clones == 1)
+    assert(not fixture.mirror["ReplicatedStorage/Example.luau"])
+    local original = fixture.mirror["ReplicatedStorage/Example~g" .. firstId .. ".luau"]
+    local copy = fixture.mirror["ReplicatedStorage/Example~g" .. secondId .. ".luau"]
+    assert(original.metadata.script_guid == firstId and copy.metadata.script_guid == secondId)
+    assert(copy.source == original.source and copy.metadata.instance_id ~= original.metadata.instance_id)
+end)
+
+test("a script clone with a duplicate GUID is refused before parenting", function(fixture)
+    fixture.capabilities = { "instances", "instance_clone" }
+    fixture.scriptGuids = true
+    fixture.script.ScriptGuid, fixture.cloneGuid = firstGuid, firstGuid:sub(2, -2):lower()
+    fixture:start()
+    local edit = cloneExample(fixture)
+    fixture:advance(1)
+    local reply = assert(fixture.replies[edit.id])
+    assert(fixture.clones == 1 and not reply.ok and reply.restored and reply.error:find("ScriptGuid"))
+    assert(#fixture.root.children == 1 and fixture:count("/changes") == 0)
+end)
+
+test("a second owner of a GUID in the source callback fences a pending edit", function(fixture)
+    fixture.scriptGuids = true
+    fixture.script.ScriptGuid = firstGuid
+    fixture:add("Example", "return 'sibling'").ScriptGuid = secondGuid
+    fixture:start()
+    local operation = fixture:operation("return 'new'", false, "Example~g" .. firstId)
+    operation.script_guid, operation.session, operation.epoch = firstId, fixture.controller.session, 0
+    fixture.beforeWrite = function()
+        fixture:add("Copy", "return 'base'").ScriptGuid = firstGuid
+    end
+    fixture:advance(1)
+    assert(fixture.updateCalls == 1 and fixture.writes == 0 and fixture.results[operation.id].outcome == "rejected")
+    assert(fixture.script.Source == "return 'base'" and fixture.mirror["ReplicatedStorage/Example~1.luau"].metadata.ambiguous)
+end)
+
+test("a negotiated instance request uses the poll and the next heartbeat reads the change", function(fixture)
+    fixture.capabilities = { "poll", "instances" }
+    fixture:start()
+    fixture:advance(3)
+    local edit = setOwner(fixture)
+    local read = fixture:instance({
+        op = "get", writes = false, place_id = "1", path = "ReplicatedStorage.Example", properties = { "Attributes" },
+    })
+    local before = fixture.now
+    fixture:announceWork()
+    assert(fixture.now == before and fixture.replies[edit.id].result.undo_step)
+    assert(fixture.replies[read.id].result.properties.Attributes.Owner == "team")
+    assert(fixture.mirror["ReplicatedStorage/Example.luau"].metadata.attributes.Owner.value == "team")
+    assert(#fixture.recordings == 1 and fixture.recordings[1].operation == "commit" and fixture.writes == 0)
+    for _, request in fixture.requests do
+        if request.endpoint == "/heartbeat" then
+            assert(request.payload.instances == true)
+        elseif request.endpoint == "/instance/result" then
+            assert(request.payload.session == edit.session and request.payload.epoch == edit.epoch)
+            assert(request.payload.place_id == 1 and request.payload.mode == "Edit")
+        end
+    end
+end)
+
+test("instance requests require negotiation with this inventory", function(fixture)
+    fixture:start()
+    setOwner(fixture)
+    fixture:advance(1)
+    assert(fixture.requests[#fixture.requests].payload.instances == nil)
+    assert(fixture:count("/instance/result") == 0 and fixture.script.attributes.Owner == nil)
+end)
+
+test("the plugin cannot be asked for its own source or internal services", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture.pluginScript = fixture:child("Script", "Plugin", fixture:folder("Plugins", fixture.game))
+    fixture:child("CoreGui", "Renamed", fixture.game)
+    fixture:start()
+    for _, path in { "Plugins.Plugin", "Renamed" } do
+        local read = fixture:instance({ op = "get", writes = false, place_id = "1", path = path, properties = { "Source" } })
+        fixture:advance(1)
+        assert(fixture.replies[read.id].ok == false and not fixture.replies[read.id].result)
+    end
+end)
+
+test("a script created through the plugin is observed with its initial source", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    local source = "return 'new'"
+    fixture.Instance.new = function(class)
+        assert(class == "ModuleScript")
+        local child = fixture:child(class, class, nil)
+        return setmetatable(child, {
+            __newindex = function(instance, key, value)
+                assert(key == "Parent" and instance.Source == source)
+                rawset(instance, key, value)
+                table.insert(value.children, instance)
+                fixture.game.DescendantAdded:Fire(instance)
+            end,
+        })
+    end
+    local edit = fixture:instance({
+        op = "create", writes = true, place_id = "1", parent = "ReplicatedStorage", class = "ModuleScript",
+        name = "New", source = source, properties = {}, cleared = {}, cleared_attributes = {},
+    })
+    fixture:advance(1)
+    assert(fixture.replies[edit.id].result.path == "ReplicatedStorage.New")
+    assert(fixture.mirror["ReplicatedStorage/New.luau"].source == source)
+end)
+
+test("a concurrent change defeats a conditional edit before the first write", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture.script:SetAttribute("Owner", "initial")
+    fixture:start()
+    local edit = setOwner(fixture)
+    edit.payload.if_properties = { Attributes = { Owner = "initial" } }
+    fixture.beforeRecording = function()
+        fixture.script:SetAttribute("Owner", "other")
+    end
+    fixture:advance(1)
+    local reply = fixture.replies[edit.id]
+    assert(reply.ok == false and reply.restored and reply.error:find("if_properties"))
+    assert(fixture.script.attributes.Owner == "other")
+end)
+
+test("stale or unbound instance requests cannot write", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    setOwner(fixture).epoch = 1
+    setOwner(fixture).session = "other"
+    setOwner(fixture).place_id = 2
+    setOwner(fixture).expires_at = fixture.now
+    setOwner(fixture).id = ""
+    fixture:advance(5)
+    assert(#fixture.instanceRequests == 0 and #fixture.recordings == 0)
+    assert(fixture:count("/instance/result") == 0 and fixture.script.attributes.Owner == nil)
+end)
+
+test("invalid, unconfirmed and paused instance edits are refused before writing", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    setOwner(fixture).payload.writes = false
+    setOwner(fixture).payload.place_id = "2"
+    setOwner(fixture).payload.op = "run"
+    setOwner(fixture).payload.properties = { Source = "return 'overwrite'" }
+    fixture:instance({ op = "delete", place_id = "1", path = "ReplicatedStorage.Example", writes = true, confirm = 1 })
+    fixture:advance(1)
+    fixture.outboundPaused = true
+    setOwner(fixture)
+    fixture:advance(1)
+    assert(fixture:count("/instance/result") == 6 and fixture.script.Parent == fixture.root)
+    assert(fixture.script.attributes.Owner == nil and fixture.script.Source == "return 'base'")
+    for _, reply in fixture.replies do
+        assert(reply.ok == false and reply.restored == true)
+    end
+end)
+
+test("a dropped instance result retries only the answer and a duplicate never executes", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    local edit = setOwner(fixture)
+    table.insert(fixture.instanceRequests, edit)
+    fixture.responseHook = function(endpoint)
+        if endpoint == "/instance/result" then
+            fixture.responseHook = nil
+            error("Lost the answer")
+        end
+    end
+    fixture:advance(2)
+    assert(#fixture.recordings == 1 and fixture.replies[edit.id].ok and #fixture.instanceRequests == 0)
+    local bodies = {}
+    for _, request in fixture.requests do
+        if request.endpoint == "/instance/result" then
+            table.insert(bodies, request.body)
+        end
+    end
+    assert(#bodies == 2 and bodies[1] == bodies[2])
+end)
+
+test("Play and Edit between starting an undo step and writing fence the instance request", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    setOwner(fixture)
+    fixture.beforeRecording = function()
+        fixture:setMode(false)
+        fixture:setMode(true)
+    end
+    fixture:advance(2)
+    assert(fixture:count("/snapshot/start") == 2 and fixture:count("/instance/result") == 0)
+    assert(fixture.script.attributes.Owner == nil)
+end)
+
+test("a deadline that passes before the first instance write prevents it", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    local edit = setOwner(fixture)
+    fixture.beforeRecording = function()
+        fixture.now = edit.expires_at
+    end
+    fixture:advance(15)
+    assert(fixture.script.attributes.Owner == nil and fixture:count("/instance/result") == 0)
+    assert(fixture:count("/snapshot/start") == 1)
+end)
+
+test("failure after an instance write cannot prove a refusal", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    fixture.failFinish = true
+    local edit = setOwner(fixture)
+    fixture:advance(1)
+    assert(fixture.script.attributes.Owner == "team")
+    assert(fixture.replies[edit.id].ok == false and fixture.replies[edit.id].restored == false)
+end)
+
+test("a reply that cannot be encoded leaves the deletion outcome uncertain", function(fixture)
+    fixture.capabilities = { "instances" }
+    local folder = fixture:folder("Old", fixture.root)
+    fixture:start()
+    fixture.failReply = true
+    local edit = fixture:instance({
+        op = "delete", place_id = "1", path = "ReplicatedStorage.Old", writes = true, confirm = true,
+    })
+    fixture:advance(1)
+    local reply = assert(fixture.replies[edit.id])
+    assert(folder.Parent == nil and reply.ok == false and reply.restored == false)
+    assert(fixture:count("/snapshot/start") == 1 and #fixture.recordings == 1)
+end)
+
+test("a yielded instance search cannot answer in another epoch", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    fixture:instance({ op = "find", writes = false, place_id = "1", name = "Absent", limit = 1, under = "ReplicatedStorage" })
+    local original = fixture.root.GetDescendants
+    fixture.root.GetDescendants = function()
+        return table.create(20000, fixture.script)
+    end
+    fixture.onFrameYield = function()
+        fixture.root.GetDescendants = original
+        fixture:setMode(false)
+        fixture:setMode(true)
+    end
+    fixture:advance(2)
+    assert(fixture.frameYields == 1 and fixture:count("/instance/result") == 0)
+    assert(fixture:count("/snapshot/start") == 2)
+end)
+
+test("an oversized instance answer leaves the source inventory running", function(fixture)
+    fixture.capabilities = { "instances" }
+    fixture:start()
+    local folder = fixture:folder("Large", fixture.root)
+    folder.attributes.Long = string.rep("x", 768 * 1024)
+    local read = fixture:instance({ op = "get", writes = false, place_id = "1", path = "ReplicatedStorage.Large", properties = {} })
+    fixture:advance(1)
+    local reply = assert(fixture.replies[read.id])
+    assert(reply.ok == false and #reply.error < 200)
+    for _, request in fixture.requests do
+        assert(#request.body <= 768 * 1024)
+    end
+    assert(fixture:count("/snapshot/start") == 1)
 end)
 
 -- Three scripts, and a bridge that grants batches.

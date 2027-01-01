@@ -688,12 +688,13 @@ class OwnerTests(unittest.TestCase):
     def test_status_names_the_studio_that_stopped_the_join(self):
         self.refused_join(**self.SEEN)
         with patch.object(bridge, "_observer_pid_absent", side_effect=lambda pid: pid == 43) as absent:
-            health, full = self.places()
+            with patch.object(edit_owner, "time", SimpleNamespace(time=Mock(return_value=time.time()))):
+                health, full = self.places()
             refusal = health["edit_refusal"]
             self.assertEqual(refusal, full["edit_refusal"])
             self.assertEqual((refusal["code"], full["next"]), ("studio_may_have_place", refusal["next"]))
             self.assertIn("PID 8 had this place (its own log) and nothing proves", refusal["reason"])
-            self.assertIn("close that Studio", refusal["next"])
+            self.assertIn("Do not close that Studio", refusal["next"])
             self.assertEqual(refusal["studio_check"]["studios"][0], {
                 "pid": 8, "age_seconds": 300, "matched": "place", "from": "own_log", "showing": "no_place"})
             self.assertGreaterEqual(refusal["studio_check"]["seconds_ago"], 5)
@@ -729,11 +730,11 @@ class OwnerTests(unittest.TestCase):
                  (dict(verdict="unknown", by="processes", studios=[dict(studio_9, age_seconds=12, showing="no_place")]),
                   "studio_unverified", "PID 9 started 12 s", "in a minute"),
                  (dict(verdict="unknown", by="processes", studios=[dict(studio_9, age_seconds=700)]), "studio_unverified",
-                  "Nothing tells which place Studio PID 9", "open another place"),
+                  "Nothing tells which place Studio PID 9", "Do not open another place"),
                  (dict(verdict="open", by="plugin", plugin=dict(pid=9, state="ready", heartbeat_age_seconds=14.0)),
                   "studio_owns_edit", "called in 14.0 s", "Call status"),
                  (dict(verdict="open", by="processes", studios=[dict(pid=9, matched="universe", **{"from": "possible_log"})]),
-                  "studio_may_have_place", "PID 9 may have another place of this experience", "close that Studio"))
+                  "studio_may_have_place", "PID 9 may have another place of this experience", "Do not close that Studio"))
         with patch.object(bridge, "_observer_pid_absent", return_value=False):
             for seen, code, why, step in cases:
                 with self.subTest(seen=seen):

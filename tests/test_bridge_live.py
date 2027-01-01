@@ -55,6 +55,18 @@ class LiveCase(fixtures.PluginCase):
 
 
 class Capabilities(LiveCase):
+    def test_clone_only_with_instance_transport_and_an_explicit_offer(self):
+        self.ws.instance_routes = True
+        offered = ["instances", "instance_clone"]
+        self.assertNotIn("capabilities", self.snapshot(self.record(), capabilities=["instance_clone"]))
+        self.snapshot(self.record(), capabilities=["instances"])
+        self.assertEqual(self.info()["capabilities"], ["instances"])
+        start = dict(count=0, snapshot_id="clone", capabilities=offered, request_id="offer")
+        self.assertEqual(self.post("/snapshot/start", **start)["capabilities"], offered)
+        self.ws.instance_routes = False
+        self.assertFalse(self.post("/snapshot/start", **start).get("capabilities"))
+        self.assertFalse(self.post("/snapshot/start", **{**start, "request_id": "new"}).get("capabilities"))
+
     def test_only_what_both_sides_know_is_granted_and_kept(self):
         identifier = "snapshot-1"
         start = self.post("/snapshot/start", count=0, snapshot_id=identifier, capabilities=["poll", "telepathy"])
@@ -528,20 +540,16 @@ class Wait(LiveCase):
         original = self.ws._file_sync
         echoed = []
 
-        def echo(sql):
-            if sql.startswith("SELECT id,state FROM operations"):
-                self.confirm(job)
-                echoed.append(job["id"])
-
         def interleave(connection, *args):
-            connection.set_trace_callback(echo)
-            try:
-                return original(connection, *args)
-            finally:
-                connection.set_trace_callback(None)
+            # Pending writes have been read. The script hash must still come from that same snapshot.
+            self.confirm(job)
+            echoed.append(job["id"])
+            return original(connection, *args)
 
         with patch.object(self.ws, "_file_sync", interleave):
-            self.assertEqual(self.state(flush=False), "pending")
+            item, = self.ask(self.path, flush=False)["files"]
+            self.assertEqual(item["state"], "pending")
+            self.assertEqual(item["studio_sha256"], bridge.digest(job["baseline"]))
         self.assertEqual(echoed, [job["id"]])
         self.assertEqual(self.state(flush=False), "waiting")
 
@@ -834,7 +842,7 @@ class Routes(LiveCase):
     def test_health_without_status_does_not_read_the_index(self):
         with patch.object(self.ws, "status", side_effect=AssertionError):
             health = self.http("/health?status=0")
-        self.assertEqual(health["routes"], ["poll", "wait", "wake"])
+        self.assertEqual(health["routes"], ["poll", "wait", "wake", "instances"])
         self.assertNotIn("status", health)
         self.assertIn("main", self.http("/health")["status"])
 
@@ -847,7 +855,7 @@ class Routes(LiveCase):
         raised.exception.close()
 
     def test_new_routes_need_the_key_and_a_valid_body(self):
-        for route in ("/poll", "/wait", "/wake"):
+        for route in ("/poll", "/wait", "/wake", "/instance/request", "/instance/status"):
             for key, code in (("wrong", 401), (None, 400)):
                 with self.subTest(route=route, code=code), self.assertRaises(HTTPError) as raised:
                     self.http(route, {"place": "nowhere"}, key)

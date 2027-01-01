@@ -87,11 +87,76 @@ class URLContracts:
     def test_auth_and_lock(self):
         self.assertEqual(self.request("/health", authenticated=False)[0], 401)
         self.assertEqual(self.request("/changes", {}, authenticated=False)[0], 401)
+        for path in ("/instance/request", "/instance/status", "/instance/result"):
+            self.assertEqual(self.request(path, {}, authenticated=False)[0], 401)
+            self.assertEqual(self.request(path, {})[0], 409 if path == "/instance/result" else 400)
         self.assertEqual(self.request("/unknown")[0], 404)
         self.assertEqual(self.request("/wakeup")[0], 503)
         self.assertEqual(self.request("/console", {})[0], 400)
         with self.assertRaises(WorkspaceUnavailable):
             make_server(self.workspace)
+
+    def instance_identity(self, capabilities):
+        self.assertIn("instances", self.request("/health?status=0")[1]["routes"])
+        snapshot = dict(protocol=3, snapshot_id="edit")
+        start = self.post("/snapshot/start", count=0, capabilities=capabilities, **snapshot)
+        self.assertCountEqual(start["capabilities"], capabilities)
+        self.post("/snapshot/finish", **snapshot)
+        with self.workspace.connect() as db:
+            inventory = db.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
+        return dict(place="main", session="observer-1", epoch=1, inventory_id=inventory, id="a" * 32)
+
+    def test_instance_delivery_and_receipt(self):
+        identity = self.instance_identity(["instances", "poll"])
+        edit = dict(op="set", path="Workspace.Door", properties={"Anchored": True}, place_id="1", writes=True)
+        request = dict(identity, payload=edit, timeout_seconds=20)
+        generation = self.post("/poll", protocol=3, generation=0, wait_seconds=0)["generation"]
+        poll = dict(protocol=3, generation=generation, wait_seconds=0)
+        self.assertFalse(self.post("/poll", **poll)["work"])
+        self.assertEqual(self.request("/instance/request", request),
+                         (200, dict(ok=True, id=identity["id"], state="queued")))
+        self.assertTrue(self.post("/poll", **poll)["work"])
+        self.assertNotIn("instance_request", self.post("/heartbeat", protocol=3))
+        fetch = dict(protocol=3, instances=True, request_id="fetch")
+        job = self.post("/heartbeat", **fetch)["instance_request"]
+        self.assertEqual((job["id"], job["payload"]), (identity["id"], edit))
+        self.assertNotIn("instance_request", self.post("/heartbeat", **fetch))
+        self.assertEqual(self.request("/instance/status", identity)[1]["state"], "delivered")
+        self.assertFalse(self.post("/poll", **poll)["work"])
+        reply = dict(ok=True, result={"path": edit["path"], "changed": ["Anchored"]})
+        result = dict(protocol=3, request_id="result", id=job["id"], reply=reply)
+        ack = self.post("/instance/result", **result)
+        self.assertEqual(self.post("/instance/result", **result), ack)
+        self.assertEqual(self.request("/instance/status", identity),
+                         (200, dict(ok=True, id=job["id"], state="completed", reply=reply)))
+        self.assertNotIn("instance_request", self.post("/heartbeat", protocol=3, instances=True))
+
+    def test_clone_uses_the_negotiated_instance_transport(self):
+        identity = self.instance_identity(["instances", "instance_clone"])
+        clone = dict(op="clone", writes=True, confirm=True, place_id="1", path="Workspace.Old", name="Copy")
+        request = dict(identity, payload=clone, timeout_seconds=20)
+        self.assertEqual(self.request("/instance/request", request)[1]["state"], "queued")
+        self.assertNotIn("instance_request", self.post("/heartbeat", protocol=3, instances=True))
+        heartbeat = dict(protocol=3, instances=True, instance_clone=True, request_id="fetch")
+        job = self.post("/heartbeat", **heartbeat)["instance_request"]
+        self.assertEqual((job["id"], job["payload"]), (identity["id"], clone))
+        self.assertNotIn("instance_request", self.post("/heartbeat", **heartbeat))
+        reply = {"ok": True, "result": {"name": "Copy", "class": "Folder", "path": "Workspace.Copy",
+                                        "cloned_from": clone["path"], "descendants": 0}}
+        self.post("/instance/result", protocol=3, id=job["id"], reply=reply)
+        self.assertEqual(self.request("/instance/status", identity),
+                         (200, dict(ok=True, id=job["id"], state="completed", reply=reply)))
+        self.assertEqual(self.workspace.operation(job["id"])["outcome"], "applied_in_studio")
+
+    def test_omitting_wait_paths_keeps_the_requested_details(self):
+        self.snapshot(protocol=3)
+        item = self.record()
+        item["metadata"]["class"] = "ModuleScript"
+        self.post("/changes", protocol=3, scripts=[item])
+        save(self.workspace.work_file("main", self.path), "return 88")
+        code, answer = self.request("/wait", dict(place="main", timeout_seconds=0, flush=False, details=True))
+        self.assertEqual(code, 200)
+        self.assertEqual([(file["path"], file["class"]) for file in answer["files"]], [(self.path, "ModuleScript")])
 
     def test_negotiated_inventory_and_ordered_receipts(self):
         caps = ["manifest", "operation_batch", "poll"]
@@ -266,6 +331,40 @@ class RustServer:
 
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
 class RustContracts(RustServer, URLContracts, unittest.TestCase):
+    def test_watcher_archives_same_size_replacements_with_their_original_time_once(self):
+        def wait_for_record(hashed):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with self.workspace.connect() as db:
+                    if db.execute("SELECT 1 FROM local_files WHERE path=? AND hash=?", (self.path, hashed)).fetchone():
+                        return
+                time.sleep(0.025)
+            self.fail("Native save did not update the file index")
+
+        self.snapshot(protocol=3)
+        wait_for_record(digest(self.record()["source"]))
+        path = self.workspace.work_file("main", self.path)
+        modified = path.stat().st_mtime_ns
+        expected = []
+        for text in ("return 2\n", "return 3\n"):
+            replacement = self.root / "replacement"
+            save(replacement, text)
+            os.utime(replacement, ns=(modified, modified))
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    replacement.replace(path)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            expected.append(digest(text))
+            wait_for_record(expected[-1])
+        events = self.workspace.history("main", self.path)["events"]
+        self.assertEqual([json.loads(e["details"])["hash"] for e in reversed(events) if e["kind"] == "local_saved"],
+                         expected)
+
     def test_connection_and_wait(self):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=30)
         self.addCleanup(conn.close)
@@ -436,8 +535,8 @@ def _select(self, place):
         return dict(changes=[dict(path=f'S/M{{i}}.luau') for i in range(201)])
     return _changes(self, place)
 
-def _wait(self, place, paths):
-    answer = _answer(self, place, paths)
+def _wait(self, place, paths, *options):
+    answer = _answer(self, place, paths, *options)
     if (self.state / 'many').exists() and not (self.state / 'probed').exists():
         answer['done'] = False
         (self.state / 'probed').touch()
@@ -497,6 +596,24 @@ bridge.Workspace.note_busy_request = _note_busy
 bridge.Workspace.poll_probe = _probe
 bridge.Workspace.poll_closed = _closed
 """, encoding="utf-8")
+
+
+@unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
+class LegacyHelperContracts(RustServer, unittest.TestCase):
+    auto_sync = False
+    request = URLContracts.request
+
+    def test_older_python_package_cannot_offer_instance_routes(self):
+        self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        instrument_package(self.package)
+        with (self.package / "studioworkflow/__init__.py").open("a", encoding="utf-8") as init:
+            init.write('bridge.ROUTES = ["poll", "wait", "wake"]\n')
+        URLContracts.setUp(self)
+        self.assertNotIn("instances", self.request("/health?status=0")[1]["routes"])
+        start = self.post("/snapshot/start", protocol=3, snapshot_id="edit", count=0,
+                          capabilities=["poll", "instances", "instance_clone"])
+        self.assertEqual(start["capabilities"], ["poll"])
+        self.assertEqual(self.request("/instance/request", {})[0], 409)
 
 
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")

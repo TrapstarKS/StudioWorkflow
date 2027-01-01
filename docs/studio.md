@@ -6,6 +6,8 @@ These instructions describe the Windows and macOS paths in this checkout. Native
 
 ## Work alongside the owner
 
+The [backend guide](backends.md) shows how to use structured instance operations without starting another editor. During Play, select an explicit Server or Client for inspection via Studio MCP. Recheck the Edit inventory once the owner finishes the test.
+
 **Keep the current Edit session for the configured place.** Check `status` and `changes` for that alias, including inventory age, `bridge_running`, `bridge_error`, holds and pending operations.
 A `live` process can still have blocked sync. Preserve other users' work, MCP clients, leases, holds, history and queued operations.
 
@@ -15,6 +17,8 @@ A `live` process can still have blocked sync. Preserve other users' work, MCP cl
 | Opens this place manually | Team Create may displace the observer. Never force that transition. If the plugin becomes the owner, require matching place and process identity, current `studio-plugin` session and epoch, and a fresh complete Edit snapshot before writing. Recheck conflicts and operations against the new inventory. |
 | Starts Play here or ownership becomes unclear | Leave Play running. Withhold new writes and saves for this place. Use authorized reads, mark stale observations and keep proposed changes outside the synced tree. For independent tests use a trusted disposable file and a [narrow local overlay](recording.md#overlay-selected-scripts). |
 | Closes a window manually | Reuse any valid observer. Otherwise inspect [recovery](#after-a-manual-close). A missing heartbeat, window or plugin alone cannot prove exit. |
+
+Between starting an observer and receiving its first status, `tc-PLACE.launch.json` can reserve the place. The host checks the executable, PID and process start time. While that child is running, `starting` with `launch_pending` prevents another start. This record alone cannot authorize an edit or a stop. After the process exits, the place lock holder can remove the stale reservation. Let the original join settle and check client leases before any recovery.
 
 Two games can be open at once, each in its own window with its own workspace. A place is matched by Place ID, never by which window is in front, so a call for one game never reads or edits the other. With two windows open, `studio action=close` and the save through the menu refuse when nothing proves which window has the place: the process of the plugin session, the process that StudioMCP reports, or the other windows naming other places. Wait for the plugin to connect, or close the other window by hand. When one of the two closes, only its place looks for the observer again. `auto_reconnect.state` is `waiting_other_studio` while the bridge cannot tell yet.
 
@@ -29,14 +33,15 @@ An open Studio does not make `connect` fail. What it does depends on that Studio
 | Studio | `connect` |
 | --- | --- |
 | Has this place, and its plugin calls in | Uses the plugin at once. During Play or a refresh `connected` is true and `edit_refusal` says what the writes wait for |
-| Is on its start page, in a local file, or in another place, also one of the same experience | Joins |
-| Had this place and left it | Joins |
-| Has this place without a working plugin | Answers `waiting`. The observer stays and joins by itself once that Studio closes or leaves the place |
+| Is on its start page, in a local file or in another place | Joins only if the observer can exclude a conflicting place or experience and the previous session has settled |
+| Had this place and left it | Check the exit, locks, pending edits and leases before another join |
+| Has this place without a working plugin, with verifiable Studio MCP | Returns `connection: "studio-mcp"` with the available targets. This gives no file inventory. Inspect [routes](backends.md) for specific operations |
+| Has this place without either transport | The observer can report `waiting` and check again when Studio leaves. Ambiguous or busy Studio MCP sessions can instead refuse access |
 | Does not say which place it has | The same, until it can be told apart |
 
 While it waits, `status` shows `join_stage: "waiting_studio"` and [what ties that Studio to the place](mcp.md#health-and-recovery), with its PID. `last_error` is `studio_place_or_universe_conflict` or `studio_unidentified`. Local files, search, syntax checks and `play_test` with `source="saved"` keep working. There is nothing to repeat: a second `connect` joins the same wait, and `disconnect` ends it.
 
-The observer looks at every open Studio before it joins and again before it sends the ticket, because a second session of one account ends the first. It joins only on a clear answer about all of them, never on a missing one. If the plugin of this place starts to call in, the observer leaves with exit code 4 (`studio_open`) and Studio is the editor. When that Studio closes, the bridge starts the observer again.
+The observer looks at every open Studio before it joins and again before it sends the ticket, because a second session of one account ends the first. It joins only on a clear answer about all of them, never on a missing one. If the plugin of this place starts to call in, the observer leaves with exit code 4 (`studio_open`) and Studio is the editor. After that Studio closes, automatic recovery can start the observer again if enabled and verified. An uncertain plugin receipt for this inventory blocks the handoff with `instance_delivery_unknown`. Check [instance history](backends.md#recover-a-lost-reply).
 
 A new attempt requires a verified exit of the last observer and a free observer lock. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery. Observers up to 1.8.6 do not wait: they leave with code 4, or with code 5 (`studio_unidentified`) after 20 seconds of doubt.
 
@@ -100,7 +105,7 @@ The catalog observed on December 17, 2026 included `list_plugin_actions`, `list_
 
 ## Open, save and close
 
-These commands and the StudioWorkflow `studio` actions manage configured places. They are separate from `studio_call` requests to Studio's own place tools. In particular, `studio` action `open` disconnects the shared observer and `close` can save and quit Studio. Leave both alone during Play.
+These commands and the StudioWorkflow `studio` actions manage configured places. They are separate from `studio_call` requests to Studio's own place tools. Managed `open` reuses an identified Studio or refuses an active observer. Never use a launch to evict someone. The `close` action can save and quit Studio. Leave both alone during Play.
 
 Managed open, save, close and connect share a per-place lock and a recorded operation state. A `connect` while another one runs waits for that one and answers with its state. Check `places[alias].lifecycle` in [health](mcp.md#health-and-recovery). An active or pending request can outlast the call that started it. Inspect the original operation before repeating anything. Use MCP [background open or close](mcp.md#monitor-an-approved-studio-operation) only if the schema supports jobs and `wait`. Poll with the returned `job_id`.
 
@@ -129,6 +134,8 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
 The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which `resolve_save` lifts once the save is settled. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+
+Before sending a save the host rechecks the observer, inventory revision, snapshot, local file stamps and lifecycle record. A change during preparation can block the request. A returned version must advance beyond the last one known here. An unrecognized refusal or a contradictory receipt leaves the result unconfirmed.
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 

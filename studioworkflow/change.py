@@ -21,6 +21,17 @@ MAX_BYTES = 1024 * 1024
 _LITERAL = re.compile(r'(?:-?[0-9]{1,18}(?:\.[0-9]{1,18})?|true|false|"[^"\\\r\n]{0,128}"|\'[^\'\\\r\n]{0,128}\')')
 
 
+def receipt_confirmed(receipt, place):
+    if receipt.get("via") == observer_save.VIA:
+        return observer_save.confirmed(receipt, place)
+    version = receipt.get("version")
+    return (receipt.get("via") == "studio-mcp" and receipt.get("state") in ("saved", "nothing_new")
+            and receipt.get("proof") != CLOUD_VERSION_PROOF and receipt.get("receipt_confirmed", True) is True
+            and receipt.get("read_only", False) is False
+            and (receipt["state"] == "nothing_new" and version is None or type(version) is int and version > 0)
+            and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
+
+
 @dataclass
 class Edit:
     path: str
@@ -109,9 +120,8 @@ def source(ws, db, place, path):
     if (meta.get("ambiguous") or not record["instance_id"] or record["instance_id"] != meta.get("instance_id")
             or session["session"] != record["session"] or ws.package_delivery_block(place, meta)):
         raise ValueError(f"Unverified script identity or package delivery blocked for {path}")
-    if db.execute("""SELECT 1 FROM leases WHERE place=?1 AND path=?2
-            UNION ALL SELECT 1 FROM operations WHERE place=?1 AND path=?2
-            AND (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))
+    if path in ws._pending_operations(db, place, (path,)) or db.execute("""
+            SELECT 1 FROM leases WHERE place=?1 AND path=?2
             UNION ALL SELECT 1 FROM autosync WHERE place=?1 AND path=?2 AND state='blocked' LIMIT 1""",
                   (place, path)).fetchone():
         raise ValueError(f"Script held, blocked or pending. Check history for {path}.")
@@ -201,7 +211,7 @@ def writer(ws):
 
 
 @contextlib.contextmanager
-def held(ws, db, place, edits):
+def held(ws, db, place, edits, report, *, reverting=False):
     """Holds every file of a batch in a transaction of its own and frees them with the last file, so a process that
     dies between two files leaves a batch that the bridge does not send."""
     if len(edits) < 2:
@@ -210,19 +220,25 @@ def held(ws, db, place, edits):
     holds = []
 
     def free():
-        db.executemany("DELETE FROM leases WHERE place=? AND path=? AND created=?", holds)
+        return db.executemany("DELETE FROM leases WHERE place=? AND path=? AND created=?", holds).rowcount
 
-    verify(ws, db, place, edits, changed=False)
+    if not reverting:
+        verify(ws, db, place, edits, changed=False)
     for edit in edits:
         ws._hold(db, place, edit.path)
         holds.append((place, edit.path, ws._held_since(db, place, edit.path)))
     db.commit()
     try:
         ws._begin(db)
-        free()
+        if free() != len(holds):
+            raise ValueError("A file hold changed before the batch could proceed.")
         yield
-    except Exception:  # the files are back as they were
+    except Exception:
         db.rollback()
+        if report["delivery"] == "unknown":
+            # A partial batch could leave on the next autosync scan.
+            report["held"] = [edit.path for edit in edits]
+            raise
         ws._begin(db)
         free()
         db.commit()
@@ -232,7 +248,7 @@ def held(ws, db, place, edits):
 def commit(ws, place, edits, report, cancelled):
     # The bridge takes the same SQLite writer lock before enqueueing any automatic delivery.
     written = []
-    with writer(ws) as db, held(ws, db, place, edits):
+    with writer(ws) as db, held(ws, db, place, edits, report):
         verify(ws, db, place, edits, changed=False)
         try:
             for edit in edits:
@@ -258,25 +274,38 @@ def commit(ws, place, edits, report, cancelled):
             raise
 
 
-def rollback_unsent(ws, place, edits):
+def rollback_unsent(ws, place, edits, report):
     # Once delivery could have happened, a rewrite could enqueue a second remote mutation.
-    with writer(ws) as db:
+    def unsent(db):
         require_owner(ws, db, place, edits[0].owner_identity)
         if read_config(ws.root) != ws.config:
-            return None
+            return False
         for edit in edits:
             if source(ws, db, place, edit.path) != (edit.before, edit.identity):
-                return None
+                return False
             if db.execute("""SELECT 1 FROM operations WHERE place=? AND path=? AND source=?
                            AND session=? AND epoch=? LIMIT 1""",
                           (place, edit.path, edit.after, *edit.identity[:2])).fetchone():
+                return False
+        return True
+
+    with writer(ws) as db:
+        if not unsent(db):
+            return None
+        with held(ws, db, place, edits, report, reverting=True):
+            # Taking durable holds released the writer lock. Check again before touching the first file.
+            if len(edits) > 1 and not unsent(db):
+                db.commit()
                 return None
-        result = restore(ws, place, edits)
-        for edit in edits:
-            if result[edit.path] == "restored":
-                ws.event(db, place, edit.path, "local_saved", {"hash": bridge.digest(edit.local)})
-        db.commit()
-        return result
+            result = restore(ws, place, edits)
+            partial = len(edits) > 1 and "preserved_conflict" in result.values()
+            for edit in edits:
+                if partial:
+                    ws._hold(db, place, edit.path)
+                if result[edit.path] == "restored":
+                    ws.event(db, place, edit.path, "local_saved", {"hash": bridge.digest(edit.local)})
+            db.commit()
+            return result
 
 
 def run(game, args, *, wait, save, proof, cancelled):
@@ -412,9 +441,10 @@ def run(game, args, *, wait, save, proof, cancelled):
                     if type(version) is not int or version < 1:
                         raise ValueError("Invalid saved version. Inspect Studio before retrying.")
                     report["save_version"] = version
-                if (via == "studio-mcp" and "proof" not in report
-                        and (state == "nothing_new" or state == "saved" and version is not None)):
-                    report["receipt_confirmed"] = receipt.get("receipt_confirmed", True) is True
+                if not team:
+                    report["receipt_confirmed"] = receipt_confirmed(receipt, place)
+                    if not report["receipt_confirmed"]:
+                        report["save"] = "not_asked" if via == "autosave" else "unconfirmed"
                 report["phase"] = "proof"
                 if team:
                     report["saved_content"] = None
@@ -453,11 +483,13 @@ def run(game, args, *, wait, save, proof, cancelled):
             if report["delivery"] == "pending":
                 report["delivery"] = "unknown"
                 with contextlib.suppress(Exception):
-                    rollback = rollback_unsent(ws, place, edits)
+                    rollback = rollback_unsent(ws, place, edits, report)
                     if rollback:
                         report["rollback"] = rollback
                         if set(rollback.values()) == {"restored"}:
                             report["delivery"] = "no_dispatch_observed"
+                        elif len(edits) > 1:
+                            report["held"] = paths
             if report.get("save_via") == observer_save.VIA:
                 if report["phase"] == "save":
                     return {**report, **mcp_health.issue("Team Create save not confirmed.", "save",
@@ -467,4 +499,6 @@ def run(game, args, *, wait, save, proof, cancelled):
                                                     code="saved_content_unverified"),
                         "action": "Inspect studio action=saved with paths and the receipt version. Do not resend."}
             return {**report, **mcp_health.issue(error, report["phase"], code="change_failed"),
-                    "action": "Inspect changes, history and saved content. Do not repeat writes or close Studio."}
+                    "action": ("The batch stays on hold. Review changes and history before releasing any file. "
+                               "Do not repeat the batch." if report.get("held") else
+                               "Inspect changes, history and saved content. Do not repeat writes or close Studio.")}

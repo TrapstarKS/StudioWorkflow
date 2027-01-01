@@ -8,8 +8,8 @@ import sqlite3
 import subprocess
 import time
 
-from . import mcp_jobs, observer_save
-from .change import CLOUD_VERSION_PROOF
+from . import edit_owner, mcp_jobs, observer_save
+from .change import receipt_confirmed
 
 LISTED = 20
 SPENT_SHOWN = 100  # milliseconds in all, below which nobody asks where they went
@@ -70,6 +70,7 @@ def finish(core, game, a, place, paths, saving):
     if core.CALLS.current() is not None:
         seconds = min(seconds, core.CALL_SECONDS - (SAVE_MARGIN if saving else 0))
     spent = {}
+    owner = edit_owner.read(game, place) if saving and isinstance(game, core.Game) else None
     report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0, spent)
     delivered, checked = report.pop("delivered", paths), report.pop("checked_files", None)
 
@@ -77,10 +78,27 @@ def finish(core, game, a, place, paths, saving):
         """Whether a file has another text now than the one that was compiled and seen in the place."""
         return bool(checked) and checked[1] != stamps(core, *checked[0], checked[2])
 
+    def check_batch():
+        if edited():
+            raise observer_save._Blocked("sync_pending", reason="mirror_changed")
+
+    def bind(operation):
+        operation.change_session = owner.identity[:2]
+        operation.edit_generation = owner.identity[4]
+        operation.check_batch = check_batch
+
     if saving and report["ok"] and "syntax" in report:
         report = {**report, "ok": False, "save": "not_asked",
                   "next": "The place holds these files, but nothing compiled them, so nothing was saved: syntax_note says why."}
     elif saving:
+        if report["ok"] and owner is not None:
+            current = edit_owner.read(game, place)
+            if not current.ready or current.read_only or owner.ready and owner != current:
+                report.update(ok=False, verdict="pending", next="The Edit session changed. Call finish again.")
+            else:
+                owner = current
+                game = copy.copy(game)
+                game._finish_save = bind  # this request alone, including its last check just before dispatch
         report = save(core, game, a, place, delivered, report, edited) if report["ok"] else {**report, "save": "not_asked"}
         if report["ok"] and edited():
             first = f"{SETTLE} " if report["next"].startswith(SETTLE) else NEVER_AGAIN
@@ -129,17 +147,21 @@ def in_place(core, game, place, paths, deadline, offline_wait, spent):
                 **({"error_count": syntax["error_count"]} if syntax.get("truncated") else {}),
                 "next": "Fix these lines and call finish again. A saved file is sent as it is, so the place can already "
                         "hold this text."}
-    unchecked = {} if syntax.get("ok") else {"syntax": "not_checked", "syntax_note": syntax.get("error")} if syntax else {}
+    unchecked = {} if syntax.get("ok") is True else {"syntax": "not_checked", "syntax_note": syntax.get("error")}
     if paths:
         phase("waiting_for_sync")
         answer = waited(core, game, place, paths, deadline, offline_wait)
         add(answer)
-        rows = answer["files"]
+        rows = answer.get("files") or []
         # A write can be confirmed while a newer text of the same file still waits.
         left = [row if row["state"] not in IN_PLACE else {**row, "state": "pending"} for row in rows
-                if row["state"] not in IN_PLACE or row.get("local_matches_place") is False]
+                if row["state"] not in IN_PLACE or row.get("local_matches_place", row["state"] == "in_sync") is not True]
         if left:
             return {**base, **unchecked, **undelivered(left, len(rows), answer)}
+        if (len(rows) != len(paths) or {row["path"] for row in rows} != set(paths)
+                or answer.get("all_synced", True) is not True or not whole and len(present) != len(paths)):
+            return {**base, **unchecked, "verdict": "pending",
+                    "next": "The wait did not confirm every requested file. Call finish again."}
     if whole:
         phase("comparing_place")
         status = quiet(core, game, place)  # before the comparison: a write that lands after it would go unseen
@@ -216,15 +238,6 @@ def different(compared, playing):
             ON_ITS_WAY if kind == "pending" and closing else NEXT[kind]}
 
 
-def receipt_confirmed(receipt, place):
-    if receipt.get("via") == observer_save.VIA:
-        return observer_save.confirmed(receipt, place)
-    return (receipt.get("via") == "studio-mcp" and receipt.get("state") in ("saved", "nothing_new")
-            and receipt.get("proof") != CLOUD_VERSION_PROOF and receipt.get("receipt_confirmed", True) is True
-            and (receipt["state"] == "nothing_new" or type(receipt.get("version")) is int)
-            and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
-
-
 def settled(core, game, place, edited):
     """A save asked before the bridge closed its rows, or the editor its round of changes, would be refused as
     sync_pending. The save itself still checks.
@@ -276,7 +289,8 @@ def save(core, game, a, place, paths, report, edited):
         return {**unknown, "note": "The save gave no answer that says what it did."}
     state, confirmed = receipt["state"], receipt_confirmed(receipt, place)
     stand_in = receipt.get("via") == "autosave" and state == "saved"  # the read of a version in place of a save
-    version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
+    version = next((receipt[key] for key in ("version", "observed_version")
+                    if type(receipt.get(key)) is int and receipt[key] > 0), None)
     said = "not_asked" if stand_in else "unconfirmed" if state in ("saved", "nothing_new") and not confirmed else state
     report = {**report, "save": said, "receipt_confirmed": confirmed, "instance_edits_verified": False,
               **observer_save.sync_fields(receipt),
@@ -285,6 +299,10 @@ def save(core, game, a, place, paths, report, edited):
     if receipt.get("code") == EARLIER:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
+        if state not in ("failed", "blocked", "busy", "not_open", "needs_user_action", "waiting_for_autosave",
+                          "unverified", "not_saved"):
+            return {**unknown, "note": "The save returned an unknown state.",
+                    "next": SETTLE if receipt.get("via") in (observer_save.VIA, observer_save.STUDIO) else COMPARE}
         return {**report, "ok": False, "verdict": "not_saved",
                 "next": next((receipt[key] for key in ("next", "action", "note", "message") if receipt.get(key)),
                              "status says what to do.")}
@@ -341,7 +359,11 @@ def saved_content(core, game, place, paths, version, confirmed):
             query = {"paths": group, **({"version": version} if version else {})}
             answer = core.saved_proof(game, place, query)
             version = answer["version"]
-            rows += answer["scripts"]
+            compared = answer["scripts"]
+            if ([row.get("path") for row in compared] != group
+                    or answer.get("ok") is not True and all(row.get("contained") is True for row in compared)):
+                raise ValueError("The saved comparison did not confirm the requested list of files.")
+            rows += compared
     except (core.ToolError, KeyError, *SKIPPED) as error:
         return {"ok": False, "verdict": "saved_not_compared" if confirmed else "save_unknown", "saved_content": "not_compared",
                 **({"version": version} if version else {}), "note": str(error)[:300],

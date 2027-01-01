@@ -233,7 +233,9 @@ def parts(game, health, places, tools=None, plugin=None):
                           "state": "same" if version == __version__ else "differs" if version else "unknown",
                           **({"stops": "save"} if record.get("save_version") is not True else {})})
     tools = tools or binaries.binary_status(game.root)
-    for name, row in (*tools.items(), ("rbx_query", binaries.query_status())):
+    if "rbx_query" not in tools:
+        tools = {**tools, "rbx_query": binaries.query_status()}
+    for name, row in tools.items():
         found.append({"part": name, **_tool_part(name, row)})
     return found
 
@@ -457,6 +459,17 @@ def workspace_identity(game, places):
     return {**identity, "guard": "mismatch"}
 
 
+INSTANCE_ADVICE = ("A plugin edit is pending or uncertain. Check history with instances=true and read back "
+                   "the affected properties in the same editor. Do not repeat the edit.")
+
+
+def place_routes(game, owner, info, observer, launcher, *, studio=None, lifecycle=None, binaries=None):
+    from . import capabilities, observer_save
+    return capabilities.describe(owner, info=info, observer=observer,
+                                 port=observer_save.observer_port(observer, game.config.get("port")),
+                                 studio={"launcher": launcher, **(studio or {})}, lifecycle=lifecycle, binaries=binaries)
+
+
 def summary(game, places, health, latency, versions, heartbeat, warnings, tool_error):
     from . import edit_owner, observer_save, studio
     code = (health or {}).get("code") or {}
@@ -511,6 +524,12 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
         owner = edit_owner.read(game, place, observer=observer)
         row.update(owner.public(
             bridge_ready=info.get("state") == "ready", port=observer_save.observer_port(observer, game.config.get("port"))))
+        row["routes"] = place_routes(game, owner, info, observer, result["studio_mcp"]["launcher"],
+                                     studio=row["studio"], lifecycle=lifecycle)
+        if info.get("instance_unsettled"):
+            row["instance_unsettled"] = True
+            row.setdefault("next", INSTANCE_ADVICE)
+            result.setdefault("next", f"{place}: {row['next']}")
         refused = edit_owner.standing(game, place, owner, observer, paused=info.get("outbound_paused") is True)
         if refused:
             row["edit_refusal"] = refused

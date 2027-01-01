@@ -13,7 +13,7 @@ import sqlite3
 import time
 import urllib.error
 
-from . import bridge, edit_owner, mcp_route, observer_save, saved_content
+from . import bridge, capabilities, edit_owner, mcp_route, observer_save, saved_content
 
 
 MAX_PATHS = 100
@@ -25,7 +25,6 @@ READY_SECONDS = 10  # for an editor between two inventories or busy with the bri
 # What the plugin and the observer watch. A script created anywhere else would never become a file.
 ROOTS = ("Workspace", "ReplicatedFirst", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterPlayer",
          "StarterGui", "StarterPack", "Lighting", "SoundService")
-MISSING = "has no child named"  # how both editors begin that answer
 CLOSED = ("No editor has this place open. connect joins without Studio, and studio action=open opens it. Ask before "
           "either.")
 PAUSED = "Outbound delivery is paused. pause_sync paused=false resumes it."
@@ -105,6 +104,11 @@ def refused(path, reason):
     return {"path": path, "state": "refused", "reason": str(reason)}
 
 
+def check_pending(path, pending):
+    if path in pending:
+        raise ValueError(f"An earlier edit of this script is unsettled. Check history operation=\"{pending[path]['id']}\".")
+
+
 def existing(ws, db, place, path):
     try:
         local = bridge.read_text(ws.work_file(place, path))
@@ -145,11 +149,13 @@ def plan(ws, place, paths):
         spelled_folders = {bridge.path_collision_key(folder): folder for folder in inside}
         held = {row["path"] for row in db.execute("SELECT path FROM leases WHERE place=?", (place,))}
         packages = packaged(ws, db, place)
+        pending = ws._pending_operations(db, place, paths)
         for path in paths:
-            if path in listed:
-                rows[path] = existing(ws, db, place, path)
-                continue
             try:
+                check_pending(path, pending)
+                if path in listed:
+                    rows[path] = existing(ws, db, place, path)
+                    continue
                 script = read_file(ws, place, path)
                 if path in held:
                     raise ValueError(HELD)
@@ -204,18 +210,29 @@ def ordered(scripts):
 def outcome(error, host):
     """What an error proves about an edit: "not_started", "refused", "unsent" or, without any proof, "unknown"."""
     text, cause = str(error), error.__cause__
-    if isinstance(cause, urllib.error.HTTPError):
-        if cause.code == 503 or mcp_route.NOT_STARTED in text.lower() or mcp_route.never_started(error):
-            return "not_started"
-        return "refused" if cause.code in (400, 401) else "unknown"
     if (getattr(error, "details", None) or {}).get("code") == mcp_route.UNKNOWN_DETAILS["code"]:
         return "unknown"
+    if isinstance(cause, urllib.error.HTTPError):
+        if mcp_route.queue_refusal(error) or mcp_route.never_started(error):
+            return "not_started"
+        return "refused" if cause.code in (400, 401) else "unknown"
     if text.endswith("Nothing was changed."):
         return "refused"
     said = mcp_route.NOT_SENT, "No edit sent", "Request not queued"
     if isinstance(error, host.NotLive) or any(words in text for words in said):
         return "unsent"
     return "unsent" if cause is not None and host.never_sent(cause) else "unknown"
+
+
+def absent(error, names):
+    """An editor reported exactly this missing child. It might instead have lost a parent."""
+    prefix = f'{".".join(names[:-1]) or "game"} has no child named '
+    raw = prefix + f'"{names[-1]}"'
+    for answer in (error, error.__cause__):
+        if isinstance(answer, mcp_route.Answered):
+            return str(answer) == raw
+    # Rust quotes the name using Debug, Studio interpolates it as is.
+    return mcp_route.observer_refusal(error, 400) in (raw, prefix + json.dumps(names[-1], ensure_ascii=False))
 
 
 def partial(answer):
@@ -227,9 +244,11 @@ class Batch:
         self.host, self.game, self.ws, self.place = host, game, ws, place
         self.deadline = time.monotonic() + seconds
         self.last_send = self.deadline - min(CONFIRM_SECONDS, seconds / 2)
-        self.editor = None
+        self.view = None
         self.view = self.ready()
-        self.editor = self.view.source, self.view.identity[0]
+        self.backend, = capabilities.plan(self.view, "create").require(host.ToolError)
+        self.writer = mcp_route.one_session(host, game)
+        self.writer.expected, self.writer.call = self.view.session, None
         self.known = set()  # instances that this editor showed or made
         self.folders = []
         self.sent = {}
@@ -243,7 +262,8 @@ class Batch:
         while True:
             view = edit_owner.read(self.game, self.place)
             if view.ready and not view.read_only:
-                if self.editor and self.editor != (view.source, view.identity[0]):
+                if self.view and (self.view.session != view.session or self.view.instances != view.instances
+                                  or self.view.instances and self.view != view):
                     raise Stop("The place changed editors during this call. Call again with the same paths.")
                 return view
             if view.ready:
@@ -274,8 +294,11 @@ class Batch:
         fields = {"path": list(names), "properties": []}
 
         def request():
-            if self.view.source == edit_owner.OBSERVER:
+            if self.backend == mcp_route.OBSERVER:
                 return self.game.live(self.place, "get", **fields)
+            if self.backend == mcp_route.PLUGIN:
+                return mcp_route.read(self.host, self.game, self.place, "get", fields, backend=self.backend,
+                                      expected_view=self.view)
             turn = mcp_route.studio_turn(self.game)
             if not turn.acquire(timeout=mcp_route.STUDIO_TURN_SECONDS):
                 raise self.host.ToolError("Another call is using this Studio")
@@ -289,16 +312,13 @@ class Batch:
         try:
             return self.ask(request)
         except (self.host.ToolError, mcp_route.Answered, RuntimeError, ValueError, OSError) as error:
-            if MISSING in str(error):
+            if absent(error, names):
                 return None
             raise Stop(f"{'.'.join(names)} could not be read in the place: {mcp_route.short(error)}.") from error
 
     def create(self, names, kind, **fields):
         """The editor's answer. ValueError: it refused and nothing was made."""
         fields = {"parent": list(names[:-1]), "name": names[-1], "class": kind, **fields}
-        # With the observer, a write that finds it gone must not go on to a Studio window.
-        send = (self.host.live_write if self.view.source == edit_owner.OBSERVER else
-                lambda game, place, operation, **asked: mcp_route.write(self.host, game, place, operation, asked))
         tried = []
 
         def request():
@@ -306,7 +326,10 @@ class Batch:
             if tried and self.look(names) is not None:
                 raise Lost("The editor said that it started nothing, and the place has it now.")
             tried.append(names)
-            return send(self.game, self.place, "create", **fields)
+            if self.backend == mcp_route.OBSERVER:
+                return self.host.live_write(self.writer, self.place, "create", **fields)
+            return mcp_route.write(self.host, self.writer, self.place, "create", fields, backend=self.backend,
+                                   expected_view=self.view if self.backend == mcp_route.PLUGIN else None)
 
         try:
             answer = self.ask(request)
@@ -315,6 +338,10 @@ class Batch:
             if proof == "refused":
                 raise ValueError(f"The editor refused it: {mcp_route.short(error)}") from error
             raise (Lost if proof == "unknown" else Stop)(f"{mcp_route.short(error)}.") from error
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError) as error:
+            if tried:
+                raise Lost("The editor gave no usable result for the create.") from error
+            raise
         delivery = answer.get("delivery") if isinstance(answer, dict) else None
         if not isinstance(answer, dict) or isinstance(delivery, dict) and delivery.get("status") == "session_ended":
             raise Lost("The editor's session ended during the edit.")
@@ -364,12 +391,20 @@ class Batch:
 
     def reserve(self, db, path, **details):
         """Records that this create is about to leave. Refused while another one, of any process, has no known end."""
-        last = db.execute("""SELECT kind,at FROM events WHERE place=? AND path=?
-            AND kind IN ('create_sent','create_refused','create_made','added') ORDER BY id DESC LIMIT 1""",
-                          (self.place, path)).fetchone()
-        if last and last["kind"] == "create_sent" and time.time() - last["at"] < DOUBT_SECONDS:
-            raise ValueError(f"A create of {path} left less than {DOUBT_SECONDS} seconds ago and its end is not known. "
-                             "Look for it with get_instance before calling again")
+        # A folder, a module and a script with a RunContext can all name the same child.
+        stem = path.partition(".")[0]
+        siblings = [stem, *(f"{stem}.{ending}" for ending in saved_content.KINDS)]
+        pending = self.ws._pending_operations(db, self.place, siblings)
+        for sibling in siblings:
+            check_pending(sibling, pending)
+            if db.execute("SELECT 1 FROM scripts WHERE place=? AND path=?", (self.place, sibling)).fetchone():
+                raise ValueError(f"The place got {sibling} during the call")
+            last = db.execute("""SELECT kind,at FROM events WHERE place=? AND path=?
+                AND kind IN ('create_sent','create_refused','create_made','added') ORDER BY id DESC LIMIT 1""",
+                              (self.place, sibling)).fetchone()
+            if last and last["kind"] == "create_sent" and time.time() - last["at"] < DOUBT_SECONDS:
+                raise ValueError(f"A create of {sibling} left less than {DOUBT_SECONDS} seconds ago and its end is not known. "
+                                 "Look for it with get_instance before calling again")
         self.ws.event(db, self.place, path, "create_sent", details)
 
     def settle(self, path, kind):
@@ -378,10 +413,14 @@ class Batch:
 
     def gate(self, db):
         """For a folder too, in one transaction with the record that it is about to leave."""
-        if self.ws.require_ready(db, self.place)["session"] != self.editor[1]:
+        session = self.ws.require_ready(db, self.place)
+        if ((session["session"], session["epoch"]) != self.view.identity[:2]
+                or self.view.instances and edit_owner.generation(session) != self.view.identity[4]):
             raise Stop("The place changed editors during this call. Call again with the same paths.")
         if self.ws.outbound_pause(db, self.place)["paused"]:
             raise Stop(PAUSED)
+        if self.ws.waits_for_save(self.place):
+            raise Stop(f"{observer_save.EDITS_WAIT} {observer_save.SETTLE}")
 
     def allow(self, script):
         """The last look at the index and the file before this script leaves."""
@@ -391,8 +430,6 @@ class Batch:
             key = self.place, script.path
             if db.execute("SELECT 1 FROM leases WHERE place=? AND path=?", key).fetchone():
                 raise ValueError(HELD)
-            if db.execute("SELECT 1 FROM scripts WHERE place=? AND path=?", key).fetchone():
-                raise ValueError("The place got this script during the call")
             if bridge.read_text(self.ws.work_file(*key)) != script.source:
                 raise ValueError("The file changed during the call. Call again when it is complete")
             self.ws.archive(db, script.source)
@@ -430,7 +467,10 @@ class Batch:
         if answer.get("path", script.instance) != script.instance:
             details["reason"] = (f"The editor calls it {answer['path']}: another instance got the same name meanwhile. "
                                  "Rename or delete one of them.")
+        if details.get("unverified_properties"):
+            details["warnings"] = answer.get("warnings") or ["Inspect unverified_properties with get_instance."]
         self.details[script.path] = details
+        return details
 
     # --- what the place was seen holding ---
 
@@ -440,14 +480,23 @@ class Batch:
         with self.ws.connect() as db:
             self.ws._begin(db)
             session = self.ws.require_ready(db, self.place)
+            if ((session["session"], session["epoch"]) != self.view.identity[:2]
+                    or edit_owner.generation(session) != self.view.identity[4]
+                    or script.path in self.ws._pending_operations(db, self.place, (script.path,))):
+                return False
             key = self.place, script.path
             record = db.execute("SELECT source,hash,metadata FROM scripts WHERE place=? AND path=?", key).fetchone()
             bound = db.execute("SELECT session,instance_id FROM file_identities WHERE place=? AND path=?",
                                key).fetchone()
             if record and record["hash"] == script.sha256:
-                instance = json.loads(record["metadata"]).get("instance_id", "")
+                metadata = json.loads(record["metadata"])
+                instance = metadata.get("instance_id")
+                if not instance or metadata.get("ambiguous"):
+                    return False
                 if not bound or tuple(bound) != (session["session"], instance):
                     self.ws.set_file_base(db, *key, record["source"], session["session"], instance)
+                return True
+            return False
 
     def confirm(self):
         """{path: answer} of every script that left, from the same evidence that wait_synced takes."""
@@ -463,8 +512,12 @@ class Batch:
                     again, same = item["local_sha256"] != script.sha256, seen[path] == script.sha256
                     if answer["state"] != "ready" or not same and not item["confirmed"]:
                         continue
-                    if not item["confirmed"]:
-                        self.bind(script)
+                    if path == self.lost and item["confirmed"] and answer.get("inventory_id") != self.view.identity[4]:
+                        rows[path] = {"path": path, "state": "unknown",
+                                      "reason": "The inventory changed after this create lost its reply. Do not repeat it."}
+                        continue
+                    if not item["confirmed"] and not self.bind(script):
+                        continue
                     if again or item["confirmed"]:
                         rows[path] = {"path": path, "state": "created", "confirmed": True, "sha256": seen[path],
                                       **({"note": CHANGED if same else ENDINGS if self.same_code(path) else NEWER}
@@ -478,6 +531,15 @@ class Batch:
                 self.host.pause(delays, until)
         for path in self.sent:
             if path in rows:
+                # The bridge can settle the text, but it cannot vouch for a property such as RunContext.
+                details = self.details.get(path, {})
+                fields = details.get("unverified_properties")
+                if isinstance(fields, list) and "Source" in fields and rows[path]["sha256"] == self.sent[path].sha256:
+                    fields = [name for name in fields if name != "Source"]
+                    if fields:
+                        details["unverified_properties"] = fields
+                    else:
+                        del details["unverified_properties"], details["warnings"]
                 continue
             if path == self.lost and seen.get(path) is None:
                 rows[path] = {"path": path, "state": "unknown", "reason": LOST}
@@ -519,7 +581,7 @@ def run(host, game, place, paths, *, wait):
             raise host.ToolError(f"{stop} {mcp_route.NOT_SENT} No script was created.") from stop
         scripts, rows = plan(ws, place, paths)
         stopped = None
-        for script in ordered(scripts.values()):
+        for index, script in enumerate(ordered(scripts.values()), 1):
             missing = next((path for path in (*script.inside, *script.requires)
                             if rows.get(path, {}).get("state") == "refused"), None)
             if stopped:
@@ -529,7 +591,10 @@ def run(host, game, place, paths, *, wait):
                 rows[script.path] = refused(script.path, f"It {verb} {missing}, which was not created")
             else:
                 try:
-                    batch.send(script)
+                    details = batch.send(script)
+                    if index < len(scripts) and details.get("unverified_properties"):
+                        stopped = (f"The editor could not verify all properties of {script.instance} on creation. "
+                                   "Inspect the script with get_instance. Do not create it again.")
                 except bridge.WorkspaceUnavailable as error:
                     stopped = f"{error}."
                     rows[script.path] = refused(script.path, f"Not sent. {stopped}")
@@ -543,9 +608,10 @@ def run(host, game, place, paths, *, wait):
                         rows[script.path] = refused(script.path, f"Not sent. {stopped}")
         rows.update(batch.confirm())
     files = [rows[path] for path in paths]
-    done = all(row.get("confirmed") is True or row.get("same_source") is True for row in files)
+    done = all((row.get("confirmed") is True or row.get("same_source") is True)
+               and not row.get("unverified_properties") for row in files)
     return {"ok": done, "place": place,
-            "source": mcp_route.OBSERVER if batch.editor[0] == edit_owner.OBSERVER else mcp_route.STUDIO,
+            "source": batch.backend,
             "counts": dict(collections.Counter(row["state"] for row in files)), "files": files,
             **({"folders": batch.folders} if batch.folders else {}), **({"stopped": stopped} if stopped else {}),
             **({"note": NOTE} if batch.sent else {})}

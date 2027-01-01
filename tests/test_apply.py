@@ -39,6 +39,20 @@ class ApplyTest(unittest.TestCase):
         result = self.workspace.queue_apply("main", self.path)
         self.assertEqual(result, {"state": "unchanged", "confirmed_sha256": digest(source)})
 
+    def test_cli_rejects_a_new_snapshot_between_owner_check_and_enqueue(self):
+        self.local("return 2\n")
+        queue = self.workspace.queue_apply
+
+        def changed(*args, **kwargs):
+            self.snapshot()
+            return queue(*args, **kwargs)
+
+        with patch.object(type(self.workspace), "queue_apply", side_effect=changed):
+            code, output, error = self.invoke("apply", "--place", "main", "--path", self.path, "--wait", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("edit_owner_changed", output + error)
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
+
     def test_ack_without_echo_is_not_confirmation_or_cli_success(self):
         operation = self.deliver()
         self.post("/operation/result", id=operation["id"], outcome="applied")

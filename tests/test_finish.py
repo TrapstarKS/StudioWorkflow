@@ -1,6 +1,7 @@
 """finish: one call from the last saved file to a verdict, and at most one save. Disposable folders and mocks only."""
 
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -106,6 +107,15 @@ class InPlaceTests(FinishCase):
             result = self.finish(self.desk(), save=True, confirm=True)
         self.assertEqual((result["ok"], result["verdict"], result["not_in_place"], result["save"]), (False, "pending", 1, "not_asked"))
 
+    def test_an_incomplete_wait_cannot_authorize_a_save(self):
+        first, second = ({"path": name + ".luau", "state": "in_sync"} for name in ("A", "B"))
+        for rows in ([], [first], [first, first], [first, {**second, "state": "applied"}]):
+            game = self.desk()
+            with self.subTest(rows=rows), mock.patch.object(mcp, "tool_wait_synced", return_value={"files": rows}):
+                result = self.finish(game, save=True, confirm=True)
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+                self.assertNotIn("studio-save", game.commands)
+
     def test_what_no_save_sends_is_not_in_place(self):
         game = self.desk({"changes": [edited("A.luau", "local_only")]})
         result = self.finish(game)
@@ -168,6 +178,26 @@ class InPlaceTests(FinishCase):
             result = self.finish(game, save=True, confirm=True)
         self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
         self.assertIn("changed while", result["next"])
+
+    def test_replacing_the_compiled_file_with_the_same_size_and_time_blocks_a_save(self):
+        game = self.desk()
+        original = game.cli
+        file, replacement = self.files / "A.luau", self.files / "new.tmp"
+        stamp = file.stat().st_mtime_ns
+
+        def later(command, *arguments):
+            answer = original(command, *arguments)
+            if command == "syntax":
+                replacement.write_bytes(b"return 2\n")
+                os.utime(replacement, ns=(stamp, stamp))
+                replacement.replace(file)
+                (self.files.parent / "Source" / file.name).write_bytes(file.read_bytes())
+            return answer
+
+        with mock.patch.object(game, "cli", side_effect=later):
+            result = self.finish(game, save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+        self.assertNotIn("studio-save", game.commands)
 
     def test_without_paths_an_edit_of_any_file_during_the_check_is_not_reported(self):
         game = self.desk()
@@ -236,10 +266,45 @@ class SaveTests(FinishCase):
                 self.assertIsNot(result.get("receipt_confirmed"), True)
                 self.assertEqual(game.commands.count("studio-save"), 1)
 
+    def test_an_unknown_save_state_is_not_a_refusal(self):
+        game = self.desk(receipt={"place": "lobby", "via": "studio-mcp", "state": "delivery_unknown"})
+        result = self.save(game)
+        self.assertEqual((result["ok"], result["verdict"]), (False, "save_unknown"))
+        self.assertTrue(result["next"].startswith(finish.NEVER_AGAIN))
+        self.assertEqual(game.commands.count("studio-save"), 1)
+
     def test_a_receipt_that_names_no_version_confirms_no_save(self):
         result = self.save(self.desk(receipt={key: value for key, value in SAVED.items() if key != "version"}))
         self.assertEqual((result["verdict"], result["receipt_confirmed"]), ("content_saved", False))
         self.assertEqual(self.save(self.desk(receipt={**SAVED, "state": "nothing_new", "version": None}))["verdict"], "saved")
+
+    def test_invalid_or_read_only_receipt_does_not_confirm_a_save(self):
+        for fields in ({"version": 0}, {"version": -1}, {"version": True}, {"read_only": True}):
+            with self.subTest(fields=fields):
+                game = self.desk(receipt={**SAVED, **fields})
+                result = self.save(game, paths=None)
+                self.assertEqual((result["ok"], result["verdict"], result["receipt_confirmed"]),
+                                 (False, "save_unknown", False))
+                self.assertEqual(game.commands.count("studio-save"), 1)
+
+    def test_a_mismatched_saved_comparison_is_not_content_proof(self):
+        for wrong_path, ok in (("A.luau", True), ("Other.luau", True), ("B.luau", False)):
+            with self.subTest(path=wrong_path, ok=ok):
+                game = self.desk()
+                original = game.cli
+
+                def wrong(command, *arguments):
+                    answer = original(command, *arguments)
+                    if command == "studio-saved":
+                        answer["scripts"][1]["path"] = wrong_path
+                        answer["ok"] = ok
+                    return answer
+
+                with mock.patch.object(game, "cli", side_effect=wrong):
+                    result = self.save(game)
+                self.assertEqual((result["ok"], result["verdict"]), (False, "saved_not_compared"))
+                self.assertTrue(result["next"].startswith(finish.NEVER_AGAIN))
+                self.assertEqual(game.commands.count("studio-save"), 1)
 
     def test_save_says_saved_only_with_a_receipt(self):
         later = {**SAVED, "receipt_confirmed": False, "proof": "cloud_version_after_script_edit"}

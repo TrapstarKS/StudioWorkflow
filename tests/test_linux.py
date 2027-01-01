@@ -55,10 +55,15 @@ class ProcessIdentityTest(unittest.TestCase):
         for invalid in (0, -1, None, "1", True, 2 ** 40):
             self.assertIsNone(linux.process_identity(invalid))
 
-    @unittest.skipIf(getattr(os, "getuid", lambda: 0)() == 0, "root reads every process")
     def test_a_process_of_another_user_keeps_its_start_time(self):
-        name, started = linux.process_identity(1)
+        # PID 1 can be our own process in a container. Deny only the executable lookup.
+        pid = os.getpid()
+        before = linux.process_identity(pid)
+        with mock.patch.object(linux.os, "readlink", side_effect=PermissionError) as denied:
+            name, started = linux.process_identity(pid)
+        denied.assert_called_once_with(f"/proc/{pid}/exe")
         self.assertIsNone(name)
+        self.assertEqual(started, before[1])
         self.assertGreater(started, 0)
 
     def test_a_program_replaced_by_an_update_keeps_its_name(self):
@@ -226,7 +231,6 @@ class StudioTest(unittest.TestCase):
         workspace = SimpleNamespace(config={"places": {"main": {"place_id": 5}}})
         with mock.patch.object(studio.platform, "system", return_value="Linux"), \
                 mock.patch.object(studio.studio_lifecycle, "phase"), \
-                mock.patch.object(studio, "_opening_session", return_value=None), \
                 mock.patch.object(studio, "plugin_connected", return_value=False), \
                 mock.patch.object(studio, "place_window_title", side_effect=AssertionError("no cloud read")):
             result = studio.open_place.__wrapped__(workspace, "main")

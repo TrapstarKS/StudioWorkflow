@@ -392,7 +392,7 @@ class UnansweringStudioTests(unittest.TestCase):
 
     def preflight(self, row, listed):
         """The checks before a call, when the list read after them holds `listed`."""
-        tools = {"get_studio_state": {}}
+        tools = {"get_studio_state": {"name": "get_studio_state"}}
         proxy = SimpleNamespace(call_tool=lambda name, arguments: {"mode": "Edit"})
         session = mcp.studio_session
         with mock.patch.object(session, "validate"), mock.patch.object(session, "check_identity"), \

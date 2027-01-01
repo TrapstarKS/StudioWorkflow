@@ -44,7 +44,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get, export and [your own Luau](#run-a-script-over-a-file) inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls. A place of hundreds of thousands of instances [opens in under a second](#large-files) |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
-| Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
+| Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `clone_instance`, `delete_instance`, `live_luau` |
 | Team Create observer | `connect`, `disconnect`, `undo` |
 | Headless Play and Edit captures | `play_test`, see [isolated replication](play-test.md#isolated-replication) and [viewport PNGs](play-test.md#viewport-captures) |
 | Asset preparation | [`seed_assets`](recording.md#prepare-assets-without-play) checks supported references and prepares authorized content from a saved document without running scripts. Check the loaded versions for [script selection](recording.md#overlay-selected-scripts) and [MP4 recording](recording.md#record-at-60-fps) in `play_test`. |
@@ -72,12 +72,12 @@ A program that reads these answers should send `full: true` or `mode: "full"` ov
 
 ### The short list
 
-The table above names 45 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
+The table above names 46 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
 
-- Most take an `action`, and each action is one of the other 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
+- Most take an `action`, and each action is one of the other 45 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - The list shows the fields of every action together. One that the action called does not take, such as `save` on `wait`, is refused before anything runs, and the answer names the action that takes it.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
-- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 45 names as before, so an installed skill, a permission rule or a script that uses them keeps working. Both ask for the same confirmations.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 46 names. All names from 1.8.7 still work. Both ask for the same confirmations.
 
 #### Rules to redo for the short list
 
@@ -88,7 +88,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 | `read` | `read`, `read_script`, `search`, `changes`, `place_diff`, `history`, `check_syntax` |
 | `edit` | `change`, `hold`, `apply`, `pause_sync`, `checkpoint` |
 | `sync` | `wait_synced`, `finish`, `verify_sync`, `connect`, `disconnect` |
-| `instances` | `explorer`, `get_instance`, `find_instances`, `set_properties`, `create_instance`, `delete_instance`, `undo` |
+| `instances` | `explorer`, `get_instance`, `find_instances`, `set_properties`, `create_instance`, `clone_instance`, `delete_instance`, `undo` |
 | `luau` | `live_luau`, `cloud_luau` |
 | `play` | `play_test`, `seed_assets` |
 | `studio` | `studio`, `studio_tools`, `studio_call` |
@@ -96,13 +96,13 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 | `cloud` | `experience`, `datastore`, `game_passes`, `developer_products`, `badges`, `bans`, `packages`, `publish_message` |
 | `admin` | `setup`, `update` |
 
-`status` and `console` keep their names. A rule by name covers every action of a short tool: allowing `instances` also allows its `delete`, and allowing `cloud` its writes. To tell them apart, use a hook that reads `action` in the arguments, or keep the longer names. In Claude Code the plugin's names start with `mcp__plugin_studioworkflow_studioworkflow__`. Set `STUDIOWORKFLOW_TOOLS=short` in the environment it starts from to turn the list on.
+`status` and `console` keep their names. A rule by name covers every action of a short tool. Allowing `instances` includes `clone` and `delete`. Allowing `cloud` includes its writes. To tell them apart, use a hook that reads `action` in the arguments, or keep the longer names. In Claude Code the plugin's names start with `mcp__plugin_studioworkflow_studioworkflow__`. Set `STUDIOWORKFLOW_TOOLS=short` in the environment it starts from to turn the list on.
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
 Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Every other Open Cloud write refuses without it, and the refusal shows what the call would send: `cloud_luau` with a script, `create` and `update` of `game_passes`, `developer_products` and `badges`, and the writes of `datastore`, `bans`, `publish_message` and `experience`. Nothing is sent by then. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
 
-A permission to open Studio, connect, save, start a Play or resume sync lasts for the task and the place that it was given for, also for the agents that share the task. Anything else is asked each time, for the exact target: to delete, overwrite with `force`, publish, restart servers, ban, message, change player data, prices, passes or badges, run cloud code, spend Robux, take over, close Studio or stop a Play. The approval of one deletion is not the approval of the next one.
+A permission to open Studio, connect, save, start a Play or resume sync lasts for the task and the place that it was given for, also for the agents that share the task. Ask each time for the exact target before you clone, delete, overwrite with `force`, publish, restart servers, ban, message, change player data, prices, passes or badges, run cloud code, spend Robux, take over, close Studio or stop a Play. The approval of one deletion is not the approval of the next one.
 
 ## CLI and MCP coverage
 
@@ -134,7 +134,9 @@ Use the contract the connector actually exposes. Keep jobs and sessions intact. 
 | Budget and result | `--seconds`, `--real-seconds`, `--report short`, `--report verdict` or `--report full`. The CLI waits for completion. | `seconds`, `real_seconds`, `report`. Poll and cancel by [run ID](#reading-or-cancelling-play). |
 | Scripted diagnostics | `play-test` with `--watch` (JSON object), `--probe`, `--probe-target`, `--perf` or `--strict-apis` | `play_test` with `watch`, `probe`, `probe_target`, `perf` or `strict_apis`. Check supported combinations. |
 | Isolated replication | `play-test --file sample.rbxl` with `--replication` and `--steps` as separate JSON arguments | [Isolated request](play-test.md#isolated-replication) with `file`, `replication` and `steps`. Keep capture and asset access separate. |
-| Connected observer | `live-luau` (alias `live_luau`) takes `--code` or `--stdin`. Choose `--read-only` for a scratch copy. | `live_luau` with `code` and `read_only: true` for the scratch copy. Both interfaces need the existing Team Create connection. |
+| Live Luau | `live-luau` (alias `live_luau`) takes `--code` or `--stdin` and `--backend auto`, `observer` or `studio`. | `live_luau` uses the observer or Studio MCP. Only the observer supports a scratch copy with `read_only: true` or CLI `--read-only`. |
+| DataModel | `call instances` with one JSON argument | [Structured reads and edits](#instances-in-any-state) with optional `backend`. |
+| Plugin receipts | `operation ID` or `history --instances --place demo --limit 10` | `history` with `operation` or `instances: true` and optional `before` and `limit`. |
 | Request a version | `studio-save --place demo` | `studio` action `save` on the eligible current Edit session. The [Team Create route](studio.md#save-through-team-create) requires a compatible observer and host, 1.6.1 or later. |
 | Saved script content | [`studio-saved --path PATH --version N`](workflow.md#verify-a-saved-script) | `studio` action `saved` with `paths` and `version` compares hashes. Omit both for timing only. |
 | Resolve a conflict | `rebase --place demo --path PATH` | `hold` with `action: "rebase"`. [Review both versions first](workflow.md#resolve-a-conflict). |
@@ -291,6 +293,7 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
 | `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
 | `places[alias].edit_refusal` | Present while no editor can be used for this place. `code` and `reason` name the proof that is missing, such as `observer_process_running`, `pending_operation` or `play`. `next` is the one step that follows. `connect`, `change`, `studio` and the instance writes refuse with the same code and wording. With `observer_exited` the exit is proven, so `connect` goes on to its other checks. With `observer_record_damaged`, [recover the record](setup.md#recover-a-stopped-legacy-observer) first. `works` and `blocked` list what can go on meanwhile and what waits. It is also there while outbound sync is paused (`outbound_paused`). |
+| `places[alias].routes` | Check `authority` and `operations` for this place. The short response keeps `read`, `write`, `clone`, `runtime_read` and `sync`. Use `mode: "health"` or `"full"` for `backends`, additional operations and verification steps. A `check_session` or `check_copy` candidate still needs evidence. `instance_api` retains its observer-only meaning. |
 | `places[alias].edit_refusal.studio_check` | What the observer saw of the open Studios when a join was refused or waits. `by` is `plugin`, `processes` or `timeout`, and `seconds_ago` its age. Each entry of `studios` has the `pid`, its `age_seconds`, and what `matched`: `place`, `universe`, `nothing` (shown to be elsewhere, so it does not block) or `unknown`. `from` says where: `own_log`, `launch` or `possible_log`, a log that may belong to another Studio. `showing` is what its own log says it has now. `plugin` has the state, the version and the age of the last call of the Studio plugin. Titles, paths and other places are never named. An observer before 1.8.7 does not tell any of it. |
 | `places[alias].edit_session` | The editor that has the place now, such as `studio-1a2b3c4d5e6f`. Pass it in `expect` of an [instance edit](#several-instances-in-one-call) that must not go anywhere else. |
 | `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. Edits of the place wait too. [`resolve_save`](studio.md#save-through-team-create) settles it, also for a save asked through Studio. An absent flag alone cannot authorize closure. |
@@ -317,7 +320,7 @@ Send independent calls at once. Replies carry the request ID and can arrive in a
 | --- | --- |
 | Local reads (`status`, `read`, `search`, `changes`, `history`, `console` and others) | Wait only for `setup` or `update` |
 | Edits to one place | One at a time, in the order sent. Other places and games do not wait |
-| `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection. An instance read that needs the same connection waits up to 10 seconds, then reads the saved copy |
+| `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection. An instance read can wait up to 10 seconds for that connection. Only an automatic, unpinned Edit read can fall back to a saved copy |
 | `studio` open, save and close, `finish` with `save`, `live_luau` that writes, `checkpoint` | Also after a `wait_synced` already running for that place |
 | `setup`, `update` | Alone: `setup` in the whole server, `update` in its project. No later request is read until `setup` ends |
 
@@ -330,18 +333,26 @@ A read sent beside a write may answer first. To read the result of a write, wait
 | `source` | Who answered | `age_seconds` |
 | --- | --- | --- |
 | `observer` | The Team Create observer of this place | 0 |
-| `studio` | The Edit DataModel of the one Studio window that has this Place ID | 0 |
+| `plugin` | A complete Edit inventory with instance access through the Studio plugin | 0 |
+| `studio` | A verified Studio MCP window and the requested DataModel | 0 |
 | `saved_version` | The newest version saved to Roblox, with its `version`. It is downloaded with the Open Cloud key when it is not here yet | Seconds since that version was saved |
 | `last_export` | The last copy that a Play of the live place left in `.studio-workflow/play/` | Seconds since that copy was made |
 
-The next source is asked only when the one before it is not there or stopped in the middle. An observer that is busy and says that it started nothing is asked again for up to 6 seconds first, and one that took a read gets 15 seconds. An answer such as "has no child named" is final. `live` says why no editor answered and `not_latest` why Roblox could not be asked for a newer version. A null `age_seconds` means that nothing on this computer says when that copy was saved.
+The optional `backend` is `auto`, `plugin`, `observer`, `studio` (Studio MCP) or `saved`. An explicit selection disables switching. In Edit, `auto` prefers the active editor. The updated plugin can answer without Studio MCP. Only an unavailable transport can lead to another read source. Access denials and instance errors are final.
+
+For a running Play, send `{"place":"demo","target":"Server","studio_id":"WINDOW","path":"Workspace.Door","properties":["Anchored"]}` to `get_instance`. Supply the ID from `list_roblox_studios`. The same fields `target` and `studio_id` work on `explorer` and `find_instances`. `Server` and `Client` require a unique advertised runtime target through Studio MCP. A pinned window or runtime read never switches to another editor or a saved version. Without `target` the request means Edit. A live or joining observer can block `execute_luau`, including during `waiting_studio`. Window discovery can still work when `routes.backends.studio` says `observer_in_use`. See [dispatch and verification](backends.md).
+
+A transport failure can leave a read without an answer. An observer that is busy and says that it started nothing is asked again for up to 6 seconds first, and one that took a read gets 15 seconds. An answer such as "has no child named" is final. `live` says why no editor answered and `not_latest` why Roblox could not be asked for a newer version. A null `age_seconds` means that nothing on this computer says when that copy was saved.
 
 A saved copy misses every later edit, and `note` says so when this server sent one after it: an old value there does not mean that the edit was lost. In it a class matches its exact name, except for common bases such as `BasePart`, `GuiObject` and `LuaSourceContainer`, and `Door~2` cannot be told from its same-named siblings, so that path is refused. Use [`rbxl_query`](#inspect-an-asset-reference) for a file you choose.
 
-`set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place: the observer, or the Studio window when there is no observer. `source` names it.
+`set_properties`, `create_instance`, [`clone_instance`](#clone-an-instance) and `delete_instance` select one live editor before delivery. They accept `backend` except `saved`. For `live_luau` use `auto`, `observer` or `studio`. The plugin accepts only the built-in operations. `source` identifies the route.
 
-- The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one. Only an edit that the observer answers it did not start, between two heartbeats or beside a save, is asked again for up to 6 seconds.
-- `expect` takes `observer`, `studio`, or the `edit_session` that `status` shows, which also pins the session. With another editor or session the call is refused with code `editor_differs` before anything is sent, and it never goes to the other route. If the editor changes while the call waits, the code is `edit_owner_changed`.
+- `set_properties` accepts `if_properties` for one Studio edit. Use a nonempty map of expected values as returned by `get_instance`. For example, `{"path":"Workspace.Door","if_properties":{"Anchored":false},"properties":{"Anchored":true}}`. A mismatch refuses the edit. Conditions reject nulls at any depth, numbers outside the open interval (−2⁵³, 2⁵³), script source and identity. Batches and the observer cannot compare conditions. This compares the displayed values, including numeric rounding. It cannot distinguish replaced instances with identical values.
+- A plugin response can include `instance_request_id`. Check `history(operation=ID)` or `history(instances=true, place=ALIAS, limit=10)` with the previous page's `next_before` as `before`. Page size is 1–100, default 20. A compact receipt records the local outcome without the arguments or reply. On `instance_unsettled`, wait for the earlier request and inspect the live instance. Never switch transports to repeat an uncertain write.
+
+- A write stays with the selected editor. For some operations a busy observer can explicitly confirm that no edit started. Only then can the host retry for up to 6 seconds. The observer clone request runs once.
+- `expect` takes `observer`, `studio`, or the `edit_session` that `status` shows, which also pins the session. `expect: "studio"` includes either Studio transport. With another editor or session the call is refused with code `editor_differs` before anything is sent, and it never goes to the other route. If the editor changes while the call waits, the code is `edit_owner_changed`.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
 - `delivery.status` is the result of an edit through the observer. `sent`: the whole edit left. `partial`: a part did not, and `warnings`, `not_replicated` or `unverified_properties` name it. `failed`: nothing changed. `session_ended`: the session ended during the edit, so what the place kept is unknown. `ok` stays false and `server_confirmed` false after any change, also with `sent`, because Team Create acknowledges no instance change. Read the instance back before relying on it.
 - `unconfirmed` there means that the edit is in the observer's copy and was still leaving this computer when the call was answered. It goes on by itself: do not repeat it. An older observer does not tell this apart from `sent`.
@@ -360,8 +371,32 @@ A saved copy misses every later edit, and `note` says so when this server sent o
 - The observer checks every attribute of an edit first and then sends each one that changed alone, removals included. An older observer sent the whole set in one message, and Team Create did not keep all of it on an instance that already existed. A session that ends between two attributes leaves the first ones made: read `not_left`.
 - New script files need no `create_instance`: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) reads them itself.
 - With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
-- In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
+- In Studio, check `delivery.status` for `applied_in_studio` or `partial`, and inspect `undo_step`. The plugin requires a recording. Studio MCP can return a change without a separate undo step. Only the observer supports the `undo` tool. A return from `live_luau` through Studio confirms the response alone. Check the actual effect before any further action.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
+
+### Clone an instance
+
+Use `clone_instance` to copy one archivable subtree in the same place in Edit. Read the source and destination first. Ask for approval for that copy. Send the source instance `path` and literal `confirm: true`. Omit `parent` to keep the same parent and `name` to keep the original name. Use a distinct name to make the copy easy to identify. This operation has no batch form or property overrides.
+
+For example, for an approved copy of a door in a disposable place, send this to the short tool `instances`. For `clone_instance`, omit `action`.
+
+```json
+{"action":"clone","place":"demo","path":"Workspace.Map.Door","parent":"Workspace.Map","name":"SideDoor","confirm":true}
+```
+
+Use `backend: "auto"` or pin one of the following routes. Check `routes.operations.clone` in status and use `expect` to require a particular Edit session. If an older plugin offers `instances` alone, `auto` can select Studio MCP before dispatch. A pinned `plugin` request refuses. A copy cannot target a saved file, another place or a running Play.
+
+| Backend | Requirements | Undo |
+| --- | --- | --- |
+| `plugin` | The plugin and bridge must negotiate both `instances` and `instance_clone` in a complete Edit inventory | Requires a Studio recording |
+| `studio` | A verified Studio MCP Edit window offering `execute_luau` | Check `undo_step` before relying on a separate recording |
+| `observer` | A writable Team Create observer. A fixed [Edit run](kiustudio-integration.md#cloning-in-edit) copies trees without scripts | Check the [shared observer history](#undo-in-the-observer) before undoing anything |
+
+Choose an instance below a service. Keep the destination under a service and outside the source tree. Use nonempty UTF-8 names without NUL. Every member must be `Archivable`. Studio refuses plugins and their contents. For copies containing scripts, both Studio routes check that `Source` matches `ScriptEditorService:GetEditorSource()` and require valid, distinct `ScriptGuid` values. The detached copy must already have a new GUID for every script before Studio attaches it to its parent. A missing, reused or unreadable GUID blocks the copy. Resolve unsaved script changes or identity problems with the owner.
+
+Read the copy at `path` and the original at `cloned_from` in the same editor. Siblings with the same name can change ordinals. For example, copying `Workspace.Door` beside itself can return `Workspace.Door~2` and `Workspace.Door~1`. Compare `path_segments` and `cloned_from_segments` for names containing a literal dot. Check `class`, `children`, `descendants` and the values or references you depend on. The descendant count excludes the copied root.
+
+For same-named scripts, wait for the plugin inventory and look up both file paths again. They can acquire `~g` suffixes based on their GUIDs. If the answer is lost, inspect the source, destination children and any plugin receipt before further work. Never send the clone again to recover a reply.
 
 ### Several instances in one call
 
@@ -389,7 +424,7 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 | `unknown`, `session_ended` | It left and its result is not known. Nothing leaves after it. With `unknown` the call is an error with code `delivery_unknown` | Read it back before any other edit |
 | `not_sent` | It never left. `stopped` says why | Send only those, each with the `parent` of its result if there is one |
 
-- The observer takes the edits one by one, with every check of a single edit before each. It starts no edit after 20 seconds, so a long list can end with `not_sent`. Studio takes the whole list in one script, as one undo step. When its answer is lost, the whole list is unknown.
+- The observer takes the edits one by one, with every check of a single edit before each. It starts no edit after 20 seconds, so a long list can end with `not_sent`. Studio processes the list in one call. Check `undo_step` for a shared undo recording. When its answer is lost, the whole list is unknown.
 - A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children. Put each child right after its parent, without a `~` number: a numbered parent beside a new one with its name could mean either, and the list is refused before anything is sent.
 - That holds only inside the list. In the next call the old path can mean an older instance, so a `refused` or `not_sent` child comes with `parent`, the names to send it under. It comes with `parent_edit` when the parent itself was not made or its result is not known: send both in one list, or find the parent first.
 - In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
@@ -516,7 +551,7 @@ For [place and permission workflows](studio.md#start-page-and-place-changes), ch
 
 ### Monitor an approved Studio operation
 
-Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. Without `background` the call answers with the outcome when Studio takes less than 50 seconds. After that the work goes on and the answer is `state: "running"` with a `job_id`. Do not repeat the open or close: a second one is refused with `studio_busy` and the same `job_id`. So is an instance edit, or a `studio_call` edit, of a place that is closing: it could be lost with the window. The command line has no such limit and waits to the end. Keep the returned `job_id` and poll with the same workspace and place. `connect` gives one too when the join is still going at its `timeout`.
+Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open. It refuses to displace a shared observer. The same option works for `close` after separate save and close approval. Without `background` the call answers with the outcome when Studio takes less than 50 seconds. After that the work goes on and the answer is `state: "running"` with a `job_id`. Do not repeat the open or close: a second one is refused with `studio_busy` and the same `job_id`. So is an instance edit, or a `studio_call` edit, of a place that is closing: it could be lost with the window. The command line has no such limit and waits to the end. Keep the returned `job_id` and poll with the same workspace and place. `connect` gives one too when the join is still going at its `timeout`.
 
 ```json
 {"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}
@@ -526,7 +561,7 @@ Check for `background`, `job_id` and action `wait` before using background jobs.
 
 ### Save or inspect a cloud version
 
-Always specify `action` on `studio`. The default `open` can disconnect the shared observer. Use the configured place alias. [Check delivery](workflow.md#what-the-evidence-proves), save once through the current Edit owner and verify the exact version separately.
+Always specify `action` on `studio`. The default `open` can launch Studio. It will not evict an observer. Use the configured place alias. [Check delivery](workflow.md#what-the-evidence-proves), save once through the current Edit owner and verify the exact version separately.
 
 Honor standing permission to save within its scope. Keep every required boolean confirmation, including `confirm: true` for `change` with `save: true` and `studio_call` with `save_place`. Managed `studio` uses its own schema. Publishing needs separate permission. After validation and delivery, check for any previous or pending save, including one from `change`. If eligible and still needed, call `studio` once with `{"action":"save","place":"demo"}`.
 
@@ -744,7 +779,7 @@ An edit that cannot be written for the server ends no session: it is in `first_e
 
 `connect` and `disconnect`:
 
-- The observer is shared. Every session that calls `connect` is counted in `users`, and `disconnect` stops it only once no other running session uses it. `force` stops it for everyone, and so does `studio action=open`.
+- The observer is shared. Every session that calls `connect` is counted in `users`, and `disconnect` stops it only once no other running session uses it. Forced disconnect affects everyone and requires separate approval. Managed open refuses to evict an observer.
 - `connect` accepts a join `timeout` (default 45 seconds). A join can continue after the call returns. Inspect `status` and preserve the pending join. Do not repeat it.
 - Leave an existing Studio session intact. Never set `take_over`, force a disconnect or start a competing observer. Respect `auto_reconnect: false` after a manual close.
 - `status` inspects both [native tools](#binary-diagnostics-and-repair) without building. Automatic rebuild on `connect` applies only to a local observer build. For a stale local build, `connect` can [rebuild before joining](#source-builds). `rebuild: false` allows the existing binary. Check `observer_build_error` even after a successful join.
@@ -752,9 +787,9 @@ An edit that cannot be written for the server ends no session: it is in `first_e
 - `connect` and `disconnect` report `waited_seconds`. A `disconnect` whose observer is still running after 30 s returns an `error` with the next step.
 - Errors from the live DataModel tools include the observer's state and its last error. Those tools reach the local observer directly even when `HTTP_PROXY` or a system proxy is set.
 
-The `studio` action `open` interrupts the shared observer. Coordinate first. The separate `studio_call` tool `open_place` refuses to open a configured place with an active observer. After an authorized `studio` close with `reconnect: true`, check both the [close result](studio.md#open-save-and-close) and `reconnected`. An uncertain close blocks the requested rejoin.
+An authorized `connect` can return `connection: "studio-mcp"` when a verified window is available without plugin sync. Inspect the window, targets, `routes` and `edit_refusal` before writing. During Play or refresh, `connected` does not authorize Edit. Use [the compatibility matrix](compatibility.md) to interpret the result. The separate `studio_call` tool `open_place` refuses to open a configured place with an active observer. After an authorized `studio` close with `reconnect: true`, check both the [close result](studio.md#open-save-and-close) and `reconnected`. An uncertain close blocks the requested rejoin.
 
-`live_luau` runs Luau on the observer's local document. Mutations can replicate to collaborators. Rereading that copy cannot prove delivery or persistence. It requires `confirm: true` unless `read_only: true` requests a scratch copy. If `scratch_confirmed: false`, stop and investigate possible live effects. For live mutations `local_ok` describes the observer's copy. Check `delivery.status`, `server_confirmed` and `save_confirmed` [separately](#instances-in-any-state). If `delivery.retry_safe` is false, inspect each effect independently and [preserve uncertain outcomes](workflow.md#what-the-evidence-proves) without resending. Keep `confirm: true` mandatory for `delete_instance` even for an instance created in the current session.
+`live_luau` runs Luau on the observer's local document. Mutations can replicate to collaborators. Rereading that copy cannot prove delivery or persistence. It requires `confirm: true` unless `read_only: true` requests a scratch copy. If `scratch_confirmed: false`, stop and investigate possible live effects. For live mutations `local_ok` describes the observer's copy. Check `delivery.status`, `server_confirmed` and `save_confirmed` [separately](#instances-in-any-state). If `delivery.retry_safe` is false, inspect each effect independently and [preserve uncertain outcomes](workflow.md#what-the-evidence-proves) without resending. Keep `confirm: true` mandatory for `clone_instance` and `delete_instance`, even for an instance created in the current session.
 
 ## Binaries
 

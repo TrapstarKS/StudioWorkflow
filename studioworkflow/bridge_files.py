@@ -62,25 +62,38 @@ class Known(NamedTuple):
         return self[:3]
 
     @property
+    def written(self):
+        return self.mtime if os.name == "nt" else max(self.mtime, self.stamp)
+
+    @property
     def settled(self):
         """Whether the file was old enough when it was read for its time to tell a later write."""
-        written = self.mtime if os.name == "nt" else max(self.mtime, self.stamp)
-        return self.checked - written > RACY_NS
+        return self.checked - self.written > RACY_NS
 
 
 class Shelf(NamedTuple):
     """The scripts of a place, in order, by what its files hold against the index."""
-    version: int
-    records: int
+    version: int | None
+    records: int | None
     seen: dict
     paths: dict
     stale: set  # only the file tells
     uneven: set  # the index has the text, and its words may be split in another way
 
 
+class Comparison(NamedTuple):
+    """A read transaction's comparison of scripts, file bases and identities, without any source texts."""
+    version: int | None
+    session: str | None
+    based: dict  # hash when the base and the script are identical, None otherwise
+    unbased: list
+    replaced: set
+
+
 def record(connection, place, path, seen, text, hashed, checked):
     """`seen` was taken before the text was read, so a write in between leaves another time behind."""
-    known = Known(*seen, hashed, 0 if UNEVEN.search(text) else WORDS, checked)
+    uneven = "\x00" in text if text.isascii() else UNEVEN.search(text)
+    known = Known(*seen, hashed, 0 if uneven else WORDS, checked)
     connection.execute("INSERT OR REPLACE INTO local_files VALUES(?,?,?,?,?,?,?,?)", (place, path, *known))
     return known
 
@@ -96,14 +109,17 @@ def listing(root):
                 for entry in entries:
                     script = entry.name.endswith(".luau")
                     try:
-                        info = entry.stat(follow_symlinks=False)
+                        if os.name != "nt" and not script and not entry.is_dir(follow_symlinks=False):
+                            continue
+                        info = (os.stat(entry.path, follow_symlinks=False) if script and os.name != "nt"
+                                else entry.stat(follow_symlinks=False))
                         if _is_link(info):
                             continue
                         if stat.S_ISDIR(info.st_mode):
                             folders.append((prefix + entry.name + "/", entry.path))
                         elif script:
                             # On Windows the entry can still show the time of the previous write.
-                            found[prefix + entry.name] = seen_file(os.stat(entry.path))
+                            found[prefix + entry.name] = seen_file(os.stat(entry.path) if os.name == "nt" else info)
                     except FileNotFoundError:
                         continue
                     except OSError:
@@ -133,6 +149,8 @@ class LocalFiles:
         self.watch = None
         self.locks = {}
         self.places = {}
+        self.retry = {}  # a locked file can open again without another notice
+        self.stopped = {}
         self.lock = threading.Lock()
         self.numbers = itertools.count(1)
         self.touched = {}  # {(place, relative): number} written since they were last read, whatever their time says
@@ -153,7 +171,10 @@ class LocalFiles:
             lock = self.locks.setdefault(place, threading.Lock())
         with lock:
             # Taken before looking, so a save made meanwhile is reported again.
-            names = watch.take(self.folder(place)) if watch is not None else None
+            active = watch is not None and watch.active
+            names = watch.take(self.folder(place)) if active else None
+            if names is not None and (retry := self.retry.pop(place, None)):
+                names = {name.replace("\\", "/") for name in names} | retry
             seen = self.places.get(place)
             if fresh or seen is None or names is None or len(names) > NAMES_LIMIT:
                 seen = None
@@ -161,14 +182,29 @@ class LocalFiles:
                 seen = self._revise(place, seen, names)
             if seen is None:
                 seen = listing(self.folder(place))
-                if names:
+                if active:
+                    self.retry[place] = {path for path, info in seen.items() if info == HIDDEN}
+                # A missed Windows notification can hide a write that kept the file ID, size and time.
+                if (os.name == "nt" and watch is not None and not watch.mac
+                        and (active or self.stopped.get(place) is not watch)):
+                    self.touch(place, seen)
+                    if not active:
+                        self.stopped[place] = watch
+                elif names:
                     self.touch(place, (name.replace("\\", "/") for name in names if name.endswith(".luau")))
+                previous = self.places.get(place)
+                if previous == seen:
+                    return previous
             self.places[place] = seen
             return seen
 
     @property
     def watching(self):
         return self.watch is not None and self.watch.active
+
+    @property
+    def lost_watch(self):
+        return os.name == "nt" and self.watch is not None and not self.watch.active
 
     def touch(self, place, relatives):
         with self.lock:
@@ -187,37 +223,50 @@ class LocalFiles:
 
     def _revise(self, place, seen, names):
         """`seen` with these files looked at again, or None when the names do not say which files changed."""
-        root, files, touched, known = self.folder(place), dict(seen), [], None
+        root, touched, known = self.folder(place), [], None
+        revised, removed = {}, []
         for name in names:
             relative = name.replace("\\", "/")
             script = relative.endswith(".luau")
+            if not script and relative.lower().endswith(".luau"):
+                return None
             if relative not in seen:
-                known = known or {spelled(path) for path in seen}
-                if script and (SHORT_NAME.search(relative) or spelled(relative) in known):
-                    return None  # maybe the short form of a longer name, or a known file in another case
+                if SHORT_NAME.search(relative):
+                    return None
                 if script:
+                    known = known or {spelled(path) for path in seen}
+                    if spelled(relative) in known:
+                        return None
                     known.add(spelled(relative))
             try:
                 info = os.lstat(root / relative)
             except (FileNotFoundError, NotADirectoryError):
-                if script:
-                    files.pop(relative, None)
-                else:
+                if relative in seen:
+                    removed.append(relative)
+                else:  # a folder can also end in .luau
+                    known = known or {spelled(path) for path in seen}
                     prefix = spelled(relative) + "/"
                     if any(path.startswith(prefix) for path in known):
                         return None
                 continue
             except OSError:
                 if script:
-                    files[relative] = HIDDEN
+                    revised[relative] = HIDDEN
+                    self.retry.setdefault(place, set()).add(relative)
                     continue
                 return None
-            if not stat.S_ISREG(info.st_mode) or _is_link(info) or not script and SHORT_NAME.search(relative):
+            if not stat.S_ISREG(info.st_mode) or _is_link(info):
                 return None
             if script:
-                files[relative] = seen_file(info)
+                if (current := seen_file(info)) != seen.get(relative):
+                    revised[relative] = current
                 touched.append(relative)
         self.touch(place, touched)
+        if not revised and not removed:
+            return seen
+        files = {**seen, **revised}
+        for relative in removed:
+            del files[relative]
         return files
 
 
@@ -270,27 +319,77 @@ def expression(terms):
 class FileSearch:
     """Mixed into Workspace."""
 
-    def known_files(self, connection, place):
-        """{path: Known}. Empty when nothing was recorded, also in an index that no bridge of this release opened."""
+    @staticmethod
+    def _file_version(connection, place):
+        try:
+            row = connection.execute("SELECT version FROM local_file_versions WHERE place=?", (place,)).fetchone()
+            return row[0] if row else None
+        except sqlite3.OperationalError as error:
+            if "no such table" not in str(error):
+                raise
+            return None
+
+    def known_files(self, connection, place, *, version=None):
+        """{path: Known}. Pass a version only in a read transaction. A writer can still roll back."""
+        kept = self.file_records.get(place)
+        if version is not None and kept and kept[0] == version:
+            return kept[1]
         try:
             rows = connection.execute("SELECT path,mtime,size,stamp,hash,words,checked FROM local_files WHERE place=?",
                                       (place,))
-            return {row[0]: Known(*row[1:]) for row in rows}
+            known = {row[0]: Known(*row[1:]) for row in rows}
         except sqlite3.OperationalError as error:
             if "no such table" not in str(error):
                 raise
             return {}
+        if version is not None:
+            self.file_records[place] = version, known
+        return known
 
-    def _shelf(self, connection, place, seen, version):
-        """What the index knows about the files of this place, kept until the place or one of its files changes."""
-        records = self.file_records
-        kept = self.shelves.get(place)
-        if kept and version is not None and (kept.version, kept.records) == (version, records) and kept.seen is seen:
+    def _comparison(self, connection, place):
+        """Base and identity checks shared by changes, /wait and full scans. Only inside read transactions."""
+        version = self._inventory_versions(connection).get(place)
+        row = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+        session = row[0] if row else None
+        kept = self.comparisons.get(place)
+        if version is not None and kept and kept.version == version and kept.session == session:
             return kept
-        known = self.known_files(connection, place)
-        paths, stale, uneven = {}, set(), set()
-        for path, hashed in connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,)):
-            paths[path] = None
+        based, unbased, replaced = {}, [], set()
+        for path, has_base, same, changed in connection.execute("""
+                SELECT s.path,b.path IS NOT NULL,CASE WHEN b.source=s.source THEN s.hash END,
+                       i.session<>?1 OR i.instance_id<>COALESCE(json_extract(s.metadata,'$.instance_id'),'')
+                FROM scripts s LEFT JOIN file_bases b ON b.place=s.place AND b.path=s.path
+                LEFT JOIN file_identities i ON i.place=s.place AND i.path=s.path
+                WHERE s.place=?2 ORDER BY s.path""", (session, place)):
+            if changed and session is not None:
+                replaced.add(path)
+            if has_base:
+                based[path] = same
+            else:
+                unbased.append(path)
+        removed = connection.execute("""SELECT b.path FROM file_bases b WHERE b.place=?
+            AND NOT EXISTS (SELECT 1 FROM scripts s WHERE s.place=b.place AND s.path=b.path)""", (place,)).fetchall()
+        if removed:
+            based.update((row[0], None) for row in removed)
+            based = dict(sorted(based.items()))
+        comparison = Comparison(version, session, based, unbased, replaced)
+        if version is not None:
+            self.comparisons[place] = comparison
+        return comparison
+
+    def _shelf(self, connection, place, seen, version, paths=None):
+        """What the index knows about the files of this place, kept until the place or one of its files changes."""
+        records = self._file_version(connection, place)
+        kept = self.shelves.get(place)
+        if (kept and version is not None and records is not None and kept.seen is seen
+                and (kept.version, kept.records) == (version, records)):
+            return kept
+        known = self.known_files(connection, place, version=records)
+        if paths is None:
+            paths = (kept.paths if kept and version is not None and kept.version == version else
+                     dict(connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,))))
+        stale, uneven = set(), set()
+        for path, hashed in paths.items():
             now, file = seen.get(path), known.get(path)
             if now is None or file is None or file.seen != now or file.hash != hashed or not file.settled:
                 stale.add(path)
@@ -370,13 +469,17 @@ class FileSearch:
     def _file_matches(self, connection, terms, places, unread):
         """(row, excerpt) of the files that have every term, by place and path. What the index already knows word
         for word is not opened. `unread` collects the files nobody could read."""
+        if any(place not in self.config["places"] for place in places):
+            raise ValueError("Unknown place alias; use a name from studio-workflow.json")
         finders = [finder(term) for term in terms]
         seen = self.local_files.look(places)
         doubtful = self.local_files.read_again()
         connection.execute("BEGIN")  # one moment of the index: a place can be refreshed while this reads
         versions = self._inventory_versions(connection)
         shelves = {place: self._shelf(connection, place, seen[place], versions.get(place)) for place in sorted(places)}
-        indexed = any(len(shelf.stale) + len(shelf.uneven) < len(shelf.paths) for shelf in shelves.values())
+        lost_watch = self.local_files.lost_watch
+        indexed = not lost_watch and any(len(shelf.stale) + len(shelf.uneven) < len(shelf.paths)
+                                         for shelf in shelves.values())
         hits = self._hits(connection, terms, places) if indexed else None
 
         def wanted():
@@ -387,7 +490,7 @@ class FileSearch:
                     stale = stale.union(path for name, path in doubtful if name == place and path in shelf.paths)
                 paths = shelf.paths if hits is None else sorted(stale | shelf.uneven | hits[place] & shelf.paths.keys())
                 for path in paths:
-                    yield (place, path), path in stale
+                    yield (place, path), lost_watch or path in stale
 
         def matched(path, text):
             lowered = path.lower() if path.isascii() else None

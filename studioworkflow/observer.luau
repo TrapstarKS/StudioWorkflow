@@ -6,7 +6,9 @@ local StudioTestService = game:GetService("StudioTestService")
 local pluginVersion = "1.8.7"
 local configuration = __WORKFLOW_CONFIGURATION__
 
-local placeName = configuration.places[tostring(game.PlaceId)]
+local placeId = game.PlaceId
+local placeNumber = string.format("%.0f", placeId)
+local placeName = configuration.places[placeNumber]
 
 local CONSOLE_BATCH = 200
 local CONSOLE_BUFFER = 2000
@@ -15,8 +17,9 @@ local INVENTORY_SLICE_SECONDS = 0.005
 -- After this long an inventory stops yielding and finishes at once: at a very low frame rate the slices
 -- would otherwise delay the next heartbeat toward the bridge's stale-observer timeout.
 local INVENTORY_YIELD_LIMIT_SECONDS = 3
-local CAPABILITIES = { "operation_batch", "poll" }
+local CAPABILITIES = { "operation_batch", "poll", "instances", "instance_clone" }
 local OPERATION_BATCH = 16
+local MAX_INSTANCE_SECONDS = 30
 local MANIFEST_BYTES = 400000
 local POLL_SECONDS = 6
 -- Checked once a second, so with a poll open a heartbeat leaves every two seconds.
@@ -46,7 +49,7 @@ local function startConsoleForwarder()
     local forwarding = true
 
     local function flush()
-        while forwarding and #pending > 0 do
+        while forwarding and game.PlaceId == placeId and #pending > 0 do
             local count = math.min(#pending, CONSOLE_BATCH)
             local lines = table.move(pending, 1, count, 1, {})
             local success, response = pcall(function()
@@ -58,7 +61,7 @@ local function startConsoleForwarder()
                         ["X-Studio-Workflow-Key"] = configuration.key,
                     },
                     Body = HttpService:JSONEncode({
-                        place_id = game.PlaceId,
+                        place_id = placeId,
                         source = source,
                         lines = lines,
                         dropped = dropped,
@@ -78,7 +81,7 @@ local function startConsoleForwarder()
     end
 
     local connection = LogService.MessageOut:Connect(function(message, messageType)
-        if not forwarding then
+        if not forwarding or game.PlaceId ~= placeId then
             return
         end
 
@@ -102,7 +105,7 @@ local function startConsoleForwarder()
             repeat
                 task.wait(0.5)
                 flush()
-            until not forwarding or #pending == 0
+            until not forwarding or game.PlaceId ~= placeId or #pending == 0
 
             flushing = false
         end)
@@ -140,6 +143,7 @@ local sent = {}
 local dirty = {}
 local deleted = {}
 local knownPaths = {}
+local refreshPaths = false
 local running = true
 local initialized = false
 local epoch = 0
@@ -190,7 +194,7 @@ local allowedRoots = {
 }
 
 local function canEdit()
-    return RunService:IsEdit() and StudioTestService.EditModeActive
+    return game.PlaceId == placeId and RunService:IsEdit() and StudioTestService.EditModeActive
 end
 
 local EncodingService
@@ -239,7 +243,7 @@ end
 local function checkEpoch(expectedEpoch, requireEdit)
     local editing = refreshMode()
 
-    if not running or expectedEpoch ~= epoch or (requireEdit and not editing) then
+    if not running or expectedEpoch ~= epoch or game.PlaceId ~= placeId or (requireEdit and not editing) then
         error(obsoleteWork, 0)
     end
 end
@@ -269,7 +273,23 @@ local function transportCode(message)
     return "transport_failed"
 end
 
-local function httpRequest(endpoint, payload, requestTimeout)
+local function httpRequest(endpoint, payload, requestTimeout, encodedRecords)
+    local body
+    if encodedRecords then
+        -- Each row was already JSON-encoded to measure the batch.
+        local envelope = HttpService:JSONEncode(payload)
+        local field = if endpoint == "/snapshot/manifest" then ',"entries":[' else ',"scripts":['
+        body = envelope:sub(1, -2) .. field .. table.concat(encodedRecords, ",") .. "]}"
+    elseif endpoint == "/instance/result" then
+        local encoded, text = pcall(HttpService.JSONEncode, HttpService, payload)
+        if encoded and #text <= 768 * 1024 then
+            body = text
+        else
+            local reason = if encoded then "Instance reply exceeds 768 KiB" else "Could not encode the instance reply"
+            payload.reply = { ok = false, error = reason, restored = false }
+        end
+    end
+
     return {
         Url = configuration.endpoint .. endpoint,
         Method = "POST",
@@ -278,11 +298,11 @@ local function httpRequest(endpoint, payload, requestTimeout)
             ["Content-Type"] = "application/json",
             ["X-Studio-Workflow-Key"] = configuration.key,
         },
-        Body = HttpService:JSONEncode(payload),
+        Body = body or HttpService:JSONEncode(payload),
     }
 end
 
-local function post(endpoint, payload, expectedEpoch, requireEdit)
+local function post(endpoint, payload, expectedEpoch, requireEdit, encodedRecords)
     checkEpoch(expectedEpoch, requireEdit)
     payload.place_id = game.PlaceId
     payload.session = session
@@ -295,8 +315,8 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
     payload.plugin_transport_error = if reporting then reporting.code else nil
 
     local requestTimeout = if endpoint == "/snapshot/finish" then 55 else 8
-    local requestDeadline = if endpoint == "/snapshot/finish" then 120 else 55
-    local request = httpRequest(endpoint, payload, requestTimeout)
+    local requestDeadline = if endpoint == "/snapshot/finish" then 120 elseif endpoint == "/instance/result" then 8 else 55
+    local request = httpRequest(endpoint, payload, requestTimeout, encodedRecords)
     local deadline = os.clock() + requestDeadline
     local decoded
     local lastTransportError
@@ -367,11 +387,6 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
         error(obsoleteWork, 0)
     end
 
-    if payload.snapshot_id and decoded.snapshot_id ~= nil and decoded.snapshot_id ~= payload.snapshot_id then
-        invalidate()
-        error(obsoleteWork, 0)
-    end
-
     if decoded.outbound_paused ~= nil then
         outboundPaused = decoded.outbound_paused == true
     end
@@ -395,21 +410,90 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
         error(pausedWork, 0)
     end
 
+    if payload.snapshot_id and decoded.snapshot_id ~= payload.snapshot_id then
+        invalidate()
+        error(obsoleteWork, 0)
+    end
+
     if endpoint == "/heartbeat" then
         serverPaused = false
     end
 
-    if decoded.snapshot_required == true or (decoded.complete == false
-        and (endpoint == "/heartbeat" or endpoint == "/changes" or endpoint == "/snapshot/finish")) then
+    if decoded.snapshot_required == true or (endpoint == "/snapshot/finish" and decoded.complete ~= true)
+        or (decoded.complete == false and (endpoint == "/heartbeat" or endpoint == "/changes")) then
         initialized = false
         error(incompleteSnapshot, 0)
     end
 
-    if decoded.ok == false then
+    if decoded.ok == false or (decoded.ok ~= true and
+        (payload.snapshot_id or endpoint == "/record/chunk" or endpoint == "/changes" or endpoint == "/heartbeat")) then
         error("Studio workflow: server rejected " .. endpoint)
     end
 
     return decoded
+end
+
+local function executeInstances(REQUEST, checkRequest)
+    -- __WORKFLOW_INSTANCES__
+end
+
+local INSTANCE_WRITES = { tree = false, find = false, get = false, set = true, create = true, delete = true, clone = true }
+local instanceAttempts = {}
+
+local function handleInstance(response, expectedEpoch)
+    local request = response.instance_request
+    if not accepted.instances or response.ok ~= true or response.complete ~= true or response.epoch ~= expectedEpoch
+        or response.restart_required or response.busy or type(request) ~= "table"
+        or type(request.id) ~= "string" or #request.id ~= 32 or not request.id:match("^[0-9a-f]+$") or instanceAttempts[request.id]
+        or request.session ~= session or request.epoch ~= expectedEpoch or request.place_id ~= placeId
+        or game.PlaceId ~= placeId then
+        return false
+    end
+
+    local now = DateTime.now().UnixTimestampMillis / 1000
+    if type(request.expires_at) ~= "number"
+        or not (now < request.expires_at and request.expires_at <= now + MAX_INSTANCE_SECONDS + 0.001) then
+        return false
+    end
+    for id, expiresAt in instanceAttempts do
+        if expiresAt <= now then
+            instanceAttempts[id] = nil
+        end
+    end
+    -- Only the answer may be retried, even if the executor raises or the result never arrives.
+    instanceAttempts[request.id] = request.expires_at
+    local payload = request.payload
+    local deadline = os.clock() + (request.expires_at - now)
+    local function checkRequest()
+        checkEpoch(expectedEpoch, true)
+        if not initialized or serverPaused or game.PlaceId ~= placeId or (payload.writes and outboundPaused)
+            or os.clock() >= deadline or DateTime.now().UnixTimestampMillis / 1000 >= request.expires_at then
+            error(obsoleteWork, 0)
+        end
+    end
+
+    local reply
+    if type(payload) ~= "table" or payload.place_id ~= placeNumber
+        or type(payload.writes) ~= "boolean" or INSTANCE_WRITES[payload.op] ~= payload.writes
+        or ((payload.op == "delete" or payload.op == "clone") and payload.confirm ~= true) then
+        reply = { ok = false, error = "Invalid instance request or missing confirmation", restored = true }
+    elseif payload.op == "clone" and (not accepted.instance_clone or payload.batch ~= nil or payload.path == nil) then
+        reply = { ok = false, error = "Cloning requires a negotiated single path", restored = true }
+    elseif payload.writes and response.outbound_paused ~= false then
+        reply = { ok = false, error = "Outbound delivery is paused", restored = true }
+    else
+        checkRequest()
+        local executed, answer = pcall(executeInstances, payload, checkRequest)
+        checkRequest()
+        reply = if executed and type(answer) == "table" then answer
+            else { ok = false, error = "Instance request interrupted", restored = false }
+        if payload.op == "clone" and reply.restored ~= true then
+            refreshPaths = true
+        end
+    end
+
+    post("/instance/result", { id = request.id, reply = reply }, expectedEpoch, true)
+    return true
 end
 
 local function pollOnce(expectedEpoch)
@@ -457,6 +541,11 @@ local function pollForWork()
             break
         end
 
+        if expectedEpoch ~= epoch or not initialized or not accepted.poll then
+            polling = false
+            continue
+        end
+
         if not reached then
             polling = false
             pollFailures += 1
@@ -475,7 +564,7 @@ local function pollForWork()
             pollFailures = 0
             pollGeneration = answer.generation
 
-            if answer.work and expectedEpoch == epoch then
+            if answer.work then
                 pollSignals += 1
                 lastHeartbeat = 0
                 signalWake()
@@ -501,6 +590,9 @@ local function accept(capabilities)
     for _, capability in capabilities do
         accepted[capability] = true
     end
+    if not accepted.instances then
+        accepted.instance_clone = nil
+    end
 end
 
 local function supported(instance)
@@ -519,19 +611,26 @@ local function supported(instance)
     return parent == game and allowedRoots[ancestor.Name] == true
 end
 
--- Supported scripts only live under the allowed roots, so the rest of the DataModel is never walked.
-local function observedInstances()
-    local instances = {}
-
+-- Release each service's descendant list as soon as its scripts have been selected.
+local function observedScripts(yieldWhenBusy)
+    local scripts = {}
     for _, root in game:GetChildren() do
         if allowedRoots[root.Name] then
-            local descendants = root:GetDescendants()
-            table.insert(instances, root)
-            table.move(descendants, 1, #descendants, #instances + 1, instances)
+            if root:IsA("LuaSourceContainer") then
+                table.insert(scripts, root)
+            end
+            for index, instance in root:GetDescendants() do
+                if instance:IsA("LuaSourceContainer") then
+                    table.insert(scripts, instance)
+                end
+                if yieldWhenBusy and index % 100 == 0 then
+                    yieldWhenBusy()
+                end
+            end
         end
     end
 
-    return instances
+    return scripts
 end
 
 local function encodeSegment(name)
@@ -683,16 +782,10 @@ local function paths(instance, pass)
     if guid then
         if not pass.guidOwners then
             local owners = {}
-            for _, candidate in pass.instances or observedInstances() do
-                if candidate:IsA("LuaSourceContainer") then
-                    local id = scriptGuid(candidate)
-                    if id then
-                        if owners[id] == nil then
-                            owners[id] = candidate
-                        else
-                            owners[id] = false
-                        end
-                    end
+            for _, candidate in pass.scripts or observedScripts() do
+                local id = scriptGuid(candidate)
+                if id then
+                    owners[id] = if owners[id] == nil then candidate else false
                 end
             end
             pass.guidOwners = owners
@@ -771,7 +864,7 @@ local function describe(instance, pass)
 end
 
 local function capture(instance, pass)
-    if not supported(instance) then
+    if not pass.scripts and not supported(instance) then
         if knownPaths[instance] then
             markDeleted(knownPaths[instance])
             knownPaths[instance] = nil
@@ -849,8 +942,8 @@ local function matchesSent(instance, pass)
         and sameValue(metadata, previous.metadata)
 end
 
-local function watch(instance)
-    if watched[instance] or not supported(instance) then
+local function watch(instance, knownScript)
+    if watched[instance] or (not knownScript and not supported(instance)) then
         return
     end
 
@@ -886,7 +979,7 @@ local function sendBatches(endpoint, records, expectedEpoch, snapshotId)
         end
 
         if bytes + length > 450000 and #batch > 0 then
-            post(endpoint, { scripts = batch, snapshot_id = snapshotId }, expectedEpoch, true)
+            post(endpoint, { snapshot_id = snapshotId }, expectedEpoch, true, batch)
             batch = {}
             bytes = 0
         end
@@ -928,12 +1021,12 @@ local function sendBatches(endpoint, records, expectedEpoch, snapshotId)
             continue
         end
 
-        table.insert(batch, record)
-        bytes += length
+        table.insert(batch, serialized)
+        bytes += length + 1
     end
 
     if #batch > 0 then
-        post(endpoint, { scripts = batch, snapshot_id = snapshotId }, expectedEpoch, true)
+        post(endpoint, { snapshot_id = snapshotId }, expectedEpoch, true, batch)
     end
 end
 
@@ -947,7 +1040,7 @@ local function sendManifest(records, expectedEpoch, snapshotId)
     local sliceStarted = manifestStarted
 
     local function send()
-        local response = post("/snapshot/manifest", { entries = entries, snapshot_id = snapshotId }, expectedEpoch, true)
+        local response = post("/snapshot/manifest", { snapshot_id = snapshotId }, expectedEpoch, true, entries)
 
         if typeof(response.missing) ~= "table" then
             error("Studio workflow: invalid manifest response")
@@ -961,8 +1054,10 @@ local function sendManifest(records, expectedEpoch, snapshotId)
             end
 
             table.insert(missing, record)
+            recordsByPath[path] = nil
         end
 
+        table.clear(recordsByPath)
         entries = {}
         bytes = 0
         manifestStarted = os.clock()
@@ -977,7 +1072,8 @@ local function sendManifest(records, expectedEpoch, snapshotId)
             metadata = record.metadata,
             sha256 = sourceHash(record.source),
         }
-        local length = #HttpService:JSONEncode(entry) + 1
+        local serialized = HttpService:JSONEncode(entry)
+        local length = #serialized + 1
 
         if length > MANIFEST_BYTES then
             -- Names and metadata alone fill a request, so this script goes whole, as without a manifest.
@@ -988,7 +1084,7 @@ local function sendManifest(records, expectedEpoch, snapshotId)
             end
 
             recordsByPath[record.path] = record
-            table.insert(entries, entry)
+            table.insert(entries, serialized)
             bytes += length
         end
 
@@ -1008,22 +1104,15 @@ local function sendManifest(records, expectedEpoch, snapshotId)
     return missing
 end
 
-local function fullSnapshot(expectedEpoch)
-    checkEpoch(expectedEpoch, true)
+local function captureSnapshot()
     local records = {}
     local snapshotSent = {}
     local snapshotDirty = {}
-    local snapshotDeleted = table.clone(deleted)
-    local snapshotId = HttpService:GenerateGUID(false)
     local pass = newPass()
-    pass.instances = observedInstances()
+    pass.scripts = observedScripts()
 
-    for _, instance in pass.instances do
-        if not supported(instance) then
-            continue
-        end
-
-        watch(instance)
+    for _, instance in pass.scripts do
+        watch(instance, true)
         snapshotDirty[instance] = dirty[instance]
         local record = capture(instance, pass)
 
@@ -1032,6 +1121,15 @@ local function fullSnapshot(expectedEpoch)
             snapshotSent[instance] = { path = record.path, source = record.source, metadata = record.metadata }
         end
     end
+
+    return records, snapshotSent, snapshotDirty, pass.guidOwners ~= nil
+end
+
+local function fullSnapshot(expectedEpoch)
+    checkEpoch(expectedEpoch, true)
+    local snapshotDeleted = table.clone(deleted)
+    local snapshotId = HttpService:GenerateGUID(false)
+    local records, snapshotSent, snapshotDirty, usedGuids = captureSnapshot()
 
     local response = post("/snapshot/start", {
         plugin_version = pluginVersion,
@@ -1045,7 +1143,7 @@ local function fullSnapshot(expectedEpoch)
 
     if guidEnabled and response.script_guids ~= true then
         guidEnabled = false
-        if pass.guidOwners then
+        if usedGuids then
             error(incompleteSnapshot, 0)
         end
     end
@@ -1068,14 +1166,13 @@ local function fullSnapshot(expectedEpoch)
         end
     end
 
-    sent = {}
-
     for instance, record in snapshotSent do
-        if watched[instance] then
-            sent[instance] = record
+        if identities[instance] ~= record.metadata.instance_id then
+            snapshotSent[instance] = nil
         end
     end
 
+    sent = snapshotSent
     initialized = true
     lastInventory = os.clock()
 
@@ -1086,10 +1183,19 @@ end
 
 local function flush(expectedEpoch)
     checkEpoch(expectedEpoch, true)
+    local pass = newPass()
+    if refreshPaths then
+        -- A clone can change the paths of existing siblings without firing Changed on them.
+        for instance, path in knownPaths do
+            if not dirty[instance] and (not supported(instance) or paths(instance, pass) ~= path) then
+                markDirty(instance)
+            end
+        end
+        refreshPaths = false
+    end
     local pending = table.clone(dirty)
     local acknowledged = {}
     local records = {}
-    local pass = newPass()
 
     for instance in pending do
         local record = capture(instance, pass)
@@ -1129,7 +1235,7 @@ local function flush(expectedEpoch)
     sendBatches("/changes", records, expectedEpoch)
 
     for instance, record in acknowledged do
-        if watched[instance] then
+        if identities[instance] == record.metadata.instance_id then
             sent[instance] = record
         end
     end
@@ -1166,7 +1272,7 @@ local function inventory(expectedEpoch)
         end
     end
 
-    for index, instance in observedInstances() do
+    for index, instance in observedScripts(yieldWhenBusy) do
         watch(instance)
 
         if index % 100 == 0 then
@@ -1551,6 +1657,7 @@ table.insert(connections, game.DescendantRemoving:Connect(function(instance)
     watched[instance] = nil
     sent[instance] = nil
     dirty[instance] = nil
+    skippedSources[instance] = nil
 end))
 
 table.insert(connections, ScriptEditorService.TextDocumentDidChange:Connect(function(document)
@@ -1568,12 +1675,18 @@ table.insert(connections, StudioTestService:GetPropertyChangedSignal("EditModeAc
     invalidate()
 end))
 
+local controllerKey = configuration.controller_key or "StudioWorkflow"
+local controller
+
 local function stop()
     if not running then
         return
     end
 
     running = false
+    if _G[controllerKey] == controller then
+        _G[controllerKey] = nil
+    end
     invalidate()
     stopConsole()
 
@@ -1599,6 +1712,8 @@ local function stop()
     table.clear(watched)
 end
 
+table.insert(connections, game:GetPropertyChangedSignal("PlaceId"):Connect(stop))
+
 if plugin then
     table.insert(connections, plugin.Unloading:Connect(function()
         if not running then
@@ -1610,7 +1725,7 @@ if plugin then
         task.spawn(function()
             pcall(function()
                 HttpService:RequestAsync(httpRequest("/disconnect", {
-                    place_id = game.PlaceId,
+                    place_id = placeId,
                     session = session,
                     protocol_version = 3,
                     request_id = HttpService:GenerateGUID(false),
@@ -1623,7 +1738,7 @@ if plugin then
     end))
 end
 
-local controller = {
+controller = {
     version = pluginVersion,
     session = session,
     place = placeName,
@@ -1638,7 +1753,6 @@ local controller = {
         }
     end,
 }
-local controllerKey = configuration.controller_key or "StudioWorkflow"
 
 if _G[controllerKey] then
     _G[controllerKey].stop()
@@ -1677,7 +1791,7 @@ task.spawn(function()
                 inventory(expectedEpoch)
             end
 
-            if next(dirty) or next(deleted) then
+            if refreshPaths or next(dirty) or next(deleted) then
                 flush(expectedEpoch)
             end
 
@@ -1686,6 +1800,8 @@ task.spawn(function()
                 local response = post("/heartbeat", {
                     operation_chunks = true,
                     package_exports = true,
+                    instances = accepted.instances,
+                    instance_clone = accepted.instance_clone,
                     operation_limit = if accepted.operation_batch then OPERATION_BATCH else nil,
                 }, expectedEpoch, true)
                 local syncWarning = table.concat(response.sync_issues or {}, "\n")
@@ -1703,6 +1819,10 @@ task.spawn(function()
                 if not outboundPaused and response.operations and #response.operations > 0 then
                     applyOperations(response.operations, expectedEpoch)
                     handled += #response.operations
+                end
+
+                if response.instance_request and handleInstance(response, expectedEpoch) then
+                    handled += 1
                 end
 
                 for _, request in response.package_exports or {} do

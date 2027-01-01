@@ -7,7 +7,7 @@ from unittest import mock
 import test_workflow as fixtures
 from studioworkflow.__main__ import main, parser
 from studioworkflow.bridge import atomic_write, digest, read_text
-from studioworkflow import multi_apply
+from studioworkflow import edit_owner, multi_apply
 
 
 class MultiApplyTest(unittest.TestCase):
@@ -166,6 +166,143 @@ class MultiApplyTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["results"][0]["timed_out"])
         self.assertEqual(result["results"][1]["state"], "skipped")
+
+    def test_a_timeout_or_disconnect_after_delivery_is_not_a_refusal(self):
+        self.local("return 2\n")
+
+        def leave(operation, timeout):
+            self.post("/heartbeat")
+            if dropped:
+                self.post("/disconnect")
+            return self.original_wait(operation, 0)
+
+        for dropped in (False, True):
+            with self.subTest(dropped=dropped), mock.patch.object(self.workspace, "wait_operation", side_effect=leave):
+                result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+                source, later = result["results"]
+                self.assertEqual((source["state"], source.get("retryable"), source.get("confirmed"), later["state"]),
+                                 ("uncertain" if dropped else "delivered", False, False, "skipped"))
+                self.assertIn(source["id"], source["hint"])
+                if not dropped:
+                    self.post("/operation/result", id=source["id"], outcome="rejected", details={"write_attempted": False})
+
+    def test_a_replacement_after_an_ack_cannot_start_delivery_to_the_next_place(self):
+        self.local("return 2\n")
+
+        def changed(operation, timeout):
+            answer = self.deliver(operation, timeout)
+            replacement = self.record("return 2\n")
+            replacement["metadata"]["instance_id"] = "replacement"
+            self.post("/changes", scripts=[replacement])
+            return answer
+
+        with mock.patch.object(self.workspace, "wait_operation", side_effect=changed):
+            result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+        source, later = result["results"]
+        self.assertFalse(source["ok"])
+        self.assertEqual(later["state"], "skipped")
+        self.assertNotIn("confirmed_sha256", source)
+        self.assertEqual(self.post("/heartbeat", place=2)["operations"], [])
+
+    def test_a_replacement_after_unchanged_cannot_start_the_next_place(self):
+        queue = self.workspace.queue_apply
+
+        def changed(place, *args, **kwargs):
+            answer = queue(place, *args, **kwargs)
+            if place == "main":
+                self.assertEqual(answer["state"], "unchanged")
+                replacement = self.record()
+                replacement["metadata"]["instance_id"] = "replacement"
+                self.post("/changes", scripts=[replacement])
+            return answer
+
+        with mock.patch.object(self.workspace, "queue_apply", side_effect=changed):
+            result = self.run_batch()
+        source, later = result["results"]
+        self.assertFalse(source["ok"])
+        self.assertEqual(later["state"], "skipped")
+        self.assertNotIn("confirmed_sha256", source)
+
+    def test_the_same_text_in_a_replacement_target_does_not_identify_it(self):
+        self.local("return 2\n")
+
+        def replace_target(event):
+            if event["phase"] == "applying" and event["target_place"] == "hub":
+                replacement = self.record()
+                replacement["metadata"]["instance_id"] = "new-instance"
+                self.post("/changes", place=2, scripts=[replacement])
+
+        result = self.run_batch(progress=replace_target, wait=0)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["results"][1]["details"]["code"], "identity_changed")
+        self.assertEqual(self.post("/heartbeat", place=2)["operations"], [])
+
+    def test_read_only_owner_at_dispatch_blocks_the_write(self):
+        self.local("return 2\n")
+        owner = edit_owner.read(self.workspace, "main")
+        readonly = edit_owner.View("ready", edit_owner.OBSERVER, owner.identity, read_only=True)
+        with mock.patch.object(edit_owner, "read", return_value=readonly):
+            result = self.run_batch(force=True)
+        self.assertEqual([row["state"] for row in result["results"]], ["failed", "skipped"])
+        self.assertEqual(result["results"][0]["details"]["code"], "observer_read_only")
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
+
+    def test_replaced_snapshot_inside_enqueue_stops_the_batch(self):
+        self.local("return 2\n")
+        queue_apply = self.workspace.queue_apply
+
+        def changed(*args, **kwargs):
+            self.snapshot()
+            return queue_apply(*args, **kwargs)
+
+        with mock.patch.object(self.workspace, "queue_apply", side_effect=changed):
+            result = self.run_batch()
+        self.assertEqual([row["state"] for row in result["results"]], ["failed", "skipped"])
+        self.assertEqual(result["results"][0]["details"]["code"], "edit_owner_changed")
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
+
+    def test_replaced_snapshot_during_confirmation_does_not_start_the_next_place(self):
+        self.local("return 2\n")
+
+        def changed(operation, timeout):
+            delivered = self.deliver(operation, timeout)
+            self.snapshot([self.record("return 2\n")])
+            return delivered
+
+        with mock.patch.object(self.workspace, "wait_operation", side_effect=changed):
+            result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+        source, later = result["results"]
+        self.assertEqual((source["state"], source["retryable"], later["state"]), ("uncertain", False, "skipped"))
+        self.assertNotIn("confirmed_sha256", source)
+        self.assertEqual(self.workspace.operation(source["id"])["state"], "applied")
+
+    def test_lost_wait_retains_the_operation_id_and_never_reports_refusal(self):
+        self.local("return 2\n")
+
+        def lost(operation, timeout):
+            self.post("/heartbeat")
+            raise OSError("lost answer")
+
+        with mock.patch.object(self.workspace, "wait_operation", side_effect=lost) as wait:
+            result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+        source, later = result["results"]
+        self.assertEqual((source["state"], source["retryable"], later["state"]), ("uncertain", False, "skipped"))
+        self.assertEqual(self.workspace.operation(source["id"])["state"], "delivered")
+        self.assertEqual(wait.call_count, 1)
+
+    def test_acknowledgement_without_an_echo_is_applied_but_not_confirmed(self):
+        self.local("return 2\n")
+
+        def answer(operation, timeout):
+            self.post("/heartbeat")
+            self.post("/operation/result", id=operation, outcome="applied")
+            return self.original_wait(operation, 0)
+
+        with mock.patch.object(self.workspace, "wait_operation", side_effect=answer):
+            result = multi_apply.apply_to_places(self.workspace, "main,hub", self.path)
+        source, later = result["results"]
+        self.assertEqual((source["state"], source["observed"], source["ok"]), ("applied", 0, False))
+        self.assertEqual((source["confirmed"], source["retryable"], later["state"]), (False, False, "skipped"))
 
     def test_changed_confirmed_hash_is_not_reported_as_success(self):
         self.local("return 2\n")

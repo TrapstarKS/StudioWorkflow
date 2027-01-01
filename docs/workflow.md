@@ -17,11 +17,13 @@ game-workspace/
 
 `Source/` and `studio/sync-status.json` are regenerated. Each full snapshot re-checks every mirror file and rewrites a copy that differs, is truncated or is not valid UTF-8. If a local file changes while a snapshot is refreshing it, the snapshot is rolled back and Studio sends it again; the local edit is kept.
 
+The first complete inventory uses a shorter path if both script folders are absent and the index has no prior scripts, bases, identities, holds or operations for that place. It groups file creation, retains the flush to durable storage for editable files and stops if a destination appears unexpectedly. An interrupted import can leave some files on disk. Keep them and let the next full inventory compare their contents. Removing local files to trigger this optimization can discard edits.
+
 Relative script paths come from `search` or the mirrored tree. They are file paths such as `ReplicatedStorage/Inventory.luau`, not dot-separated instance paths. Script kinds have different suffixes: `.luau`, `.local.luau`, `.legacy.luau` or a RunContext suffix. Unsafe name characters are percent-encoded; use the returned path unchanged.
 
 `search` matches word prefixes across the path and source, with all query terms required. It searches registered current files in path order, capped at 50 results and 500 characters per excerpt. `--observed` uses the ranked Studio source index. Neither search mutates sync state. `--full` adds diagnostic information; use it when the compact state is insufficient.
 
-The index keeps the size, time and SHA-256 of each file the bridge read. A search opens only the files that changed since then, so an edit made in any editor is found at once, also before it is synced. A file that is in use by another program or is not valid UTF-8 does not end the search: `unread` in the answer gives how many there are and the first paths. `verify` always reads every file.
+The index records the size, modification time, SHA-256 and either the change time (POSIX) or file ID (Windows) of each file the bridge reads. Search includes unsent edits. If another program locks a file or its text is invalid UTF-8, `unread` gives the count and first paths. `verify` checks every script, using recorded hashes for unchanged files and opening files whose records cannot establish a match. On Windows it opens them all without a working folder watch.
 
 `read` defaults to 60 lines and 16,000 source characters; maximums are 200 lines and 64,000 characters. `next_line` identifies remaining text. `partial_line` means the last line was cut by the character cap; increase the cap or read that line with local tools. The observed hash refers to Studio's indexed version, not the current local file.
 
@@ -109,6 +111,8 @@ Use `--wait-ready [SECONDS]` on `apply`, `rebase`, `changes`, `checkpoint`, `stu
 
 Open, save, close, batch apply and wait-ready stream progress events to interactive stderr. Pass `--progress` to receive these events through a pipe. Stdout contains the final JSON result.
 
+`finish` with a save request rechecks the selected files and owner before submission. A concurrent change can invalidate the earlier comparison. Review the files and any previous receipt before deciding on another operation.
+
 A confirmed apply returns `confirmed_sha256`. A timeout returns the operation ID and exits nonzero, including when Studio acknowledged the write but observation is pending. Inspect `operation ID` (MCP `history` with `operation`). Do not resend under uncertainty. `unchanged` means the local file already equals the observed source. An existing operation is identified by `operation_id` in the error.
 
 The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued script edits can be applied back to back. With nothing queued it sends one heartbeat per second. The Team Create observer does the same. While its queue is empty the bridge calls it through `.studio-workflow/tc-PLACE.call`, a file whose time changes with every queued edit, so that the first one does not wait for that second either. `checkout` takes a file out of the queue while no heartbeat has handed it out. An edit that was stored while no editor was ready waits too, until `release` or a later `apply`. The hold starts again with each `checkout`, and only an `apply` made after it ends it. With automatic sync, an edit that was undone, deleted or saved again while it waited does not leave either: the next scan sends what the file holds by then, or nothing. This exchange covers script delivery only.
@@ -171,7 +175,7 @@ If the Edit inventory changes, preserve any local edits and inspect history with
 
 Read `phase`, `delivery`, `sync`, `save` and any `rollback`. Local writing, delivery, the save request and content verification have separate outcomes. `local_only` leaves the files for later review. `observed` can survive a failed save. A failed write can restore earlier local writes. After a sync failure, restoration requires evidence that dispatch has not occurred and the original base and identity still match. Look for `no_dispatch_observed` and `restored` on every affected path. A concurrent edit can produce `preserved_conflict`.
 
-On `unknown`, `write_unconfirmed`, a missing reply or a partial rollback, preserve the files and inspect [operation history](#investigate-an-uncertain-write), `changes`, named-path `wait_synced` and [saved hashes](#verify-a-saved-script). Never replay the batch on a timeout. There is no remote rollback.
+A partial rollback leaves the batch on hold. Compare all its files before releasing any of them. On `unknown`, `write_unconfirmed`, a missing reply or a partial rollback, preserve the files and inspect [operation history](#investigate-an-uncertain-write), `changes`, named-path `wait_synced` and [saved hashes](#verify-a-saved-script). Never replay the batch on a timeout. There is no remote rollback.
 
 ### Create scripts from new files
 
@@ -180,6 +184,8 @@ Saving a file never creates a script. After the user asked for the new scripts i
 ```text
 apply(place="lobby", create=true, paths=["ReplicatedStorage/Shop.luau", "ReplicatedStorage/Shop/Items.luau", "ServerScriptService/Main.server.luau"])
 ```
+
+Creation reserves the instance name across script classes. If another client is creating that name, wait for its observation and check identity and source before making a new request.
 
 From a terminal, `call apply --json '{"place":"lobby","create":true,"paths":["ReplicatedStorage/Shop.luau"]}'` does the same (`--json -` reads the object from the standard input).
 
@@ -406,6 +412,12 @@ For overlapping edits, write your reviewed resolution into `Files/PATH` (or keep
 
 ## Investigate an uncertain write
 
+For a plugin instance edit, use `operation ID` with the `instance_request_id` or `history --instances --place ALIAS --limit 10`. Follow [recovery by receipt](backends.md#recover-a-lost-reply). The following file checks concern script operations.
+
+On removal, the bridge checks the file it actually moved out of `Files/`. If an editor has already saved another version or a crash interrupted the move, look for `.workflow-remove-*/saved` beside the script. Keep both versions until you have compared them to the current mirror and history. That temporary file has no script extension. The bridge cannot detect every write through a descriptor kept open after the final check.
+
+A multi-place `apply` pins the source and checks each target separately. Preserve the operation ID on timeout, an owner change or a missing reply. `applied` with `observed: 0` still needs a matching observation. A rename cannot make that pending delivery disappear. Review the old and new path, current identity and local history before editing. For a partial rollback, keep the holds protecting unresolved files and inspect their current contents. A new local edit can have superseded the attempted change.
+
 `delivered` means the bridge handed out an operation. A timeout or inventory reset can leave it `uncertain`. Inspect `operation ID`, the observed source and the current session. Never resend an uncertain write, force it or resume delivery under uncertainty. Preserve history and database rows.
 
 - **Same session.** The bridge can accept a result for that operation from the active session at its current epoch. A fresh observation can also confirm `applied` when the place, path, unambiguous instance ID and requested source all match.
@@ -424,7 +436,7 @@ The Studio plugin and the [Team Create observer](mcp.md#team-create-observer) se
 
 During a `bridge_error`, [limited local reads](mcp.md#read-the-observer-during-a-bridge-error) require a verified live observer with `offline_reads: true`. Its Team Create session can survive loss of the bridge session. The local view and undo labels cannot confirm sync, operation history or a save. Writes and exports stay blocked.
 
-The observer's `bridge_error` describes its last failed exchange with the bridge. Check `places[ALIAS].observer.bridge_error` in MCP `status` while the observer is live, or `observer.bridge_error` in an MCP `connect` response that includes the observer. CLI `status` omits this field. The next successful exchange clears it. After a failure the observer gives up the bridge session, waits and sends a complete snapshot in a new bridge session. The place is not ready until that snapshot is complete. Read the message to tell two cases apart:
+The observer's `bridge_error` describes its last failed exchange with the bridge. Check `places[ALIAS].observer.bridge_error` in MCP `status` while the observer is live, or `observer.bridge_error` in an MCP `connect` response that includes the observer. Plain CLI `status` omits this field. Use `status --mode health` for observer diagnostics. The next successful exchange clears it. After a failure the observer gives up the bridge session, waits and sends a complete snapshot in a new bridge session. The place is not ready until that snapshot is complete. Read the message to tell two cases apart:
 
 - It names a script and the 16 MB limit. The refusal came before the first request, so the bridge received nothing of that snapshot or flush. `Files/` and `Source/` keep the last complete inventory. It repeats until that script is split or shortened in Studio.
 - Anything else can fall between requests the bridge had already accepted. Those stay applied, and the next complete snapshot reconciles the inventory. Do not expect files written by an accepted request to be put back.

@@ -32,6 +32,7 @@ WRITES = [
     ("cloud_luau", {"script": CODE})]
 # What a text says is asked each time: (the tool, what the call has without confirm).
 ASKED = {
+    "clone": [("clone_instance", {"path": "Workspace.Door"}), ("instances", {"action": "clone", "path": "Workspace.Door"})],
     "delete": [("delete_instance", {"path": "Workspace.Old"})],
     "force": [("apply", {"path": "ServerScriptService/A.luau", "force": True})],
     "publish": [("experience", {"action": "publish"}), ("packages", {"action": "publish", "package": "777"})],
@@ -210,7 +211,7 @@ class SharedObserverTests(test_mcp_batch.ObserverCase):
     def test_an_edit_that_left_is_never_told_to_go_again(self):
         answer = self.call("set_properties", path="Workspace.A", properties={"Anchored": True})
         self.assertIs(answer["delivery"]["retry_safe"], False)
-        for name in ("set_properties", "create_instance", "delete_instance", "live_luau", "undo"):
+        for name in ("set_properties", "create_instance", "clone_instance", "delete_instance", "live_luau", "undo"):
             self.assertFalse(mcp_transport.retry_safe(name, {}))
         for name, text in (("note", answer["note"]), ("tool", mcp.TOOLS["set_properties"][1]),
                            ("help", tool_texts.TEXTS["set_properties"]), ("live_luau", mcp.TOOLS["live_luau"][1]),

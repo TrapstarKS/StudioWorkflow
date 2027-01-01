@@ -91,7 +91,8 @@ def start_page(row):
     return ("placeId" not in row and "place_id" not in row and row.get("name") == ""
             and row.get("mode") == "Unavailable" and row.get("state") == "Place is not open"
             and row.get("persistedToCloud", False) is False
-            and not any(normalized(k) in ("file", "filepath", "placeid", "universeid", "experienceid", "isrunning",
+            and not any(k != "mode" and normalized(k) in _STATE_MODE
+                        or normalized(k) in ("file", "filepath", "placeid", "universeid", "experienceid", "isrunning",
                                           "ispaused", "inplaymode", "isinplaymode")
                         or normalized(k).startswith(("isplay", "play", "availabledata", "datamodel")) for k in row))
 
@@ -156,6 +157,7 @@ _STATE_TEXT_LIMIT = 4096  # characters
 _STATE_LINE_LIMIT = 32
 _STATE_FIELD = re.compile(r"(?:[-*]\s*)?([A-Za-z][A-Za-z0-9 _/-]{0,47}?)\s*:\s*(.*)")
 _STATE_MODE = frozenset(("currentstudiomode", "studiomode", "currentmode", "mode"))
+_CANONICAL_FIELDS = _STATE_MODE | {"pid", "name", "responsive"}
 _STATE_MODELS = frozenset(("availabledatamodels", "availabledatamodeltypes", "datamodels", "datamodeltypes"))
 _PLAY_LABELS = {"play", "playing", "paused", "playtest", "playtestrunning", "playtestpaused",
                 "running", "run", "server", "client"}
@@ -212,7 +214,7 @@ def state_fields(text, *, listing=False):
     return state
 
 
-def session_fields(source):
+def _session_fields(source):
     """Preserve outer fields and reject conflicting evidence from the bulleted listing."""
     if not isinstance(source, dict):
         raise ValueError("Cannot verify Studio session fields.")
@@ -238,6 +240,23 @@ def session_fields(source):
     del result["state"]
     result.update(fields)
     return result
+
+
+def session_fields(source):
+    fields = _session_fields(source)
+    # Native window checks and state replies must agree even on different spellings of PID.
+    for key, value in tuple(fields.items()):
+        field = normalized(key).replace(" ", "")
+        if field not in _CANONICAL_FIELDS or field == key:
+            continue
+        if field in fields and (type(fields[field]) is not type(value) or fields[field] != value):
+            raise ValueError("Conflicting Studio session fields.")
+        if fields is source:
+            fields = fields.copy()
+        fields[field] = fields.pop(key)
+    if "responsive" in fields and type(fields["responsive"]) is not bool:
+        raise ValueError("Cannot verify Studio responsiveness.")
+    return fields
 
 
 _IDENTITY = {"id", "studioid", "studioinstanceid", "name", "placeid", "pid", "universeid", "experienceid",
@@ -419,6 +438,8 @@ def play_state(row, state, *, requested=None):
     error = "Cannot verify the current Play state. Inspect get_studio_state and the selected Studio session."
     listed, listed_models = set(), None
     for index, source in enumerate((session_fields(row), session_fields(state))):
+        if source.get("responsive") is False:
+            raise ValueError("Studio is not responding. Check the selected Studio session.")
         flags = set()
         models = None
         for key, value in source.items():
@@ -430,8 +451,8 @@ def play_state(row, state, *, requested=None):
                     raise ValueError(error)
                 if value or field not in ("ispaused", "isrunning", "isplaytestrunning", "playtestrunning"):
                     flags.add(value)
-            elif field in ("playstate", "playteststate", "playstatus", "playteststatus", "playmode", "playtestmode",
-                           "mode", "state", "datamodeltype"):
+            elif field in _STATE_MODE or field in ("playstate", "playteststate", "playstatus", "playteststatus",
+                                                     "playmode", "playtestmode", "state", "datamodeltype"):
                 label = normalized(value).replace(" ", "") if isinstance(value, str) else ""
                 if label in _PLAY_LABELS:
                     flags.add(True)

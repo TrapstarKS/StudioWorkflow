@@ -492,6 +492,33 @@ class Selection(Fixture):
                             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM operations")], [original])
                             db.execute("DELETE FROM operations")
 
+    def test_switch_to_rust_waits_for_instance_writes_in_the_current_inventory(self):
+        with self.ws.connect() as db:
+            db.execute("""INSERT INTO sessions(place,session,heartbeat,inventory_id)
+                          VALUES('main','plugin',?,'current')""", (time.time(),))
+            db.execute("""INSERT INTO instance_requests
+                (id,place,session,epoch,inventory_id,writes,request_hash,state,expires)
+                VALUES('edit','main','plugin',1,'current',1,'hash','queued',?)""", (time.time() + 20,))
+        for state, outcome in (("queued", None), ("delivered", None), ("uncertain", None), ("completed", "unknown")):
+            with self.subTest(state=state):
+                with self.ws.connect() as db:
+                    db.execute("UPDATE instance_requests SET state=?,outcome=?", (state, outcome))
+                self.assertEqual(supervisor._transition(self.ws, "rust", 0), "python")
+                self.assertEqual(supervisor.core_status(self.ws)["reason"], "edits_pending")
+        with self.ws.connect() as db:
+            db.execute("UPDATE sessions SET inventory_id='fresh'")
+            db.execute("""INSERT INTO instance_requests
+                (id,place,session,epoch,inventory_id,writes,request_hash,state,expires)
+                VALUES('read','main','plugin',1,'fresh',0,'hash','queued',?)""", (time.time() + 20,))
+        self.assertEqual(supervisor._transition(self.ws, "rust", 0), "rust")
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT outcome FROM instance_requests WHERE id='edit'").fetchone()[0], "unknown")
+
+    def test_switch_to_rust_accepts_an_index_before_instance_requests(self):
+        with self.ws.connect() as db:
+            db.execute("DROP TABLE instance_requests")
+        self.assertEqual(supervisor._transition(self.ws, "rust", 0), "rust")
+
     def test_concurrent_callers_start_exactly_one_launcher(self):
         barrier = threading.Barrier(2)
         active = threading.Event()
@@ -890,6 +917,7 @@ class Daemon(Fixture):
         self.assertEqual(self.start.call_count, 1)
         self.assertEqual(self.http(second, key=self.ws.key)[0], 401)
         self.assertEqual(self.http(second)[1]["core"], "rust")
+        self.assertIn("instances", self.http(second, "/health?status=0")[1]["routes"])
         collision = self.workspace("collision")
         collision.config["port"] = self.ws.config["port"]
         (collision.root / "studio-workflow.json").write_text(json.dumps(collision.config), encoding="utf-8")

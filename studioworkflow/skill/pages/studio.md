@@ -15,7 +15,7 @@
 
 1. Leave Play running. Do not save, close, change place, reconnect or start `play_test` to fix this session.
 2. Leave `Files/` alone. For approved edits use `multi_edit` in `datamodel_type: "Edit"` only if listed. Use `script_read` first because a missing path creates a script. Running code may stay old.
-3. Temporary `execute_luau` changes affect `"Server"` (may replicate) or one `"Client"`. Read back on that target in the same session.
+3. Temporary `execute_luau` changes affect `"Server"` (may replicate) or one `"Client"`. Inspect with `get_instance`, `find_instances` or `explorer` using the same `target` and `studio_id`.
 4. `console` with `level: ["error","warning"]` reads new lines. In disposable sessions `freshRequire(module)` tests a clone with cached dependencies.
 5. Once the owner ends Play, await fresh Edit inventory before delivery or save.
 

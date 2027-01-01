@@ -383,8 +383,17 @@ class OwnerTests(test_new_scripts.NewScriptCase):
         self.assertEqual(self.place.made(), ["ReplicatedStorage.A", "ReplicatedStorage.A.B", "ReplicatedStorage.C"])
 
     def test_a_session_that_changes_during_an_edit_ends_the_list(self):
-        self.place.fault = lambda request: request["name"] == "B" and self.join("tc2a1234-s2") or None
+        joined = []
+
+        def replace_session(request):
+            if request["name"] == "B":
+                self.post("/disconnect")
+                self.join("tc2a1234-s2")
+                joined.append(self.session)
+
+        self.place.fault = replace_session
         answer = self.create()
+        self.assertEqual(joined, ["tc2a1234-s2"])
         self.assertEqual((statuses(answer), answer["code"]), (["sent", "unknown", "not_sent"], "delivery_unknown"))
         self.assertEqual(self.place.made(), ["ReplicatedStorage.A", "ReplicatedStorage.A.B"])
 
@@ -543,6 +552,7 @@ class StudioBatchTests(RouteCase):
         self.assertEqual(statuses(answer), ["applied_in_studio", "refused", "refused", "applied_in_studio"])
         self.assertEqual((answer["source"], answer["ok"], answer["delivery"]["status"]), ("studio", False, "partial"))
         self.assertIn("One Ctrl+Z", answer["note"])
+        self.assertTrue(answer["undo_step"])
         self.assertEqual(answer["results"][3]["path"], "Workspace.Gate")
         self.assertEqual([child.get("anchored") for child in self.after["tree"]["Workspace"]], [True, True, False, None])
         self.assertEqual(self.after["recordings"], [{"name": "StudioWorkflow set", "finish": "Commit"}])
@@ -554,6 +564,7 @@ class StudioBatchTests(RouteCase):
         self.assertEqual((statuses(answer), answer["delivery"]["status"]), (["refused"] * 2, "failed"))
         self.assertEqual(self.after["recordings"][0]["finish"], "Cancel")
         self.assertNotIn("Ctrl+Z", answer["note"])
+        self.assertFalse(answer["undo_step"])
         self.assertNotIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
 
     def test_a_new_parent_gets_its_children_even_when_the_place_has_an_older_one(self):
@@ -776,7 +787,7 @@ class StudioReplyTests(RouteCase):
     def test_every_edit_uses_the_one_studio_connection_of_the_game(self):
         window = self.game.window
         window.answer = lambda request: {"ok": True, "result": {"path": "Workspace.A"} if "batch" not in request else {
-            "results": [{"ok": True, "result": {}} for _ in request["batch"]]}}
+            "results": [{"ok": True, "result": {"path": edit["path"]}} for edit in request["batch"]]}}
         self.game._studio = None
         with (mock.patch("studioworkflow.studio.studio_mcp_command", return_value=["studio-mcp"]),
               mock.patch("studioworkflow.studio.StudioMCP") as started):
@@ -804,7 +815,7 @@ class StudioReplyTests(RouteCase):
                 self.addCleanup(gate.set)
                 self.game.window.sent.clear()
                 self.game.window.answer = lambda request: arrived.set() or gate.wait(30) and {
-                    "ok": True, "result": {"path": "Workspace.A"}}
+                    "ok": True, "result": {"deleted" if name == "delete_instance" else "path": "Workspace.A"}}
                 with (mock.patch.object(mcp, "CALL_SECONDS", 0), mock.patch.object(mcp_route, "STUDIO_TURN_SECONDS", 0.05)):
                     job = json.loads(ask(name, **arguments)["content"][0]["text"])
                     self.assertEqual((job["state"], job["action"]), ("running", name))

@@ -14,8 +14,9 @@ import threading
 import time
 
 
-CAPABILITIES = ("manifest", "operation_batch", "poll")
-ROUTES = ["poll", "wait", "wake"]
+INSTANCE_CAPABILITIES = ("instances", "instance_clone")
+CAPABILITIES = ("manifest", "operation_batch", "poll", *INSTANCE_CAPABILITIES)
+ROUTES = ["poll", "wait", "wake", "instances"]
 POLL_SECONDS = 6  # the plugin gives its request 8
 WAIT_SECONDS = 25
 WAIT_PATHS = 200
@@ -38,6 +39,8 @@ def _seconds(body, name, default, high):
 class LiveSync:
     """Mixed into Workspace. Nothing here hands out an operation or renews a heartbeat."""
 
+    instance_routes = False  # old Rust listeners use this index without serving the instance endpoints
+
     def _start_live(self):
         self.work = threading.Condition()
         self.activity = 0  # rises with every commit of this process
@@ -58,14 +61,14 @@ class LiveSync:
         with self.work:
             return self.work.wait_for(lambda: self.activity != seen, max(0, seconds))
 
-    @staticmethod
-    def accepted_capabilities(payload):
+    def accepted_capabilities(self, payload):
         """What this bridge grants of the plugin's list. A Team Create observer does not negotiate."""
         asked = payload.get("capabilities")
         if (payload.get("protocol_version") != 3 or str(payload.get("session")).startswith("tc")
                 or not isinstance(asked, list)):
             return []
-        return [name for name in CAPABILITIES if name in asked]
+        instances = self.instance_routes and "instances" in asked
+        return [name for name in CAPABILITIES if name in asked and (instances or name not in INSTANCE_CAPABILITIES)]
 
     @staticmethod
     def session_capabilities(session):
@@ -107,12 +110,17 @@ class LiveSync:
         if (not row or (row["session"], row["epoch"]) != (session, epoch)
                 or time.time() - row["heartbeat"] >= self.config["heartbeat_timeout_seconds"]):
             return {"ok": True, "work": True, "generation": current, "stale": True}
-        if "poll" not in self.session_capabilities(row):
+        capabilities = self.session_capabilities(row)
+        if "poll" not in capabilities:
             raise ValueError("Poll was not negotiated")
         with self.work:
             # The number a plugin brings from another process can equal ours and still say nothing.
             first, self.polled[place] = self.polled.get(place) != session, session
-        return {"ok": True, "work": first or current != generation, "generation": current, "epoch": epoch}
+        work = first or current != generation
+        if not work and self.instance_routes and "instances" in capabilities:
+            from . import bridge_instances
+            work = bridge_instances.waiting(connection, place)
+        return {"ok": True, "work": work, "generation": current, "epoch": epoch}
 
     def poll_probe(self, payload, client=None):
         """The /poll answer without holding the request, or None when the plugin has nothing to fetch."""
@@ -248,7 +256,7 @@ class LiveSync:
             passed("queue" if any(item["state"] == "waiting" or item.get("operation_state") == "queued"
                                   for item in answer["files"]) else "delivery")
 
-    def _other_files(self, place, paths):
+    def _other_files(self, place, paths, *, expected=None):
         """How many files besides these, which the place holds, are not in sync, and the first of them. A file counts by
         the rules of verify, and also while a wait on it would not confirm it. {"unknown": reason} when that cannot be
         told now."""
@@ -260,22 +268,29 @@ class LiveSync:
         inventory, changes = self.differing_files(place, prove=True, until=until)
         if inventory["state"] != "current":
             return {"unknown": "updating" if inventory["state"] == "updating" else "not_observed"}
+        if expected and inventory.get("revision") != expected[-1]:
+            return {"unknown": "changed"}
         if changes is None:
             return {"unknown": "reading"}
         if any(row["path"] in paths for row in changes):
             return {"unknown": "changed"}
         with self.connect(durable=False) as connection:
+            connection.execute("BEGIN")
+            session, readiness = self._readiness(connection, place)
+            # The named files and the rest are compared in separate read transactions.
+            if expected and (readiness["state"] != "ready" or "updating" in readiness or
+                             (session["session"], session["epoch"], session["inventory_id"],
+                              self._revision(connection, place, session).get("revision")) != expected):
+                return {"unknown": "changed"}
             stuck = {row["path"] for row in connection.execute(
                 "SELECT path FROM autosync WHERE place=? AND state IN ('blocked','package')", (place,))}
-            replaced = {row["path"] for row in connection.execute("""SELECT i.path FROM file_identities i
-                JOIN sessions c ON c.place=i.place JOIN scripts s ON s.place=i.place AND s.path=i.path
-                WHERE i.place=? AND (i.session<>c.session
-                    OR i.instance_id<>COALESCE(json_extract(s.metadata,'$.instance_id'),''))""", (place,))}
+            comparison = self._comparison(connection, place)
             # verify's rule: line endings alone are the same code while a later edit of the file is still sent
             rows = [{"path": row["path"], "state": row["state"]} for row in changes
                     if not row.get("line_endings_only") or row["state"] == "unbased" or row["path"] in stuck]
             # A write that already left the file can still reach the place, whatever the file holds now.
-            going |= self.writes_going(connection, place)
+            pending = self._pending_operations(connection, place)
+            going.update((path, row["state"]) for path, row in pending.items())
             if going.keys() & paths:
                 return {"unknown": "changed"}
             # Without a script in the place it can reach nothing.
@@ -284,21 +299,18 @@ class LiveSync:
                      if connection.execute("SELECT 1 FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()]
             # Equal text is no proof: the script was replaced, or an edit stored for the file needs a decision.
             conflicts = {row["path"] for row in self._deferred(connection, place) if row["state"] == "conflict"}
-            doubtful = conflicts.union(stuck, replaced) - paths.union(row["path"] for row in rows)
-            session, readiness = self._readiness(connection, place)
+            doubtful = conflicts.union(stuck, comparison.replaced) - paths.union(row["path"] for row in rows)
             pause = self.outbound_pause(connection, place)
             for path in sorted(doubtful):
                 if time.monotonic() >= until:
                     return {"unknown": "reading"}
-                item = self._file_sync(connection, place, path, session, readiness, pause)
+                item = self._file_sync(connection, place, path, session, readiness, pause, pending)
                 if path in conflicts or not item["confirmed"]:
                     rows.append({"path": path, "state": "blocked" if path in conflicts else item["state"]})
-            unbased = connection.execute("""SELECT s.path FROM scripts s LEFT JOIN file_bases b
-                ON b.place=s.place AND b.path=s.path WHERE s.place=? AND b.path IS NULL""", (place,)).fetchall()
         seen = self.local_files.places.get(place, {})
         listed = {row["path"] for row in rows}
-        rows += [{"path": row["path"], "state": "missing_local"} for row in unbased
-                 if row["path"] not in seen and row["path"] not in listed]
+        rows += [{"path": path, "state": "missing_local"} for path in comparison.unbased
+                 if path not in seen and path not in listed]
         return {"count": len(rows), "files": rows[:OTHERS_SHOWN]}
 
     def _wait_answer(self, place, paths, body=None):
@@ -309,7 +321,8 @@ class LiveSync:
             session, readiness = self._readiness(connection, place)
             inventory = self._inventory(connection, place, session, readiness)
             pause = self.outbound_pause(connection, place)
-            files = [self._file_sync(connection, place, path, session, readiness, pause) for path in paths]
+            pending = self._pending_operations(connection, place, paths)
+            files = [self._file_sync(connection, place, path, session, readiness, pause, pending) for path in paths]
             if body.get("details") is True:
                 for item in files:
                     row = connection.execute("SELECT json_extract(metadata,'$.class') FROM scripts WHERE place=? AND path=?",
@@ -329,12 +342,13 @@ class LiveSync:
             answer["files_omitted"] = len(files) - WAIT_PATHS
         if body.get("others") is True and files and all(item["confirmed"] for item in files):
             try:
-                answer["others"] = self._other_files(place, set(paths))
+                expected = session["session"], session["epoch"], session["inventory_id"], inventory.get("revision")
+                answer["others"] = self._other_files(place, set(paths), expected=expected)
             except (OSError, ValueError, sqlite3.Error):  # a file nobody can read spoils no confirmation
                 answer["others"] = {"unknown": "unreadable"}
         return answer
 
-    def _file_sync(self, connection, place, path, session, readiness, pause):
+    def _file_sync(self, connection, place, path, session, readiness, pause, pending=None):
         """One file's answer. Only a ready place that holds the local text confirms it. Line endings are no other text
         while a later edit of the file would be sent."""
         from .bridge import digest, read_text, same_but_line_endings
@@ -346,10 +360,9 @@ class LiveSync:
             LEFT JOIN file_bases b ON b.place=w.place AND b.path=w.path
             LEFT JOIN autosync a ON a.place=w.place AND a.path=w.path
             LEFT JOIN file_identities i ON i.place=w.place AND i.path=w.path""", (place, path)).fetchone()
-        # Keep (place,state,path) searchable even when most of the history is already observed.
-        operation = connection.execute("""SELECT id,state FROM operations WHERE place=? AND path=? AND
-            state IN ('queued','delivered','uncertain','applied') AND (state<>'applied' OR observed=0)
-            ORDER BY created DESC LIMIT 1""", (place, path)).fetchone()
+        if pending is None:
+            pending = self._pending_operations(connection, place, (path,))
+        operation = pending.get(path)
         local_hash = None
 
         def answer(state, detail=""):
@@ -681,7 +694,7 @@ class FolderWatch:
                 last = name.rpartition("\\")[2]
                 script = last.lower().endswith(".luau")
                 # A folder is reported as modified whenever something in it is, and that says nothing new.
-                if last.startswith(".workflow-") or action == self.MODIFIED and not script:
+                if not script and (last.startswith(".workflow-") or action == self.MODIFIED):
                     continue
                 place, _, rest = name.partition("\\")
                 folder = self.places.get(place.lower())

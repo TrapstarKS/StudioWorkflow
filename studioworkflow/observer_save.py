@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 import http.client
 import json
@@ -104,6 +105,12 @@ _SETTLE_SECONDS = 10
 _RESTART = (" The running observer still refuses to save. Ask again, which repeats the message to it, or disconnect and "
             "connect.")
 _BUSY = ("bridge_busy", "expired", "queue_full")  # An observer in the middle of something else says these too.
+# Only the pre-dispatch refusals in tc/src/api.rs and tc/src/save.rs can release the save barrier.
+_BLOCKED_CODES = {
+    *_BUSY, "timeout", "session_unavailable", "sync_pending", "bridge_not_ready", "preflight_changed",
+    "save_state_busy", "client_refused", "prior_save_uncertain", "partial_edit", "request_limit", "replay",
+    "save_busy", "session_lost", "bridge_unavailable",
+}
 
 
 def observer_port(status, bridge_port=None):
@@ -231,8 +238,9 @@ def confirmed(result, place):
             and result.get("state") == "saved" and result.get("instance_edits_verified") is False
             and result.get("receipt_confirmed") is True and result.get("ok") is True
             and result.get("retryable") is False and result.get("safe_to_close") is False
+            and result.get("read_only", False) is False
             and type(result.get("version")) is int and 0 < result["version"] < 2**64
-            and not result.keys() & {"proof", "code", "error", "sync"})
+            and not result.keys() & {"proof", "code", "error", "sync", "held", "pending"})
 
 
 def answer(place, result):
@@ -258,7 +266,7 @@ def _unique(pairs):
     return row
 
 
-def _receipt(place, response, expected, *, sync_details=False):
+def _ticket_reply(response, expected):
     if (response.status != 200 or response.getheader("Transfer-Encoding") is not None
             or response.getheader("Content-Encoding") is not None
             or response.getheader("Content-Type", "").split(";")[0].strip().lower() != "application/json"
@@ -273,8 +281,12 @@ def _receipt(place, response, expected, *, sync_details=False):
     if (not isinstance(data, dict) or data.get("via") != VIA or data.get("retryable") is not False
             or any(type(data.get(k)) is not type(v) or data[k] != v for k, v in expected.items())):
         raise ValueError
+    return data, expected.keys() | {"state", "via", "receipt_confirmed", "retryable"}
+
+
+def _receipt(place, response, expected, *, sync_details=False):
+    data, common = _ticket_reply(response, expected)
     state = data.get("state")
-    common = expected.keys() | {"state", "via", "receipt_confirmed", "retryable"}
     if (state == "saved" and data.keys() == common | {"version"} and data["receipt_confirmed"] is True
             and type(data["version"]) is int and 0 < data["version"] < 2**64):
         return _answer(place, state, version=data["version"])
@@ -285,6 +297,9 @@ def _receipt(place, response, expected, *, sync_details=False):
     if (state in ("blocked", "failed", "unconfirmed") and data.keys() == common | {"code"}
             and data["receipt_confirmed"] is False and isinstance(data["code"], str)
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", data["code"])):
+        if ((state == "failed" and data["code"] != "save_refused")
+                or (state == "blocked" and data["code"] not in _BLOCKED_CODES)):
+            raise ValueError
         return _answer(place, state, data["code"], sync=data.get("sync"))
     raise ValueError
 
@@ -361,6 +376,16 @@ class _Identity:
     snapshot_at: float
     operations: tuple
     generation: str = field(repr=False)
+    revision: int
+
+
+def _process_birth(record, port, process_started):
+    created = process_started(record, port)
+    if (type(created) not in (int, float) or not 0 < created <= record["started"] <= record["updated"]
+            or ("process_started" in record and (type(record["process_started"]) not in (int, float)
+                                                 or record["process_started"] != created))):
+        raise _Blocked("observer_process_changed")
+    return created
 
 
 def _inspect(ws, place, record, process_started):
@@ -370,11 +395,7 @@ def _inspect(ws, place, record, process_started):
             or type(record.get("updated")) not in (int, float) or not 0 <= time.time() - record["updated"] < _FRESH_SECONDS
             or read_config(ws.root) != ws.config):
         raise _Blocked("observer_not_ready")
-    created = process_started(record, port)
-    if (type(created) not in (int, float) or not 0 < created <= record["started"] <= record["updated"]
-            or ("process_started" in record and (type(record["process_started"]) not in (int, float)
-                                                 or record["process_started"] != created))):
-        raise _Blocked("observer_process_changed")
+    created = _process_birth(record, port, process_started)
     with ws.connect() as db:
         db.execute("BEGIN")
         current = ws.require_ready(db, place)
@@ -393,9 +414,13 @@ def _inspect(ws, place, record, process_started):
             raise _Blocked("sync_pending", reason="sync_issues", pending=shown([("sync_issue", issues[0]["path"])]))
         if pending := pending_work(db, place):
             raise _Blocked("sync_pending", reason=pending[0][0], pending=shown(pending))
+        # Incremental changes do not replace the session or its snapshot ID.
+        revision = db.execute("SELECT version FROM inventory_versions WHERE place=?", (place,)).fetchone()
+        if not revision or type(revision[0]) is not int or "beat" in bridge._list_growth(current):
+            raise _Blocked("sync_pending", reason="inventory_pending")
         ops = db.execute("SELECT max(rowid),max(completed_at) FROM operations WHERE place=?", (place,)).fetchone()
         return _Identity(record["pid"], record["started"], created, port, current["session"], current["epoch"],
-                         current["snapshot_id"], current["last_snapshot"], tuple(ops), generation)
+                         current["snapshot_id"], current["last_snapshot"], tuple(ops), generation, revision[0])
 
 
 def _mirror_stamp(ws, place, count, calls, queue_deadline=None):
@@ -434,12 +459,18 @@ def _mirror_stamp(ws, place, count, calls, queue_deadline=None):
     return stamps
 
 
-def _bridge_ready(ws, place, *, before_save=False):
+def _bridge_ready(ws, place, identity, *, before_save=False):
     health, _ = installation.probe_bridge(ws, 2, connect_timeout=0.3)
     info = ((health or {}).get("status") or {}).get(place) or {}
     age = info.get("heartbeat_age_seconds")
+    owner = dict(place_id=ws.config["places"][place]["place_id"], session=identity.session, epoch=identity.epoch,
+                 inventory_id=identity.generation, mode="Edit")
     if (not health or health.get("ok") is not True or info.get("state") != "ready" or info.get("place") != place
-            or type(age) not in (float, int) or not 0 <= age < _FRESH_SECONDS or info.get("protocol_version") != 3
+            or any(k in info and (type(info[k]) is not type(v) or info[k] != v) for k, v in owner.items())
+            or "plugin_version" in info or "updating" in info or info.get("last_full_snapshot") != identity.snapshot_at
+            or info.get("bridge_error") is not None or info.get("last_error") is not None
+            or type(age) not in (float, int) or not 0 <= age < _FRESH_SECONDS
+            or type(info.get("protocol_version")) is not int or info["protocol_version"] != 3
             or type(info.get("scripts")) is not int or info["scripts"] < 0
             or info.get("outbound_paused") is not False or info.get("restart_required") is not False
             or not isinstance(info.get("sync_issues"), list) or type(info.get("sync_pending")) is not int
@@ -497,7 +528,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
             identity = _inspect(ws, place, record, process_started)
             if identity.generation != operation.edit_generation:
                 raise _Blocked("session_changed")
-            count = _bridge_ready(ws, place, before_save=True)
+            count = _bridge_ready(ws, place, identity, before_save=True)
             if calls and calls.gave_up():
                 raise _Blocked("cancelled")
             mirror = _mirror_stamp(ws, place, count, calls)
@@ -515,7 +546,10 @@ def try_save(ws, place, notes, progress, process_started, calls):
                 if hasattr(operation, "check_batch"):
                     operation.check_batch()
                 current = _owner(ws, place, operation)
-                if not current or _inspect(ws, place, current, process_started) != identity:
+                latest = _inspect(ws, place, current, process_started) if current else None
+                if latest and latest.revision != identity.revision:
+                    raise _Blocked("sync_pending", reason="inventory_pending")
+                if latest != identity:
                     raise _Blocked("session_changed")
                 operation.verify_record()
                 if calls and calls.gave_up():
@@ -525,6 +559,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
                             epoch=identity.epoch, request_id=uuid.uuid4().hex)
             details = record.get("sync_details") is True
             body = json.dumps({"op": "save_version", **expected, **({"sync_details": True} if details else {})}).encode()
+            previous = known_version(ws, place)
             asked = time.time()
             operation.update("saving", via=VIA, scripts=scripts)
             progress.update("saving", via=VIA)
@@ -557,13 +592,16 @@ def try_save(ws, place, notes, progress, process_started, calls):
                     with closing(connection.getresponse()) as response:
                         result = _receipt(place, response, expected, sync_details=details)
                     installation._remaining(deadline)
+                    if result["state"] == "saved" and previous and result["version"] <= previous["version"]:
+                        raise _Blocked("stale_save_receipt")
                 finally:
                     if calls:
                         calls.on_give_up(lambda: None)
             until = min(time.monotonic() + _SETTLE_SECONDS, deadline)
             while True:
                 try:
-                    _bridge_ready(ws, place)
+                    if _bridge_ready(ws, place, identity) != count:
+                        raise _Blocked("sync_pending", reason="inventory_pending")
                     verify()
                     if result["state"] == "saved":
                         remember_version(ws, place, result["version"], asked)
@@ -616,21 +654,31 @@ def _saved_versions(ws, place, since, timeout=None):
     # Far enough for a clock that is some minutes wrong.
     data = _ask_versions(ws, place, "--back-to", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(max(0, since - 900))),
                          timeout=timeout)
-    from .studio import parse_time
-    limits = [(second - after, second + 1 - before) for before, date, after in data["clock"]
-              for second in (parsedate_to_datetime(date).timestamp(),)]
+    limits = []
+    for before, date, after in data["clock"]:
+        if (type(before) not in (int, float) or type(after) not in (int, float)
+                or not 0 < before <= after < 1e11 or not isinstance(date, str)):
+            raise ValueError
+        at = parsedate_to_datetime(date)
+        if at.utcoffset() is None:
+            raise ValueError
+        second = at.timestamp()
+        limits.append((second - after, second + 1 - before))
     behind, ahead = max(low for low, _ in limits), min(high for _, high in limits)
     if behind > ahead:  # This clock was set between two questions.
         behind, ahead = limits[-1]
-    found = []
+    by_number = {}
     for row in data["versions"]:
-        number, created = row["version"], parse_time(row["created"])
-        if type(number) is not int or number <= 0:
+        number, created = row["version"], datetime.fromisoformat(row["created"])
+        if type(number) is not int or not 0 < number < 2**64 or created.utcoffset() is None:
             raise ValueError
-        found.append(_Version(number, created - ahead, created - behind))
-    if not found:
+        stamp = created.timestamp()
+        # Saved version pages can overlap. They must agree on when a version was created.
+        if by_number.setdefault(number, stamp) != stamp:
+            raise ValueError
+    found = [_Version(number, stamp - ahead, stamp - behind) for number, stamp in sorted(by_number.items(), reverse=True)]
+    if not found or any(new.earliest < old.earliest for new, old in zip(found, found[1:])):
         raise ValueError
-    found.sort(key=lambda version: version.number, reverse=True)
     if (known := known_version(ws, place)) and found[0].number < known["version"]:
         raise _Blocked("saved_versions_older", newest_version=known["version"])
     remember_version(ws, place, found[0].number, found[0].earliest)
@@ -644,8 +692,9 @@ def _known_file(ws, place):
 def known_version(ws, place):
     """The newest saved version that Roblox named to this workspace, or None. A newer one can exist."""
     try:
-        data = json.loads(_known_file(ws, place).read_text(encoding="utf-8"))
-        if (data["place_id"] == ws.config["places"][place]["place_id"] and type(data["version"]) is int and data["version"] > 0
+        data = json.loads(_known_file(ws, place).read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        if (type(data["place_id"]) is int and data["place_id"] == ws.config["places"][place]["place_id"]
+                and type(data["version"]) is int and 0 < data["version"] < 2**64
                 and all(type(data[key]) in (int, float) and 0 < data[key] < 1e11 for key in ("saved_at", "seen_at"))):
             return data
     except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
@@ -691,7 +740,7 @@ def _without_key():
         code, why = "saved_version_timeout", f"It did not answer in {error.timeout:g} s. Ask again."
     except RuntimeError as error:  # not installed, or a copy that fails its verification
         code, why = "reader_unavailable", str(error)
-    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError, subprocess.SubprocessError):
         code, why = "saved_version_unreadable", "Ask again."
     error = RuntimeError("This workspace has no package_api_key_file, so saved versions are read with the account of Roblox "
                          f"Studio, and that failed ({code}). {why}")
@@ -712,9 +761,14 @@ def saved_hashes(ws, place, version):
 def _scripts_of(ws, place, version):
     data = _ask_versions(ws, place, "--version", str(version))
     scripts = data["scripts"]
-    if (type(data.get("version")) is not int or data["version"] != version or not isinstance(scripts, dict)
-            or not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha) for sha in scripts.values())):
+    if type(data.get("version")) is not int or data["version"] != version or not isinstance(scripts, dict):
         raise ValueError
+    seen = set()
+    for path, sha in scripts.items():
+        key = bridge.path_collision_key(bridge.safe_relative(path))
+        if key in seen or not path.endswith(".luau") or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
+            raise ValueError
+        seen.add(key)
     return scripts
 
 
@@ -730,18 +784,24 @@ def _inventory(ws, place):
 
 def _place_scripts(db, config, place):
     db.execute("BEGIN")
-    session = db.execute("SELECT complete,heartbeat FROM sessions WHERE place=?", (place,)).fetchone()
+    session = db.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
     # An observer that was killed leaves a complete inventory of the past.
-    if (not session or session["complete"] != 1
-            or time.time() - session["heartbeat"] >= config["heartbeat_timeout_seconds"]) or db.execute(
-            "SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain') LIMIT 1",
-            (place,)).fetchone():
+    if (not session or session["complete"] != 1 or session["mode"] != "Edit" or session["unloaded"]
+            or session["plugin_transport_error"] or not edit_owner.generation(session)
+            or not 0 < session["last_snapshot"] <= session["heartbeat"]
+            or not 0 <= time.time() - session["heartbeat"] < config["heartbeat_timeout_seconds"]
+            or "beat" in bridge._list_growth(session)):
+        return None
+    if db.execute("""SELECT 1 FROM operations WHERE place=?1 AND
+            (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed IS NOT 1))
+            UNION ALL SELECT 1 FROM chunks WHERE place=?1
+            UNION ALL SELECT 1 FROM staging WHERE place=?1 LIMIT 1""", (place,)).fetchone():
         return None
     return _scripts(db, place)
 
 
 def _scripts(db, place):
-    return dict(db.execute("SELECT path,hash FROM scripts WHERE place=?", (place,)).fetchall())
+    return dict(db.execute("SELECT path,hash FROM scripts WHERE place=?", (place,)))
 
 
 def asked_scripts(ws, place):
@@ -750,7 +810,7 @@ def asked_scripts(ws, place):
         with closing(sqlite3.connect((ws.state / "index.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
             db.row_factory = sqlite3.Row
             scripts = _place_scripts(db, ws.config, place)
-    except (AttributeError, KeyError, OSError, ValueError, sqlite3.Error):
+    except (AttributeError, KeyError, IndexError, OSError, ValueError, sqlite3.Error):
         return None
     return None if scripts is None else _digest(scripts)
 
@@ -764,7 +824,7 @@ def _settle_observer(ws, place, process_started):
         found = None
     except ValueError:  # A damaged record. Recovering it asks for this receipt first.
         return "restart_required" if held else "not_running"
-    if not found or found[2]["state"] in _TERMINAL or not held:
+    if not found or found[2].get("state") in _TERMINAL or not held:
         return "not_running"
     record = found[2]
     port = observer_port(record, ws.config["port"])
@@ -786,22 +846,31 @@ def _settle_observer(ws, place, process_started):
 def _tell_settled(ws, record, port, process_started):
     """The answer of the observer that this record names, or None."""
     try:
-        # The key goes only to the observer that owns the port.
-        if type(process_started(record, port)) not in (int, float):
-            return None
+        created = _process_birth(record, port, process_started)
         expected = dict(place_id=record["place_id"], session=record["session"], epoch=record["epoch"],
                         request_id=uuid.uuid4().hex)
+        deadline = time.monotonic() + 10
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as connection:
-            connection.request("POST", "/", json.dumps({"op": "save_settled", **expected}).encode(),
-                               headers(bridge_ports.health_key(ws.state)))
-            reply = json.loads(connection.getresponse().read(_MAX_REPLY))
-    except (OSError, ValueError, KeyError, http.client.HTTPException):
+            connection.auto_open = False
+            connection.set_debuglevel(0)
+            connection.response_class = lambda s, **kw: installation._health_response(s, deadline, **kw)
+            connection.connect()
+            auth = headers(bridge_ports.health_key(ws.state))
+            if connection.sock is None or _process_birth(record, port, process_started) != created:
+                return None
+            connection.sock.settimeout(installation._remaining(deadline))
+            connection.request("POST", "/", json.dumps({"op": "save_settled", **expected}).encode(), auth)
+            with closing(connection.getresponse()) as response:
+                reply, common = _ticket_reply(response, expected)
+            installation._remaining(deadline)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException):
         return None
-    if not isinstance(reply, dict):
-        return None
-    if reply.get("state") == "settled" and any(reply.get(key) != value for key, value in expected.items()):
-        return None
-    return reply
+    if reply.get("receipt_confirmed") is False:
+        if reply.get("state") == "settled" and reply.keys() == common:
+            return reply
+        if reply.get("state") == "blocked" and reply.keys() == common | {"code"} and isinstance(reply["code"], str):
+            return reply
+    return None
 
 
 def resolve(ws, place, progress, process_started):
@@ -864,13 +933,15 @@ def _resolve(ws, place, operation, progress, process_started):
     if not later:
         raise _Blocked("request_time_unknown" if first is None else "version_time_uncertain",
                        newest_version=versions[0].number)
-    asked, now = operation.data.get("save_scripts"), _inventory(ws, place)
-    if asked is None and now is None:
+    asked = operation.data.get("save_scripts")
+    if asked is None and _inventory(ws, place) is None:
         raise _Blocked("sync_pending")
     # The first version after the request is the likeliest to be its own, and the newest to hold the place as it is.
     for version in list(dict.fromkeys((later[-1], later[0], *reversed(later))))[:_MOST_READ]:
         progress.update("reading_saved_version")
         saved = _scripts_of(ws, place, version.number)
+        # A version download can outlive several inventories.
+        now = _inventory(ws, place)
         if saved == now or asked == _digest(saved):
             break
     else:

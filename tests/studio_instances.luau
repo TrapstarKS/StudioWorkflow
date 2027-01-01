@@ -10,6 +10,21 @@ local task = require("@lune/task")
 
 local input = serde.decode("json", fs.readFile(process.args[1]))
 local recordings = {}
+local active = not input.play and not input.runtime
+local editorText = {}
+local place = roblox.Instance.new("DataModel")
+place.PlaceId = input.place or 7
+place:GetService("StudioTestService").EditModeActive = not input.play
+
+roblox.implementMethod("RunService", "IsEdit", function()
+    return not input.runtime
+end)
+roblox.implementMethod("RunService", "IsServer", function()
+    return input.runtime == "Server"
+end)
+roblox.implementMethod("RunService", "IsClient", function()
+    return input.runtime == "Client"
+end)
 
 roblox.implementMethod("HttpService", "JSONDecode", function(_, text)
     return serde.decode("json", text)
@@ -17,12 +32,27 @@ end)
 roblox.implementMethod("HttpService", "JSONEncode", function(_, value)
     return serde.encode("json", value)
 end)
+roblox.implementMethod("ScriptEditorService", "GetEditorSource", function(_, instance)
+    return editorText[instance] or instance.Source
+end)
 roblox.implementMethod("ChangeHistoryService", "TryBeginRecording", function(_, name)
+    if input.recording == "busy" then
+        return nil
+    elseif input.recording == "unavailable" then
+        error("recording unavailable")
+    end
+    if input.recording == "interrupted" then
+        active = false
+        place:GetService("StudioTestService").EditModeActive = false
+    end
     table.insert(recordings, { name = name })
     return tostring(#recordings)
 end)
 roblox.implementMethod("ChangeHistoryService", "FinishRecording", function(_, identifier, operation)
     recordings[tonumber(identifier)].finish = operation.Name
+    if input.recording == "broken" then
+        error("cannot finish")
+    end
 end)
 
 -- Lune keeps any number. This one is clamped, as Studio does with most of them.
@@ -70,14 +100,34 @@ end)
 property("Stuck", 1, function(wanted, value)
     return if value == 1 then wanted else value, wanted == 5 or value == 5
 end)
-
-local place = roblox.Instance.new("DataModel")
-place.PlaceId = input.place or 7
+property("Almost", 5000000, function(wanted)
+    return wanted + 1, wanted == 5
+end)
+property("Expires", 1, function(wanted)
+    active = false
+    return wanted
+end)
 
 local function build(parent, items)
     for _, item in items do
         local instance = roblox.Instance.new(item.class)
         instance.Name = item.name
+        if item.archivable == false then
+            instance.Archivable = false
+        end
+        if item.source then
+            instance.Source = item.source
+            editorText[instance] = item.editor
+        end
+        if item.guid then
+            instance.ScriptGuid = item.guid
+        end
+        for name, value in item.attributes or {} do
+            instance:SetAttribute(name, value)
+        end
+        for _, tag in item.tags or {} do
+            instance:AddTag(tag)
+        end
         instance.Parent = parent
         build(instance, item.children or {})
     end
@@ -85,6 +135,12 @@ end
 
 for service, items in input.tree do
     build(place:GetService(service), items)
+end
+
+if input.reference then
+    property("IgnoredReference", place:GetService("Workspace"):GetChildren()[1], function(_, value)
+        return value
+    end)
 end
 
 local function dump(parent)
@@ -96,18 +152,37 @@ local function dump(parent)
             children = dump(child),
             anchored = if child:IsA("BasePart") then child.Anchored else nil,
             source = if child:IsA("LuaSourceContainer") then child.Source else nil,
+            tags = if input.metadata then child:GetTags() else nil,
+            attributes = if input.metadata then child:GetAttributes() else nil,
         })
     end
     return list
 end
 
-local run = luau.load(input.code, {
+local code = if input.payload then "local REQUEST, checkRequest = ...\n" .. input.code else input.code
+local run = luau.load(code, {
     debugName = "execute_luau",
     environment = { game = place, Instance = roblox.Instance, Enum = roblox.Enum, Vector3 = roblox.Vector3,
         Vector2 = roblox.Vector2, Color3 = roblox.Color3, CFrame = roblox.CFrame, UDim = roblox.UDim,
         UDim2 = roblox.UDim2, BrickColor = roblox.BrickColor, typeof = roblox.typeof or typeof, task = task },
 })
-local reply = run()
+local reply = run(input.payload, function()
+    if input.onAttach then
+        local workspace = place:GetService("Workspace")
+        local children = workspace:GetChildren()
+        if input.onAttach == "detachTarget" and #children[2]:GetChildren() > 0 then
+            children[2].Parent = nil
+            input.onAttach = nil
+        elseif #children > #input.tree.Workspace then
+            local child = children[#children]:GetChildren()[1]
+            child.Parent = if input.onAttach == "move" then workspace else nil
+            input.onAttach = nil
+        end
+    end
+    if not active then
+        error("old session", 0)
+    end
+end)
 local tree = {}
 for service in input.tree do
     tree[service] = dump(place:GetService(service))

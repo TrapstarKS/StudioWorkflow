@@ -208,6 +208,7 @@ class SavedQueryTests(StudioCase):
     def test_hash_answer_must_match_the_selected_place_and_version(self):
         reply = {"place": "lobby", "version": 12, "ok": True, "scripts": [{"path": "A.luau", "contained": True}]}
         for invalid in ({"version": 13}, {"place": "other"}, {"version": True},
+                        {"scripts": [{"path": "B.luau", "version": 12, "contained": True}]},
                         {"scripts": [{"path": "A.luau", "version": 13, "contained": True}]}):
             with self.subTest(invalid=invalid):
                 self.game.cli.reset_mock()

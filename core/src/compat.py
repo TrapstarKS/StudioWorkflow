@@ -31,6 +31,9 @@ def send(body):
 
 
 class Workspace(bridge.Workspace):
+    # Only a listener with these endpoints embeds this adapter.
+    instance_routes = "instances" in getattr(bridge, "ROUTES", ())
+
     def __init__(self, folder):
         path = folder / ".studio-workflow" / "core-helper.lock"
         if bridge.is_link(path):
@@ -175,15 +178,22 @@ class Workspace(bridge.Workspace):
 
     def archive_saves(self, dirty, fingerprints):
         unread = set()
+        tracked = hasattr(self, "_remember_files")
         for place, relative in dirty:
             try:
                 path = self.work_file(place, relative)
                 info = path.stat()
                 old = fingerprints.get(str(path))
-                fingerprint = info.st_mtime_ns, info.st_size
+                fingerprint = bridge.bridge_files.seen_file(info) if tracked else (info.st_mtime_ns, info.st_size)
+                checked = time.time_ns()
                 source = bridge.read_text(path)
                 if source is None:
                     continue
+            except UnicodeDecodeError:
+                if tracked:
+                    with self.lock, self.connect() as db:
+                        db.execute("DELETE FROM local_files WHERE place=? AND path=?", (place, relative))
+                continue
             except (FileNotFoundError, NotADirectoryError, ValueError):
                 continue
             except OSError:
@@ -194,10 +204,21 @@ class Workspace(bridge.Workspace):
                                   (place, relative)).fetchone()
                 if not base:
                     continue
+                # A second notification can also be an in-place save with the same file ID, size and time.
+                if tracked and old == fingerprint and db.execute("""SELECT 1 FROM local_files
+                        WHERE place=? AND path=? AND mtime=? AND size=? AND stamp=? AND hash=?""",
+                        (place, relative, *fingerprint, bridge.digest(source))).fetchone():
+                    continue
                 if source != base["source"]:
-                    self.archive(db, source)
-                    if fingerprint != old:
-                        self.event(db, place, relative, "local_saved", {"hash": bridge.digest(source)})
+                    hashed = self.archive(db, source) or bridge.digest(source)
+                    if tracked or fingerprint != old:
+                        self.event(db, place, relative, "local_saved", {"hash": hashed})
+                else:
+                    hashed = bridge.digest(source)
+                if tracked:
+                    record = self._record_file(db, place, relative, fingerprint, source, hashed, checked)
+            if tracked:
+                self._remember_files([record])
             fingerprints[str(path)] = fingerprint
         return unread
 
@@ -360,6 +381,7 @@ def dispatch(ws, request):
     action = request["action"]
     if action == "init":
         return {"code": code_identity(), "port": ws.config["port"],
+                "instance_routes": ws.instance_routes,
                 "installation_id": ws.config["installation_id"],
                 "minimum_observer_protocol": ws.config["minimum_observer_protocol"],
                 "timeout": ws.config["heartbeat_timeout_seconds"],
@@ -377,6 +399,9 @@ def dispatch(ws, request):
             bridge.atomic_write(path, json.dumps(report))
     elif action == "status":
         return ws.status(request.get("place"), compact=request.get("compact", False))
+    elif action == "instance_client":
+        from studioworkflow import bridge_instances
+        return bridge_instances.client(ws, request["path"], request["payload"])
     elif action == "scan":
         ws.schedule(map(tuple, request["paths"]), request["full"], request.get("rehash", False))
     elif action == "probe":
@@ -385,12 +410,14 @@ def dispatch(ws, request):
             # The response is capped at 200 files. Keep the entire initial selection off the wire.
             place, _, _ = ws._wait_request(body)
             paths = request.get("wait_paths")
-            if paths is None:
+            first = paths is None
+            if first:
                 paths = [change["path"] for change in ws.changes(place)["changes"]]
                 if paths and body.get("flush", True):
                     ws._flush_saves(place, paths)
-                return dict(ws._wait_answer(place, paths), _wait_paths=paths)
-            return ws._wait_answer(place, paths)
+            options = (body,) if hasattr(ws, "_other_files") else ()
+            answer = ws._wait_answer(place, paths, *options)
+            return dict(answer, _wait_paths=paths) if first else answer
         return getattr(ws, "wait_probe", ws.probe)(body)
     elif action == "poll_probe":
         if hasattr(ws, "poll_probe"):
@@ -483,7 +510,7 @@ def handle(packet):
     root, request = packet["root"], packet["request"]
     action = request["action"]
     if action == "identity":
-        return code_identity()
+        return dict(code_identity(), instance_routes=Workspace.instance_routes)
     if action == "studio":
         return studio.request(request)
     if action == "idle":
@@ -527,7 +554,7 @@ def respond(packet):
     except PackageChanged:
         send({"id": packet["id"], "status": 410, "body": {"error": "Bridge package changed"}})
     except (ValueError, TypeError, KeyError) as exc:
-        status = 400 if packet["request"]["action"] in ("probe", "poll_probe") else 409
+        status = 400 if packet["request"]["action"] in ("probe", "poll_probe", "instance_client") else 409
         send({"id": packet["id"], "status": status, "body": {"error": str(exc)}})
     except Exception:
         send({"id": packet["id"], "status": 500, "body": {"error": "Workspace operation failed"}})

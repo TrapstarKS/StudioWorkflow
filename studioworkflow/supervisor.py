@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-from . import __version__, detached
+from . import __version__, bridge_instances, detached
 from .bridge import FAILURE_PHASES, atomic_write, index_busy, is_link, lock_file
 from .bridge_ports import bind_failure
 from .installation import module_environment
@@ -758,7 +758,10 @@ def _pending(db):
             continue
         if db.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1").fetchone():
             return True
-    return False
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_requests'").fetchone():
+        return False
+    return any(bridge_instances.pending_write(db, place, include_queued=True)
+               for place, in db.execute("SELECT place FROM sessions"))
 
 
 def _record_core(workspace, core, failures, reason=None, *, started=None, failure_times=()):

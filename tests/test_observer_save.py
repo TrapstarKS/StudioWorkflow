@@ -177,7 +177,8 @@ class ObserverCase(unittest.TestCase):
     def finish(self):
         with (patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}),
               patch.object(mcp_bridge, "routes", return_value=[]),
-              patch.object(mcp, "saved_proof", return_value={"version": 17, "scripts": [{"path": self.path, "contained": True}]})):
+              patch.object(mcp, "saved_proof", return_value={"ok": True, "version": 17,
+                                                             "scripts": [{"path": self.path, "contained": True}]})):
             return mcp.call_tool(self.game, "finish", dict(paths=[self.path], place="main", save=True, confirm=True))
 
     def assert_blocked(self, result):
@@ -335,6 +336,34 @@ class SaveTests(ObserverCase):
         with patch.object(mcp, "SLOW_SAVE", True):
             self.assertEqual(self.finish()["verdict"], "saved")
         self.transport.request.assert_called_once()
+
+    def test_finish_does_not_save_a_replacement_inventory_after_wait(self):
+        studio_call = mcp.tool_studio
+
+        def refresh(game, request):
+            with self.ws.connect() as db:
+                db.execute("UPDATE sessions SET inventory_id=?", ("a" * 32,))
+            return studio_call(game, request)
+
+        with patch.object(mcp, "tool_studio", side_effect=refresh):
+            result = self.finish()
+        self.assertFalse(result["ok"])
+        self.transport.request.assert_not_called()
+        self.assertEqual(self.save()["state"], "saved", "an independent save can use the new inventory")
+        self.transport.request.assert_called_once()
+
+    def test_finish_does_not_save_an_edit_that_arrived_after_the_syntax_check(self):
+        studio_call = mcp.tool_studio
+
+        def edit(game, request):
+            self.post("/changes", scripts=[self.script(self.after)])
+            self.assertEqual(bridge.read_text(self.ws.work_file("main", self.path)), self.after)
+            return studio_call(game, request)
+
+        with patch.object(mcp, "tool_studio", side_effect=edit):
+            result = self.finish()
+        self.assertFalse(result["ok"])
+        self.transport.request.assert_not_called()
 
     def test_a_pause_that_refuses_a_save_is_named_with_the_call_that_ends_it(self):
         for scope in ({"place": "main"}, {}):

@@ -1841,7 +1841,11 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
             from . import replication
             result = replication.decode(output)
         else:
-            result = output if isinstance(output, dict) else json.loads(output)
+            result = output if isinstance(output, dict) else play_pool.decode(output)
+            if not play_pool.valid_result(result):
+                if isinstance(result, dict) and request.get("asset_auth") == "studio" and not comparing:
+                    raise RuntimeError("play_test returned an invalid Studio asset report. " + UPDATE_PLAY)
+                result = None
     except (ValueError, RecursionError):
         result = None
     finally:

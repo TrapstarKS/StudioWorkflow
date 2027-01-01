@@ -53,6 +53,8 @@ class Job:
                            "state": details.get("state", "unconfirmed")}
             if details.get("action"):
                 self.result["action"] = details["action"]
+            if details.get("instance_request_id"):
+                self.result["instance_request_id"] = details["instance_request_id"]
         finally:
             _LOCAL.progress = _LOCAL.op_id = None
             with _LOCK:

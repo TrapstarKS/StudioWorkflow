@@ -642,8 +642,8 @@ class SavedProofTests(unittest.TestCase):
         return mcp.tool_studio(self.game, {"action": "saved", **arguments})
 
     def answer(self, *contained, ok=True):
-        rows = [{"path": f"{index}.luau", "contained": held, "reason": None if held else "source differs"}
-                for index, held in enumerate(contained)]
+        rows = [{"path": f"{name}.luau", "contained": held, "reason": None if held else "source differs"}
+                for name, held in zip("ABC", contained)]
         self.game.cli.return_value = {"ok": ok, "place": "lobby", "version": 42, "scripts": rows}
 
     def test_the_chosen_files_and_version_go_to_the_core_once(self):
@@ -655,6 +655,7 @@ class SavedProofTests(unittest.TestCase):
                                               "--version", 42)
         self.game.cli.reset_mock()
         self.answer(True)
+        self.game.cli.return_value["scripts"][0]["path"] = "-A.luau"
         digest = "A" * 64
         self.assertIs(self.saved(paths=["-A.luau"], sha256=digest)["ok"], True)
         self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby", "--path=-A.luau",

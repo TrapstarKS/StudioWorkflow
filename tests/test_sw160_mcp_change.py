@@ -97,6 +97,18 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(bridge.read_text(self.file), self.before)
         self.save.assert_not_called()
 
+    def test_a_rename_cannot_hide_an_edit_already_sent_for_the_same_script(self):
+        bridge.atomic_write(self.file, self.after)
+        self.ws.queue_apply("main", self.path)
+        self.post("/heartbeat")
+        moved = "ReplicatedStorage/RenamedConfig.luau"
+        self.post("/changes", deleted=[self.path], scripts=[{**self.record(self.before), "path": moved,
+                                                           "instance_path": "ReplicatedStorage.RenamedConfig"}])
+        with self.assertRaisesRegex((ValueError, mcp.ToolError), "pending"):
+            self.invoke(edits=[{**self.entry, "path": moved}])
+        self.compiler.assert_not_called()
+        self.assertEqual(bridge.read_text(self.ws.work_file("main", moved)), self.before)
+
     def test_snapshot_replaced_during_check_blocks_the_commit_even_in_same_epoch(self):
         def changed(*args, **kwargs):
             with self.ws.connect() as db:
@@ -248,6 +260,93 @@ class ChangeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
             self.assertEqual({row["state"] for row in db.execute("SELECT state FROM autosync WHERE path LIKE '%Part%'")}, {"held"})
 
+    def test_a_hold_released_before_the_first_file_stops_the_batch(self):
+        edits = self.ten()
+        begin = bridge.Workspace._begin
+
+        def release(db):
+            if db.execute("SELECT count(*) FROM leases").fetchone()[0] == len(edits):
+                db.execute("DELETE FROM leases WHERE path=?", (edits[0]["path"],))
+                db.commit()
+            begin(db)
+
+        with mock.patch.object(bridge.Workspace, "_begin", staticmethod(release)):
+            report = self.invoke(edits=edits)
+        self.assertFalse(report["ok"])
+        self.wait.assert_not_called()
+        self.assertEqual(set(self.files(edits).values()), {self.before})
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], 0)
+
+    def test_a_partial_batch_that_could_not_roll_back_stays_on_hold(self):
+        edits, original = self.ten(), bridge.atomic_write
+        first, second = (self.ws.work_file("main", edit["path"]) for edit in edits[:2])
+
+        def write(file, source, *args, **kwargs):
+            if file == second or file == first and source == self.before:
+                raise PermissionError("File in use")
+            return original(file, source, *args, **kwargs)
+
+        with mock.patch.object(bridge, "atomic_write", side_effect=write):
+            report = self.invoke(edits=edits, save=True, confirm=True)
+        self.assertEqual(report["rollback"], {edits[0]["path"]: "preserved_conflict"})
+        self.assertEqual(bridge.read_text(first), self.after)
+        for later in (0, 60):
+            self.ws.auto_sync(time.time() + later)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], len(edits))
+        self.assertEqual(report["held"], [edit["path"] for edit in edits])
+        self.wait.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_timeout_cannot_release_a_batch_that_only_partly_rolled_back(self):
+        edits, original = self.ten(), bridge.atomic_write
+        first = self.ws.work_file("main", edits[0]["path"])
+
+        def write(file, source, *args, **kwargs):
+            if file == first and source == self.before:
+                raise PermissionError("File in use")
+            return original(file, source, *args, **kwargs)
+
+        with mock.patch.object(bridge, "atomic_write", side_effect=write):
+            report = self.invoke(edits=edits)
+        self.wait.assert_called_once()
+        self.assertEqual(report["held"], [edit["path"] for edit in edits])
+        self.assertEqual(bridge.read_text(first), self.after)
+        for later in (0, 60):
+            self.ws.auto_sync(time.time() + later)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], len(edits))
+
+    def test_a_crash_while_reverting_an_unsent_batch_holds_the_remaining_edits(self):
+        edits, original, restored = self.ten(), bridge.atomic_write, []
+
+        def write(file, source, *args, **kwargs):
+            if source == self.before:
+                if len(restored) == 3:
+                    raise SystemExit
+                restored.append(file)
+            return original(file, source, *args, **kwargs)
+
+        with mock.patch.object(bridge, "atomic_write", side_effect=write), self.assertRaises(SystemExit):
+            self.invoke(edits=edits)
+        self.assertEqual(list(self.files(edits).values()).count(self.before), 3)
+        for later in (0, 60):
+            self.ws.auto_sync(time.time() + later)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], len(edits))
+
+    def test_a_complete_rollback_leaves_no_hold(self):
+        edits = self.ten()
+        report = self.invoke(edits=edits)
+        self.assertEqual(report["delivery"], "no_dispatch_observed")
+        self.assertEqual(set(self.files(edits).values()), {self.before})
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone()[0], 0)
+
     def test_a_file_with_other_line_endings_is_the_same_script(self):
         self.file.write_bytes(self.before.replace("\n", "\r\n").encode())
         report = self.invoke(edits=[{"path": self.path, "old": "{\r\n  Delay = 10", "new": "{\r\n  Delay = 12"}])
@@ -353,6 +452,18 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(report["version"], 7)
         self.save.assert_called_once()
         self.proof.assert_called_once_with(self.game, "main", {"paths": [self.path], "version": 7})
+
+    def test_a_read_only_result_can_prove_content_but_cannot_confirm_a_save(self):
+        self.wait.side_effect = self.observe
+        self.save.return_value = {"state": "saved", "via": "studio-mcp", "version": 7, "read_only": True}
+        self.proof.side_effect = None
+        self.proof.return_value = {"ok": True, "scripts": [{"path": self.path, "saved_sha": bridge.digest(self.after)}],
+                                   "version": 7}
+        report = self.invoke(save=True, confirm=True)
+        self.assertTrue(report["saved_content"])
+        self.assertFalse(report["receipt_confirmed"])
+        self.assertEqual(report["save"], "unconfirmed")
+        self.save.assert_called_once()
 
     def test_matching_hash_in_a_different_version_does_not_confirm_the_receipt_version(self):
         self.wait.side_effect = self.observe
